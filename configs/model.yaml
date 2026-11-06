@@ -1,0 +1,25 @@
+# YOLOv8 Model Configuration (GTX 1080 Pascal GP104 — FP32 Only)
+model:
+  scale: "yolov8s"  # Options: yolov8n, yolov8s, yolov8m
+  weights_path: "models/weights/yolov8s.pt"
+  imgsz: 640
+  conf_threshold: 0.25
+  iou_threshold: 0.45
+  device: "cuda:0"
+  half: false  # Pascal GP104 has no Tensor Cores; FP16 runs at 1/64 of FP32 speed
+  # Six campus gate classes (mapped from COCO indices 0, 1, 2, 3, 5, 7 -> 0..5)
+  classes:
+    0: "person"
+    1: "bicycle"
+    2: "car"
+    3: "motorcycle"
+    4: "bus"
+    5: "truck"
+  coco_class_map:
+    0: 0  # person -> person
+    1: 1  # bicycle -> bicycle
+    2: 2  # car -> car
+    3: 3  # motorcycle -> motorcycle
+    5: 4  # bus -> bus
+    7: 5  # truck -> truck
+

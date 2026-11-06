@@ -1,0 +1,14 @@
+# Experiment E2: Multi-Object Tracking Stability (Slide 28)
+# Purpose: Measure identity stability of ByteTrack; answer RQ3
+experiment:
+  id: "E2_tracking"
+  research_questions: ["RQ3"]
+  tracker: "bytetrack"
+  tracking_config: "configs/tracking.yaml"
+  ground_truth_dir: "data/tracking_gt"
+  metrics: ["MOTA", "IDF1", "ID_Switch_Rate"]
+  targets:
+    mota_pct: 75.0
+    idf1_pct: 70.0
+    max_id_switch_rate_pct: 5.0
+

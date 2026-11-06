@@ -1,0 +1,19 @@
+# Experiment E3: Directional Virtual Line Counting (Slide 28)
+# Purpose: Measure end-to-end counting by class and direction (IN/OUT); answer RQ4
+experiment:
+  id: "E3_counting"
+  research_questions: ["RQ4"]
+  counting_config: "configs/counting_lines.yaml"
+  conditions: ["day", "night", "crowded"]
+  directions: ["IN", "OUT"]
+  classes:
+    0: "person"
+    1: "bicycle"
+    2: "car"
+    3: "motorcycle"
+    4: "bus"
+    5: "truck"
+  rule: "centroid_side_change_once_per_track_id_per_direction"
+  targets:
+    counting_accuracy_pct: 90.0
+

@@ -1,0 +1,33 @@
+# Experiment E1: Detection and Model Scale (Slide 28)
+# Purpose: Compare YOLOv8n/s/m and COCO-only vs fine-tuned; answer RQ1, RQ2
+experiment:
+  id: "E1_model_scale"
+  research_questions: ["RQ1", "RQ2"]
+  dataset_yaml: "data/datasets/campus6/data.yaml"
+  split: "test"
+  conditions: ["day", "night", "crowded"]
+  models:
+    - name: "yolov8n"
+      role: "speed_baseline"
+      pretrained_weights: "models/weights/yolov8n.pt"
+    - name: "yolov8s"
+      role: "primary_model"
+      pretrained_weights: "models/weights/yolov8s.pt"
+    - name: "yolov8m"
+      role: "accuracy_comparison"
+      pretrained_weights: "models/weights/yolov8m.pt"
+  hardware:
+    gpu: "NVIDIA GeForce GTX 1080 (8 GB, Pascal GP104)"
+    half_precision: false  # GTX 1080 has no tensor cores; FP16 is 1/64 of FP32 speed
+    imgsz: 640
+  selection_rule:
+    min_end_to_end_fps: 20.0
+    max_map50_gap_from_best: 2.0
+  targets:
+    precision_pct: 85.0
+    recall_pct: 80.0
+    f1_pct: 82.0
+    map50_pct: 85.0
+    map50_95_pct: 60.0
+    max_inference_ms: 50.0
+

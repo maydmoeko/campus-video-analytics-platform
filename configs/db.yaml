@@ -1,0 +1,6 @@
+# Database Configuration (SQLite for local/2nd Seminar, PostgreSQL for 3NF production schema)
+database:
+  url: "${DATABASE_URL:-sqlite:///data/campus_analytics.db}"
+  echo: false
+  pool_pre_ping: true
+

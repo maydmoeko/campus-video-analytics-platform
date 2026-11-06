@@ -1,0 +1,17 @@
+# Experiment E4: Real-Time Operation & Edge Relay Cost (Slide 28)
+# Purpose: Confirm live speed (decode -> detect -> track -> count -> store) and measure Pi 3 relay cost; answer RQ4
+experiment:
+  id: "E4_realtime"
+  research_questions: ["RQ4"]
+  modes:
+    - "direct_rtsp_camera_to_server"
+    - "relayed_rtsp_via_raspberry_pi_3"
+  pipeline_stages: ["decode", "detect", "track", "count", "store"]
+  hardware:
+    edge_device: "Raspberry Pi 3 Model B+"
+    gpu_server: "NVIDIA GeForce GTX 1080 (8 GB, FP32)"
+  targets:
+    min_end_to_end_fps: 20.0
+    max_inference_ms: 50.0
+    gpu_utilization_pct_range: [60.0, 80.0]
+
