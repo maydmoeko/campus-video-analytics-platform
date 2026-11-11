@@ -1,22 +1,28 @@
-"""SQLAlchemy 2.0 ORM models -- seminar-2 subset of the platform schema.
+"""SQLAlchemy 2.0 ORM models -- complete 4-domain 18-table platform schema.
 
-Tables: object_classes, cameras, model_versions, counting_lines,
-        pipeline_runs, tracks, detection_events.
+Domains & Tables:
+  * Domain 0 (RBAC): roles, users
+  * Domain 1 (Core Operational): edge_devices, cameras, object_classes,
+      model_versions, counting_lines, pipeline_runs, tracks, detection_events
+  * Domain 2 (Sessions & Datasets): video_sessions, datasets, annotators,
+      dataset_splits
+  * Domain 3 (Evaluation & Benchmarks): hardware_configs, evaluation_runs,
+      evaluation_metrics_by_class, count_validations (+ view v_count_validations)
 
 Design notes
   * PostgreSQL is the primary database; the same models create_all() cleanly on
-    SQLite for unit tests (JSONB/BIGSERIAL need dialect variants, see below).
+    SQLite for unit tests (JSONB/INET/BIGSERIAL use dialect variants below).
   * Every timestamp is timezone-aware UTC. UTCDateTime refuses naive datetimes
     and re-attaches UTC when SQLite hands back naive values.
-  * created_at / modified_at / deleted_at policy (see docs/schema_seminar2.sql):
-      TimestampMixin + SoftDeleteMixin -> cameras
-      TimestampMixin                   -> object_classes, model_versions,
+  * 3-tier audit timestamp & soft-delete policy:
+      TimestampMixin + SoftDeleteMixin -> users, edge_devices, cameras,
+                                          video_sessions, datasets, annotators
+      TimestampMixin                   -> roles, object_classes, model_versions,
                                           counting_lines, pipeline_runs, tracks
-      CreatedMixin                     -> detection_events (append-only)
-  * In PostgreSQL modified_at is also maintained by a trigger, so raw SQL and
-    bulk UPDATEs are covered. onupdate= below covers the ORM and SQLite tests.
-  * Constraint and index names are explicit so models, the SQL file and the
-    Alembic migration all agree.
+      CreatedMixin (append-only)       -> detection_events, dataset_splits,
+                                          hardware_configs, evaluation_runs,
+                                          evaluation_metrics_by_class, count_validations
+  * In PostgreSQL modified_at is also maintained by trigger set_modified_at().
 """
 
 from __future__ import annotations
@@ -27,18 +33,20 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     REAL,
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
     Integer,
+    String,
     Text,
     TypeDecorator,
     UniqueConstraint,
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import INET, JSONB
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
@@ -52,8 +60,29 @@ from sqlalchemy.types import JSON
 # Portable column types
 # --------------------------------------------------------------------------
 JSONType = JSON().with_variant(JSONB(), "postgresql")
+InetType = String(45).with_variant(INET(), "postgresql")
 # SQLite only auto-increments a column declared exactly INTEGER PRIMARY KEY.
 BigIntPK = BigInteger().with_variant(Integer(), "sqlite")
+
+COUNT_VALIDATIONS_VIEW_SQL = """
+CREATE VIEW v_count_validations AS
+SELECT
+    validation_id,
+    run_id,
+    class_id,
+    direction,
+    manual_ground_truth_count,
+    system_output_count,
+    created_at,
+    CASE
+        WHEN manual_ground_truth_count <= 0 THEN NULL
+        WHEN (1.0 - ABS(manual_ground_truth_count - system_output_count) * 1.0
+                    / manual_ground_truth_count) * 100.0 < 0.0 THEN 0.0
+        ELSE (1.0 - ABS(manual_ground_truth_count - system_output_count) * 1.0
+                    / manual_ground_truth_count) * 100.0
+    END AS accuracy_pct
+FROM count_validations
+""".strip()
 
 
 class UTCDateTime(TypeDecorator):
@@ -130,10 +159,95 @@ def _is_relative_path(value: str) -> bool:
 
 
 # --------------------------------------------------------------------------
-# Models
+# Domain 0: Authentication & Authorization (RBAC)
 # --------------------------------------------------------------------------
+class Role(Base, TimestampMixin):
+    """RBAC role ('Admin' | 'Operator' | 'Viewer')."""
+
+    __tablename__ = "roles"
+
+    role_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    role_name: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+
+    users: Mapped[list[User]] = relationship(back_populates="role")
+
+    __table_args__ = (
+        UniqueConstraint("role_name", name="uq_roles_role_name"),
+        CheckConstraint(
+            "role_name IN ('Admin', 'Operator', 'Viewer')",
+            name="ck_roles_role_name",
+        ),
+    )
+
+
+class User(Base, TimestampMixin, SoftDeleteMixin):
+    """Platform dashboard user account with soft-delete & login toggle."""
+
+    __tablename__ = "users"
+
+    user_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    role_id: Mapped[int] = mapped_column(ForeignKey("roles.role_id"), nullable=False)
+    username: Mapped[str] = mapped_column(Text, nullable=False)
+    email: Mapped[str] = mapped_column(Text, nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+
+    role: Mapped[Role] = relationship(back_populates="users")
+
+    __table_args__ = (
+        Index(
+            "ux_users_username",
+            func.lower(username),
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+            sqlite_where=text("deleted_at IS NULL"),
+        ),
+        Index(
+            "ux_users_email",
+            func.lower(email),
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+            sqlite_where=text("deleted_at IS NULL"),
+        ),
+        Index("ix_users_role_id", "role_id"),
+    )
+
+
+# --------------------------------------------------------------------------
+# Domain 1: Core Operational Schema
+# --------------------------------------------------------------------------
+class EdgeDevice(Base, TimestampMixin, SoftDeleteMixin):
+    """Edge stream relay device (e.g. Raspberry Pi 3 Model B+)."""
+
+    __tablename__ = "edge_devices"
+
+    edge_device_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    device_type: Mapped[str] = mapped_column(Text, nullable=False)
+    ip_address: Mapped[str] = mapped_column(InetType, nullable=False)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'active'")
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'inactive', 'maintenance')",
+            name="ck_edge_devices_status",
+        ),
+        Index(
+            "ux_edge_devices_ip",
+            "ip_address",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+            sqlite_where=text("deleted_at IS NULL"),
+        ),
+    )
+
+
 class ObjectClass(Base, TimestampMixin):
-    """Fixed COCO-aligned class order (0..5), seeded by the migration."""
+    """Fixed COCO-aligned class order (0..5), seeded by migration 0001."""
 
     __tablename__ = "object_classes"
 
@@ -151,6 +265,9 @@ class Camera(Base, TimestampMixin, SoftDeleteMixin):
     __tablename__ = "cameras"
 
     camera_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    edge_device_id: Mapped[int | None] = mapped_column(
+        ForeignKey("edge_devices.edge_device_id", name="fk_cameras_edge_device_id")
+    )
     name: Mapped[str] = mapped_column(Text, nullable=False)
     location: Mapped[str | None] = mapped_column(Text)
     source_type: Mapped[str] = mapped_column(Text, nullable=False)
@@ -162,6 +279,7 @@ class Camera(Base, TimestampMixin, SoftDeleteMixin):
     )
     installed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
+    edge_device: Mapped[EdgeDevice | None] = relationship()
     counting_lines: Mapped[list[CountingLine]] = relationship(back_populates="camera")
 
     __table_args__ = (
@@ -192,6 +310,7 @@ class Camera(Base, TimestampMixin, SoftDeleteMixin):
             postgresql_where=text("deleted_at IS NULL"),
             sqlite_where=text("deleted_at IS NULL"),
         ),
+        Index("ix_cameras_edge_device_id", "edge_device_id"),
     )
 
     @validates("rtsp_url")
@@ -234,13 +353,7 @@ class ModelVersion(Base, TimestampMixin):
 
 
 class CountingLine(Base, TimestampMixin):
-    """Virtual counting line. Active while deactivated_at IS NULL.
-
-    coordinates are pixels of a frame_width x frame_height frame.
-    in_direction, with endpoints A -> B and cross = (B-A) x (P-A):
-      'positive': IN = crossing from the cross < 0 side to the cross > 0 side
-      'negative': IN = crossing from the cross > 0 side to the cross < 0 side
-    """
+    """Virtual counting line. Active while deactivated_at IS NULL."""
 
     __tablename__ = "counting_lines"
 
@@ -271,15 +384,7 @@ class CountingLine(Base, TimestampMixin):
 
 
 class PipelineRun(Base, TimestampMixin):
-    """One execution of detector + tracker over one source.
-
-    ByteTrack IDs restart every run, so tracks are identified by
-    (pipeline_run_id, tracker_track_id). recorded_start_at is the wall-clock
-    time of frame 0 (video start time for files, run start for live streams).
-    The detector must reference a model_versions row with kind='detector' and
-    the tracker one with kind='tracker'; this is checked in the repository
-    layer (a cross-table CHECK is not possible).
-    """
+    """One execution of detector + tracker over one source."""
 
     __tablename__ = "pipeline_runs"
 
@@ -323,10 +428,7 @@ class PipelineRun(Base, TimestampMixin):
 
 
 class Track(Base, TimestampMixin):
-    """One tracked object within one run.
-
-    class_id is the track's final class (majority vote, set when it closes).
-    """
+    """One tracked object within one run."""
 
     __tablename__ = "tracks"
 
@@ -360,13 +462,7 @@ class Track(Base, TimestampMixin):
 
 
 class DetectionEvent(Base, CreatedMixin):
-    """Append-only line-crossing event.
-
-    event_timestamp has no default: the pipeline supplies
-    recorded_start_at + video_time_s, which is also right for offline video.
-    created_at - event_timestamp is the pipeline lag measured in E4.
-    UNIQUE (track_id, line_id) enforces "each object is counted once".
-    """
+    """Append-only line-crossing event."""
 
     __tablename__ = "detection_events"
 
@@ -403,3 +499,291 @@ class DetectionEvent(Base, CreatedMixin):
         Index("ix_detection_events_timestamp", "event_timestamp"),
     )
 
+
+# --------------------------------------------------------------------------
+# Domain 2: Video Sessions & Curated Datasets
+# --------------------------------------------------------------------------
+class VideoSession(Base, TimestampMixin, SoftDeleteMixin):
+    """A contiguous campus video recording session (e.g. 2022-05-17_pm)."""
+
+    __tablename__ = "video_sessions"
+
+    session_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    camera_id: Mapped[int | None] = mapped_column(ForeignKey("cameras.camera_id"))
+    session_code: Mapped[str] = mapped_column(Text, nullable=False)
+    source_dir: Mapped[str] = mapped_column(Text, nullable=False)
+    start_time: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    end_time: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    fps: Mapped[float | None] = mapped_column(REAL)
+    resolution_width: Mapped[int | None] = mapped_column(Integer)
+    resolution_height: Mapped[int | None] = mapped_column(Integer)
+    weather_conditions: Mapped[str | None] = mapped_column(Text)
+    video_codec: Mapped[str | None] = mapped_column(Text)
+    notes: Mapped[str | None] = mapped_column(Text)
+
+    camera: Mapped[Camera | None] = relationship()
+
+    __table_args__ = (
+        CheckConstraint(
+            "source_dir NOT LIKE '/%' AND source_dir NOT LIKE '%:%'",
+            name="ck_video_sessions_source_dir_relative",
+        ),
+        Index(
+            "ux_video_sessions_code",
+            "session_code",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+            sqlite_where=text("deleted_at IS NULL"),
+        ),
+        Index("ix_video_sessions_camera_id", "camera_id"),
+    )
+
+    @validates("source_dir")
+    def _relative_source_dir(self, _key: str, value: str) -> str:
+        if not _is_relative_path(value):
+            raise ValueError("source_dir must be a relative path")
+        return value
+
+
+class Dataset(Base, TimestampMixin, SoftDeleteMixin):
+    """Curated ML dataset version (e.g. campus6 v1.0)."""
+
+    __tablename__ = "datasets"
+
+    dataset_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.user_id"))
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    version: Mapped[str] = mapped_column(Text, nullable=False)
+    data_yaml_path: Mapped[str] = mapped_column(Text, nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text)
+
+    creator: Mapped[User | None] = relationship()
+    splits: Mapped[list[DatasetSplit]] = relationship(back_populates="dataset")
+
+    __table_args__ = (
+        CheckConstraint(
+            "data_yaml_path NOT LIKE '/%' AND data_yaml_path NOT LIKE '%:%'",
+            name="ck_datasets_yaml_relative",
+        ),
+        Index(
+            "ux_datasets_name_version",
+            "name",
+            "version",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+            sqlite_where=text("deleted_at IS NULL"),
+        ),
+    )
+
+    @validates("data_yaml_path")
+    def _relative_yaml_path(self, _key: str, value: str) -> str:
+        if not _is_relative_path(value):
+            raise ValueError("data_yaml_path must be a relative path")
+        return value
+
+
+class Annotator(Base, TimestampMixin, SoftDeleteMixin):
+    """Dataset label annotator metadata."""
+
+    __tablename__ = "annotators"
+
+    annotator_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ux_annotators_name",
+            func.lower(name),
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+            sqlite_where=text("deleted_at IS NULL"),
+        ),
+    )
+
+
+class DatasetSplit(Base, CreatedMixin):
+    """Append-only train/val/test split manifest linked to recording sessions."""
+
+    __tablename__ = "dataset_splits"
+
+    split_id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
+    dataset_id: Mapped[int] = mapped_column(
+        ForeignKey("datasets.dataset_id"), nullable=False
+    )
+    session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("video_sessions.session_id")
+    )
+    split_type: Mapped[str] = mapped_column(Text, nullable=False)
+    image_path: Mapped[str] = mapped_column(Text, nullable=False)
+    label_path: Mapped[str] = mapped_column(Text, nullable=False)
+
+    dataset: Mapped[Dataset] = relationship(back_populates="splits")
+    session: Mapped[VideoSession | None] = relationship()
+
+    __table_args__ = (
+        UniqueConstraint("dataset_id", "image_path", name="uq_dataset_splits_image"),
+        CheckConstraint(
+            "split_type IN ('train', 'val', 'test')",
+            name="ck_dataset_splits_type",
+        ),
+        CheckConstraint(
+            "session_id IS NOT NULL OR split_type = 'train'",
+            name="ck_dataset_splits_web_train_only",
+        ),
+        CheckConstraint(
+            "image_path NOT LIKE '/%' AND image_path NOT LIKE '%:%' "
+            "AND label_path NOT LIKE '/%' AND label_path NOT LIKE '%:%'",
+            name="ck_dataset_splits_paths_relative",
+        ),
+        Index("ix_dataset_splits_session", "dataset_id", "session_id", "split_type"),
+    )
+
+
+# --------------------------------------------------------------------------
+# Domain 3: Evaluation & Benchmark Schema (Append-Only)
+# --------------------------------------------------------------------------
+class HardwareConfig(Base, CreatedMixin):
+    """Benchmark hardware/software environment specification."""
+
+    __tablename__ = "hardware_configs"
+
+    config_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    gpu: Mapped[str | None] = mapped_column(Text)
+    cpu: Mapped[str | None] = mapped_column(Text)
+    ram_gb: Mapped[int | None] = mapped_column(Integer)
+    os: Mapped[str | None] = mapped_column(Text)
+    cuda_version: Mapped[str | None] = mapped_column(Text)
+    pytorch_version: Mapped[str | None] = mapped_column(Text)
+    opencv_version: Mapped[str | None] = mapped_column(Text)
+
+
+class EvaluationRun(Base, CreatedMixin):
+    """Append-only thesis benchmark execution (Experiments E1..E4)."""
+
+    __tablename__ = "evaluation_runs"
+
+    run_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    experiment_code: Mapped[str] = mapped_column(Text, nullable=False)
+    dataset_id: Mapped[int | None] = mapped_column(ForeignKey("datasets.dataset_id"))
+    session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("video_sessions.session_id")
+    )
+    clip_ref: Mapped[str | None] = mapped_column(Text)
+    detector_model_id: Mapped[int] = mapped_column(
+        ForeignKey("model_versions.model_id"), nullable=False
+    )
+    tracker_model_id: Mapped[int | None] = mapped_column(
+        ForeignKey("model_versions.model_id")
+    )
+    config_id: Mapped[int | None] = mapped_column(
+        ForeignKey("hardware_configs.config_id")
+    )
+    executed_by: Mapped[int | None] = mapped_column(ForeignKey("users.user_id"))
+    precision: Mapped[float | None] = mapped_column(REAL)
+    recall: Mapped[float | None] = mapped_column(REAL)
+    f1_score: Mapped[float | None] = mapped_column(REAL)
+    map_50: Mapped[float | None] = mapped_column(REAL)
+    map_50_95: Mapped[float | None] = mapped_column(REAL)
+    mota: Mapped[float | None] = mapped_column(REAL)
+    idf1: Mapped[float | None] = mapped_column(REAL)
+    id_switches: Mapped[int | None] = mapped_column(Integer)
+    gt_tracks: Mapped[int | None] = mapped_column(Integer)
+    id_switch_rate: Mapped[float | None] = mapped_column(REAL)
+    avg_fps: Mapped[float | None] = mapped_column(REAL)
+    latency_ms: Mapped[float | None] = mapped_column(REAL)
+    run_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, server_default=func.now(), nullable=False
+    )
+
+    detector_model: Mapped[ModelVersion] = relationship(foreign_keys=[detector_model_id])
+    tracker_model: Mapped[ModelVersion | None] = relationship(
+        foreign_keys=[tracker_model_id]
+    )
+    metrics_by_class: Mapped[list[EvaluationMetricByClass]] = relationship(
+        back_populates="evaluation_run"
+    )
+    count_validations: Mapped[list[CountValidation]] = relationship(
+        back_populates="evaluation_run"
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "experiment_code IN ('E1', 'E2', 'E3', 'E4')",
+            name="ck_evaluation_runs_experiment",
+        ),
+        CheckConstraint(
+            "dataset_id IS NOT NULL OR clip_ref IS NOT NULL",
+            name="ck_evaluation_runs_target",
+        ),
+        CheckConstraint(
+            "clip_ref IS NULL OR (clip_ref NOT LIKE '/%' AND clip_ref NOT LIKE '%:%')",
+            name="ck_evaluation_runs_clip_relative",
+        ),
+        Index("ix_evaluation_runs_experiment", "experiment_code", "run_at"),
+    )
+
+
+class EvaluationMetricByClass(Base, CreatedMixin):
+    """Per-class detection benchmark breakdown for an EvaluationRun."""
+
+    __tablename__ = "evaluation_metrics_by_class"
+
+    metric_id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("evaluation_runs.run_id"), nullable=False
+    )
+    class_id: Mapped[int] = mapped_column(
+        ForeignKey("object_classes.class_id"), nullable=False
+    )
+    precision: Mapped[float | None] = mapped_column(REAL)
+    recall: Mapped[float | None] = mapped_column(REAL)
+    f1_score: Mapped[float | None] = mapped_column(REAL)
+    map_50: Mapped[float | None] = mapped_column(REAL)
+    map_50_95: Mapped[float | None] = mapped_column(REAL)
+
+    evaluation_run: Mapped[EvaluationRun] = relationship(
+        back_populates="metrics_by_class"
+    )
+    object_class: Mapped[ObjectClass] = relationship()
+
+    __table_args__ = (
+        UniqueConstraint("run_id", "class_id", name="uq_eval_metrics_run_class"),
+    )
+
+
+class CountValidation(Base, CreatedMixin):
+    """Manual ground-truth vs. system output counts (accuracy_pct via v_count_validations)."""
+
+    __tablename__ = "count_validations"
+
+    validation_id: Mapped[int] = mapped_column(BigIntPK, primary_key=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("evaluation_runs.run_id"), nullable=False
+    )
+    class_id: Mapped[int] = mapped_column(
+        ForeignKey("object_classes.class_id"), nullable=False
+    )
+    direction: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'TOTAL'")
+    )
+    manual_ground_truth_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    system_output_count: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    evaluation_run: Mapped[EvaluationRun] = relationship(
+        back_populates="count_validations"
+    )
+    object_class: Mapped[ObjectClass] = relationship()
+
+    __table_args__ = (
+        UniqueConstraint(
+            "run_id", "class_id", "direction", name="uq_count_validations_run_class_dir"
+        ),
+        CheckConstraint(
+            "direction IN ('IN', 'OUT', 'TOTAL')",
+            name="ck_count_validations_direction",
+        ),
+        CheckConstraint(
+            "manual_ground_truth_count >= 0 AND system_output_count >= 0",
+            name="ck_count_validations_non_negative",
+        ),
+    )

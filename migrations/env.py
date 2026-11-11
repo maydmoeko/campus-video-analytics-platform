@@ -1,6 +1,7 @@
 """Alembic environment for campus-video-analytics-platform.
 
-Database URL: set DATABASE_URL (e.g. postgresql+psycopg2://user:pass@localhost/campus)
+Database URL: set DATABASE_URL in .env or environment (e.g.
+postgresql+psycopg2://user:pass@localhost:5432/campus_analytics)
 or fill sqlalchemy.url in alembic.ini. The password never lives in the repo.
 """
 
@@ -10,10 +11,14 @@ from logging.config import fileConfig
 from pathlib import Path
 
 from alembic import context
+from dotenv import load_dotenv
 from sqlalchemy import engine_from_config, pool
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(REPO_ROOT / ".env", override=False)
+
 # Make `video_analytics` importable without `pip install -e .`
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from video_analytics.storage.models import Base  # noqa: E402
 
@@ -61,4 +66,3 @@ if context.is_offline_mode():
     run_migrations_offline()
 else:
     run_migrations_online()
-

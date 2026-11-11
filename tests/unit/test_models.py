@@ -5,19 +5,31 @@ import os
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from video_analytics.storage.models import (
+     COUNT_VALIDATIONS_VIEW_SQL,
+    Annotator,
     Base,
     Camera,
     CountingLine,
+    CountValidation,
+    Dataset,
+    DatasetSplit,
     DetectionEvent,
+    EdgeDevice,
+    EvaluationMetricByClass,
+    EvaluationRun,
+    HardwareConfig,
     ModelVersion,
     ObjectClass,
     PipelineRun,
+    Role,
     Track,
+    User,
+    VideoSession,
 )
 
 T0 = datetime(2022, 5, 17, 14, 0, tzinfo=timezone.utc)
@@ -31,9 +43,12 @@ def session():
         @event.listens_for(engine, "connect")
         def _fk_on(dbapi_conn, _):
             dbapi_conn.execute("PRAGMA foreign_keys=ON")
+    with engine.begin() as conn:
+        conn.execute(text("DROP VIEW IF EXISTS v_count_validations"))
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     with Session(engine) as s:
+        s.execute(text(COUNT_VALIDATIONS_VIEW_SQL))
         s.add_all(
             [
                 ObjectClass(class_id=i, class_name=n)
@@ -44,6 +59,8 @@ def session():
         )
         s.commit()
         yield s
+    with engine.begin() as conn:
+        conn.execute(text("DROP VIEW IF EXISTS v_count_validations"))
     Base.metadata.drop_all(engine)
 
 
@@ -235,4 +252,212 @@ def test_bad_enum_values_rejected(session, run):
     session.add(ev)
     with pytest.raises(IntegrityError):
         session.commit()
+
+
+def test_req_cva_08_rbac_roles_and_case_insensitive_soft_delete_users(session):
+    """[REQ-CVA-08] Verify Role check constraint and case-insensitive partial unique indexes on User."""
+    session.add(Role(role_name="SuperRoot"))
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+
+    admin_role = Role(role_name="Admin", description="Full system administrator")
+    session.add(admin_role)
+    session.flush()
+
+    u1 = User(
+        role_id=admin_role.role_id,
+        username="MayDMoeKo",
+        email="MayD@ucsy.edu.mm",
+        password_hash="scrypt:32768:8:1$saltsalt$hashhash",
+    )
+    session.add(u1)
+    session.commit()
+
+    # Case-insensitive duplicate username must fail while active
+    session.add(
+        User(
+            role_id=admin_role.role_id,
+            username="maydmoeko",
+            email="other@ucsy.edu.mm",
+            password_hash="scrypt:32768:8:1$saltsalt$hashhash",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+
+    # Soft-deleting u1 allows re-registering the same username and email
+    u1_db = session.scalars(select(User)).one()
+    u1_db.soft_delete()
+    session.commit()
+
+    u2 = User(
+        role_id=admin_role.role_id,
+        username="maydmoeko",
+        email="mayd@ucsy.edu.mm",
+        password_hash="scrypt:32768:8:1$saltsalt$hashhash2",
+    )
+    session.add(u2)
+    session.commit()
+    active_users = session.scalars(select(User).where(User.not_deleted())).all()
+    assert len(active_users) == 1 and active_users[0].user_id == u2.user_id
+
+
+def test_req_cva_08_edge_device_camera_fk_and_soft_delete_ip_reuse(session):
+    """[REQ-CVA-08] Verify EdgeDevice links to Camera.edge_device_id and supports IP reuse after soft delete."""
+    pi1 = EdgeDevice(device_type="Raspberry Pi 3 Model B+", ip_address="192.168.10.50")
+    session.add(pi1)
+    session.flush()
+
+    cam = Camera(
+        name="gate-a-relayed",
+        source_type="rtsp",
+        rtsp_url="rtsp://192.168.10.50:8554/gate_a",
+        edge_device_id=pi1.edge_device_id,
+    )
+    session.add(cam)
+    session.commit()
+    assert cam.edge_device is not None and cam.edge_device.ip_address == "192.168.10.50"
+
+    # Duplicate active IP fails, then succeeds after soft delete
+    session.add(EdgeDevice(device_type="Raspberry Pi 3 Model B+", ip_address="192.168.10.50"))
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+
+    pi1_db = session.get(EdgeDevice, pi1.edge_device_id)
+    assert pi1_db is not None
+    pi1_db.soft_delete()
+    session.commit()
+
+    pi2 = EdgeDevice(device_type="Raspberry Pi 4", ip_address="192.168.10.50")
+    session.add(pi2)
+    session.commit()
+    assert pi2.edge_device_id != pi1.edge_device_id
+
+
+def test_req_cva_08_dataset_splits_enforce_web_supplement_train_only(session):
+    """[REQ-CVA-08] Verify VideoSession, Dataset, Annotator, and DatasetSplit web-supplement train-only check."""
+    vs = VideoSession(
+        session_code="2022-05-17_pm",
+        source_dir="data/raw/video_records/2022-05-17_pm",
+        start_time=T0,
+        fps=25.0,
+    )
+    ds = Dataset(
+        name="campus6",
+        version="v1.0",
+        data_yaml_path="data/datasets/campus6/data.yaml",
+    )
+    ann = Annotator(name="May D Moe Ko")
+    session.add_all([vs, ds, ann])
+    session.commit()
+
+    # Web supplement image (session_id=None) is allowed in 'train'
+    s_train = DatasetSplit(
+        dataset_id=ds.dataset_id,
+        session_id=None,
+        split_type="train",
+        image_path="data/datasets/campus6/images/web_bus_01.jpg",
+        label_path="data/datasets/campus6/labels/web_bus_01.txt",
+    )
+    session.add(s_train)
+    session.commit()
+
+    # Web supplement image (session_id=None) MUST be rejected in 'val' or 'test'
+    session.add(
+        DatasetSplit(
+            dataset_id=ds.dataset_id,
+            session_id=None,
+            split_type="test",
+            image_path="data/datasets/campus6/images/web_bus_02.jpg",
+            label_path="data/datasets/campus6/labels/web_bus_02.txt",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+
+
+def test_req_cva_08_evaluation_runs_and_clamped_count_validations_view(session):
+    """[REQ-CVA-08] Verify Domain 3 evaluation tables and v_count_validations clamped accuracy_pct."""
+    det = ModelVersion(
+        name="yolov8s",
+        version="8.1-fp32",
+        kind="detector",
+        weights_path="models/weights/yolov8s.pt",
+    )
+    hw = HardwareConfig(gpu="NVIDIA GeForce GTX 1080", ram_gb=16, os="Ubuntu 22.04")
+    session.add_all([det, hw])
+    session.commit()
+
+    # Missing both dataset_id and clip_ref must fail ck_evaluation_runs_target
+    session.add(
+        EvaluationRun(
+            experiment_code="E3",
+            detector_model_id=det.model_id,
+            config_id=hw.config_id,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.commit()
+    session.rollback()
+
+    det = session.scalars(select(ModelVersion)).one()
+    hw = session.scalars(select(HardwareConfig)).one()
+    ev_run = EvaluationRun(
+        experiment_code="E3",
+        clip_ref="data/raw/video_records/2022-05-17_pm/clip01.mp4",
+        detector_model_id=det.model_id,
+        config_id=hw.config_id,
+        mota=81.2,
+        idf1=78.5,
+        id_switches=2,
+        gt_tracks=60,
+        id_switch_rate=3.33,
+    )
+    session.add(ev_run)
+    session.flush()
+
+    session.add_all(
+        [
+            EvaluationMetricByClass(
+                run_id=ev_run.run_id,
+                class_id=2,
+                precision=0.92,
+                recall=0.89,
+                f1_score=0.905,
+                map_50=0.94,
+                map_50_95=0.71,
+            ),
+            # GT=10, System=9 -> accuracy_pct = 90.0%
+            CountValidation(
+                run_id=ev_run.run_id,
+                class_id=2,
+                direction="IN",
+                manual_ground_truth_count=10,
+                system_output_count=9,
+            ),
+            # GT=5, System=12 -> raw (1 - 7/5)*100 = -40% -> clamped to 0.0%
+            CountValidation(
+                run_id=ev_run.run_id,
+                class_id=0,
+                direction="OUT",
+                manual_ground_truth_count=5,
+                system_output_count=12,
+            ),
+        ]
+    )
+    session.commit()
+
+    rows = session.execute(
+        text(
+            "SELECT class_id, direction, accuracy_pct "
+            "FROM v_count_validations ORDER BY class_id ASC"
+        )
+    ).all()
+    assert len(rows) == 2
+    assert rows[0][0] == 0 and rows[0][1] == "OUT" and pytest.approx(rows[0][2]) == 0.0
+    assert rows[1][0] == 2 and rows[1][1] == "IN" and pytest.approx(rows[1][2]) == 90.0
 
