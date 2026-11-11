@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% block title %}Live Gate Stream · UCSY Campus Video Analytics{% endblock %}
+
+{% block content %}
+<div id="liveTelemetryRoot">
+  <div class="row g-3 mb-4">
+    <div class="col-6 col-xl-3">
+      <div class="cva-card p-3">
+        <div class="cva-muted small fw-semibold">TOTAL ENTERED (IN)</div>
+        <div id="kpiTotalIn" class="cva-kpi-value mt-1" style="color: var(--cva-in);">{{ stats.total_in }}</div>
+      </div>
+    </div>
+    <div class="col-6 col-xl-3">
+      <div class="cva-card p-3">
+        <div class="cva-muted small fw-semibold">TOTAL EXITED (OUT)</div>
+        <div id="kpiTotalOut" class="cva-kpi-value mt-1" style="color: var(--cva-out);">{{ stats.total_out }}</div>
+      </div>
+    </div>
+    <div class="col-6 col-xl-3">
+      <div class="cva-card p-3">
+        <div class="cva-muted small fw-semibold">ESTIMATED ON CAMPUS</div>
+        <div id="kpiActiveInside" class="cva-kpi-value mt-1" style="color: var(--cva-inside);">{{ stats.active_inside }}</div>
+      </div>
+    </div>
+    <div class="col-6 col-xl-3">
+      <div class="cva-card p-3">
+        <div class="cva-muted small fw-semibold">PIPELINE THROUGHPUT</div>
+        <div class="d-flex align-items-baseline gap-2 mt-1">
+          <span id="kpiFps" class="cva-kpi-value">{{ "%.1f"|format(stats.fps) }}</span>
+          <span class="cva-muted small">FPS (<span id="kpiLatency">{{ "%.1f"|format(stats.inference_ms) }} ms</span>)</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="row g-4">
+    <div class="col-lg-8">
+      <div class="cva-card">
+        <div class="cva-card-header d-flex justify-content-between align-items-center">
+          <span>Camera: <strong>{{ stats.camera_name }}</strong></span>
+          <span id="streamStatusBadge" class="badge bg-secondary">{{ stats.status|upper }}</span>
+        </div>
+        <div class="p-3">
+          <img class="cva-video-frame" src="{{ url_for('api.video_feed') }}" alt="Live annotated MJPEG campus stream">
+        </div>
+        {% if current_user and current_user.can_operate %}
+        <div class="px-3 pb-3 border-top pt-3" style="border-color: var(--cva-border) !important;">
+          <form id="startStreamForm" class="row g-2 align-items-center">
+            <div class="col-md-8">
+              <input id="videoSourceInput" list="clipSuggestions" class="form-control form-control-sm"
+                     placeholder="Relative .mp4 path (e.g. data/raw/video_records/...) or rtsp://..."
+                     value="{{ available_clips[0] if available_clips else '' }}" required>
+              <datalist id="clipSuggestions">
+                {% for clip in available_clips %}
+                  <option value="{{ clip }}"></option>
+                {% endfor %}
+              </datalist>
+            </div>
+            <div class="col-md-4 d-flex gap-2">
+              <button type="submit" class="btn btn-sm btn-primary flex-grow-1">Start Stream</button>
+              <button type="button" id="stopStreamBtn" class="btn btn-sm btn-outline-danger">Stop</button>
+            </div>
+          </form>
+          <div id="streamActionFeedback" class="small cva-muted mt-2"></div>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="col-lg-4 d-flex flex-column gap-4">
+      <div class="cva-card">
+        <div class="cva-card-header d-flex justify-content-between align-items-center">
+          <span>6-Class Gate Breakdown</span>
+          <a href="{{ url_for('api.api_export_csv') }}" class="btn btn-sm btn-outline-primary py-0">Export CSV</a>
+        </div>
+        <div class="table-responsive p-2">
+          <table class="table table-sm align-middle mb-0">
+            <thead>
+              <tr class="cva-muted small">
+                <th>Class</th>
+                <th class="text-end">IN</th>
+                <th class="text-end">OUT</th>
+                <th class="text-end">Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for cls_name, counts in stats.counts_by_class.items() %}
+              <tr>
+                <td class="text-capitalize fw-medium">{{ cls_name }}</td>
+                <td id="cls-in-{{ cls_name }}" class="text-end">{{ counts.IN }}</td>
+                <td id="cls-out-{{ cls_name }}" class="text-end">{{ counts.OUT }}</td>
+                <td id="cls-tot-{{ cls_name }}" class="text-end fw-semibold">{{ counts.IN + counts.OUT }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="cva-card flex-grow-1">
+        <div class="cva-card-header">Recent Gate Crossings</div>
+        <div class="table-responsive p-2">
+          <table class="table table-sm align-middle mb-0">
+            <thead>
+              <tr class="cva-muted small">
+                <th>Track</th>
+                <th>Class</th>
+                <th>Dir</th>
+                <th>Line</th>
+                <th>UTC Time</th>
+              </tr>
+            </thead>
+            <tbody id="recentEventsBody">
+              {% for ev in stats.recent_events[:10] %}
+              <tr>
+                <td>#{{ ev.tracker_track_id }}</td>
+                <td class="text-capitalize">{{ ev.class_name }}</td>
+                <td>
+                  <span class="{{ 'cva-pill-in' if ev.direction == 'IN' else 'cva-pill-out' }}">{{ ev.direction }}</span>
+                </td>
+                <td>{{ ev.line_name }}</td>
+                <td class="cva-muted small">{{ ev.event_timestamp[:19]|replace('T', ' ') }}</td>
+              </tr>
+              {% else %}
+              <tr>
+                <td colspan="5" class="text-center cva-muted py-3">No crossing events recorded yet.</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+

@@ -1,0 +1,146 @@
+/* Dual Light / Dark Mode Semantic Theme System — Campus Video Analytics Platform (UCSY) */
+
+:root,
+[data-bs-theme="light"] {
+  --cva-bg: #f4f7fb;
+  --cva-nav-bg: #ffffff;
+  --cva-surface: #ffffff;
+  --cva-surface-alt: #eef3f9;
+  --cva-border: #d8e2ef;
+  --cva-text: #0f172a;
+  --cva-muted: #52627a;
+  --cva-accent: #2563eb;
+  --cva-accent-soft: rgba(37, 99, 235, 0.12);
+  --cva-in: #059669;
+  --cva-in-soft: rgba(5, 150, 105, 0.12);
+  --cva-out: #d97706;
+  --cva-out-soft: rgba(217, 119, 6, 0.13);
+  --cva-inside: #7c3aed;
+  --cva-inside-soft: rgba(124, 58, 237, 0.12);
+  --cva-chart-grid: rgba(15, 23, 42, 0.08);
+  --cva-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
+}
+
+[data-bs-theme="dark"] {
+  --cva-bg: #0b1120;
+  --cva-nav-bg: #0f172a;
+  --cva-surface: #131c2e;
+  --cva-surface-alt: #1b2740;
+  --cva-border: #263654;
+  --cva-text: #f1f5f9;
+  --cva-muted: #94a3b8;
+  --cva-accent: #38bdf8;
+  --cva-accent-soft: rgba(56, 189, 248, 0.14);
+  --cva-in: #34d399;
+  --cva-in-soft: rgba(52, 211, 153, 0.15);
+  --cva-out: #fbbf24;
+  --cva-out-soft: rgba(251, 191, 36, 0.15);
+  --cva-inside: #a78bfa;
+  --cva-inside-soft: rgba(167, 139, 250, 0.16);
+  --cva-chart-grid: rgba(241, 245, 249, 0.1);
+  --cva-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+
+body {
+  background-color: var(--cva-bg);
+  color: var(--cva-text);
+  font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  min-height: 100vh;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.cva-navbar {
+  background-color: var(--cva-nav-bg);
+  border-bottom: 1px solid var(--cva-border);
+  box-shadow: var(--cva-shadow);
+}
+
+.cva-card {
+  background-color: var(--cva-surface);
+  border: 1px solid var(--cva-border);
+  border-radius: 0.85rem;
+  box-shadow: var(--cva-shadow);
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.cva-card-header {
+  background-color: var(--cva-surface-alt);
+  border-bottom: 1px solid var(--cva-border);
+  border-top-left-radius: 0.85rem;
+  border-top-right-radius: 0.85rem;
+  padding: 0.75rem 1.1rem;
+  font-weight: 600;
+}
+
+.cva-muted {
+  color: var(--cva-muted) !important;
+}
+
+.cva-kpi-value {
+  font-size: 2rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+
+.cva-pill-in {
+  background-color: var(--cva-in-soft);
+  color: var(--cva-in);
+  font-weight: 600;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+}
+
+.cva-pill-out {
+  background-color: var(--cva-out-soft);
+  color: var(--cva-out);
+  font-weight: 600;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+}
+
+.cva-role-badge {
+  background-color: var(--cva-accent-soft);
+  color: var(--cva-accent);
+  border: 1px solid var(--cva-border);
+  font-weight: 600;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+}
+
+.cva-video-frame {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  background-color: #0b0f19;
+  border-radius: 0.65rem;
+  border: 1px solid var(--cva-border);
+}
+
+.cva-theme-btn {
+  border: 1px solid var(--cva-border);
+  background-color: var(--cva-surface-alt);
+  color: var(--cva-text);
+  border-radius: 999px;
+  padding: 0.32rem 0.8rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cva-theme-btn:hover {
+  border-color: var(--cva-accent);
+  color: var(--cva-accent);
+}
+
+.cva-login-shell {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+}
+

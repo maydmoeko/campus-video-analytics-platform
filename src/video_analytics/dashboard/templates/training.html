@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+{% block title %}Benchmarks &amp; FP32 Training · UCSY Campus Video Analytics{% endblock %}
+
+{% block content %}
+<div class="row g-4">
+  <div class="col-lg-8">
+    <div class="cva-card mb-4">
+      <div class="cva-card-header">Thesis Benchmark Runs (Experiments E1–E4)</div>
+      <div class="table-responsive p-2">
+        <table class="table table-sm align-middle mb-0">
+          <thead>
+            <tr class="cva-muted small">
+              <th>Run</th>
+              <th>Exp</th>
+              <th>mAP@0.5</th>
+              <th>MOTA</th>
+              <th>IDF1</th>
+              <th>IDSW %</th>
+              <th>FPS</th>
+              <th>Latency</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for r in bench.eval_runs %}
+            <tr>
+              <td>#{{ r.run_id }}</td>
+              <td><span class="badge bg-info-subtle text-info-emphasis">{{ r.experiment_code }}</span></td>
+              <td>{{ "%.3f"|format(r.map_50) if r.map_50 is not none else "—" }}</td>
+              <td>{{ "%.1f%%"|format(r.mota) if r.mota is not none else "—" }}</td>
+              <td>{{ "%.1f%%"|format(r.idf1) if r.idf1 is not none else "—" }}</td>
+              <td>{{ "%.2f%%"|format(r.id_switch_rate) if r.id_switch_rate is not none else "—" }}</td>
+              <td>{{ "%.1f"|format(r.avg_fps) if r.avg_fps is not none else "—" }}</td>
+              <td>{{ "%.1f ms"|format(r.latency_ms) if r.latency_ms is not none else "—" }}</td>
+            </tr>
+            {% else %}
+            <tr>
+              <td colspan="8" class="text-center cva-muted py-3">No evaluation runs recorded yet. Run <code>scripts/evaluate.py</code>.</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="cva-card">
+      <div class="cva-card-header">Counting Accuracy Validations (<code>v_count_validations</code>)</div>
+      <div class="table-responsive p-2">
+        <table class="table table-sm align-middle mb-0">
+          <thead>
+            <tr class="cva-muted small">
+              <th>Eval Run</th>
+              <th>Class</th>
+              <th>Direction</th>
+              <th class="text-end">Manual GT</th>
+              <th class="text-end">System Count</th>
+              <th class="text-end">Accuracy</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for v in bench.count_validations %}
+            <tr>
+              <td>#{{ v.run_id }}</td>
+              <td class="text-capitalize">{{ campus_classes.get(v.class_id, v.class_id) }}</td>
+              <td>{{ v.direction }}</td>
+              <td class="text-end">{{ v.manual_ground_truth_count }}</td>
+              <td class="text-end">{{ v.system_output_count }}</td>
+              <td class="text-end fw-semibold">{{ "%.1f%%"|format(v.accuracy_pct) if v.accuracy_pct is not none else "—" }}</td>
+            </tr>
+            {% else %}
+            <tr>
+              <td colspan="6" class="text-center cva-muted py-3">No count validations recorded yet.</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-4">
+    <div class="cva-card mb-4">
+      <div class="cva-card-header">GTX 1080 FP32 Fine-Tuning (<code>amp=False</code>)</div>
+      <div class="p-3">
+        <p class="small cva-muted">
+          Status: <strong>{{ training_state.status|upper }}</strong>
+          (Pascal GP104 single-GPU mutex enforced; concurrent jobs return <code>409 Conflict</code>).
+        </p>
+        {% if current_user and current_user.is_admin %}
+        <form id="trainForm">
+          <div class="mb-3">
+            <label for="trainScaleSelect" class="form-label small fw-semibold">YOLOv8 Scale</label>
+            <select id="trainScaleSelect" class="form-select form-select-sm">
+              <option value="yolov8n">yolov8n (Speed Baseline)</option>
+              <option value="yolov8s" selected>yolov8s (Primary Balanced)</option>
+              <option value="yolov8m">yolov8m (Accuracy Comparison)</option>
+            </select>
+          </div>
+          <div class="row g-2 mb-3">
+            <div class="col-6">
+              <label for="trainEpochsInput" class="form-label small fw-semibold">Epochs</label>
+              <input id="trainEpochsInput" type="number" min="1" max="300" value="50" class="form-control form-control-sm">
+            </div>
+            <div class="col-6">
+              <label for="trainBatchInput" class="form-label small fw-semibold">Batch Size</label>
+              <input id="trainBatchInput" type="number" min="1" max="64" value="8" class="form-control form-control-sm">
+            </div>
+          </div>
+          <div class="form-check mb-3">
+            <input id="trainDryRunCheck" class="form-check-input" type="checkbox" checked>
+            <label class="form-check-label small" for="trainDryRunCheck">Dry-run validation &amp; DB registration only</label>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm w-100 fw-semibold">Launch FP32 Training</button>
+        </form>
+        <div id="trainFeedback" class="small cva-muted mt-2"></div>
+        {% else %}
+        <div class="alert alert-secondary small mb-0">Admin role required to trigger GPU training jobs.</div>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="cva-card">
+      <div class="cva-card-header">Registered Model Versions</div>
+      <ul class="list-group list-group-flush">
+        {% for m in bench.models %}
+        <li class="list-group-item bg-transparent d-flex justify-content-between align-items-center" style="color: var(--cva-text); border-color: var(--cva-border);">
+          <div>
+            <div class="fw-semibold">{{ m.name }} <span class="small cva-muted">({{ m.version }})</span></div>
+            <div class="small cva-muted">{{ m.weights_path or "tracker config" }}</div>
+          </div>
+          <span class="badge bg-secondary">{{ m.kind }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
