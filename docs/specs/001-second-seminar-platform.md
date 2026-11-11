@@ -44,14 +44,14 @@
   - **Then** environment variables (`${VAR:-default}`) are interpolated, `half` defaults to `False` (enforcing `FP32` for Pascal GTX 1080), and the 6 campus classes `{0: person, 1: bicycle, 2: car, 3: motorcycle, 4: bus, 5: truck}` are validated.
 
 - **`[REQ-CVA-07]` (Centroid Side-Change Virtual Line Counting Without Double Counting):**
-  - **Given** a configured `CountingLine` (`endpoints=[(x1, y1), (x2, y2)]`) and a tracked object (`track_id`, `class_id`, trajectory of centroids),
-  - **When** the object's centroid crosses from one side of the line to the other between consecutive frames,
-  - **Then** `VirtualLineCounter` emits a single `CrossingEvent(track_id, line_id, class_id, direction='IN'|'OUT')` and ignores subsequent jitter/oscillations of the same `track_id` in the same direction.
+  - **Given** a configured `CountingLine` (`coordinates=[A, B]`, `frame_width`, `frame_height`, `in_direction IN ('positive', 'negative')` using cross-product $(B - A) \times (P - A)$) and a tracked object (`tracker_track_id`, confidence-weighted majority `class_id`, trajectory of centroids),
+  - **When** the object's centroid crosses the line segment between consecutive frames while `deactivated_at IS NULL`,
+  - **Then** `VirtualLineCounter` scales coordinates proportionally if frame dimensions differ from `(frame_width, frame_height)`, resolves `direction='IN'|'OUT'` from `in_direction`, emits at most **one** `CrossingEvent` per `(track_id, line_id)`, and ignores any subsequent boundary jitter/oscillations of that `track_id` on the same `line_id`.
 
-- **`[REQ-CVA-08]` (Normalized 4-Domain 3NF Relational Storage):**
-  - **Given** a SQLAlchemy session (`PostgreSQL` for multi-user runtime / `sqlite:///:memory:` in unit & integration tests),
-  - **When** Domain 0 (`Role`, `User` with `'Admin' | 'Operator' | 'Viewer'`), Domain 1 (`EdgeDevice`, `Camera`, `ObjectClass` [6 classes], `ModelVersion`, `CountingLine`, `Track` [`status IN ('active', 'closed')`], `DetectionEvent`), Domain 2 (`Dataset` with `created_by`, `Annotator`, `Annotation`, `DatasetSplit`), and Domain 3 (`HardwareConfig`, `EvaluationRun` with `executed_by`, `EvaluationMetricByClass`, `CountValidation`) records are persisted via `AnalyticsRepository`,
-  - **Then** `detection_events` stores `track_id`, `line_id`, `direction` (`IN`/`OUT`), `event_timestamp`, relative `frame_ref`, and `confidence_score` (preserving 3NF by resolving `class_id` and `camera_id` via `tracks`), file columns store relative paths only, and `AnalyticsRepository` returns accurate hourly and per-class `IN`/`OUT` summaries.
+- **`[REQ-CVA-08]` (Reviewed 3NF Operational Storage, 3-Tier UTC Audit Timestamps & Dialect Portability):**
+  - **Given** the implemented Seminar-2 schema (`docs/schema_seminar2.sql`, `storage/models.py`, `migrations/versions/0001_initial_seminar2.py`) running on PostgreSQL or `sqlite:///:memory:` (`BigIntPK`, `JSONType`, `UTCDateTime`),
+  - **When** the 7 Seminar-2 tables (`ObjectClass` [seeded `0..5`], `Camera` [`TimestampMixin + SoftDeleteMixin`, partial unique `ux_cameras_name` where `deleted_at IS NULL`], `ModelVersion` [`kind IN ('detector','tracker')`], `CountingLine` [`deactivated_at IS NULL` = active], `PipelineRun` [`recorded_start_at`, `TimestampMixin`], `Track` [`UNIQUE(pipeline_run_id, tracker_track_id)`], and append-only `DetectionEvent` [`CreatedMixin`, `UNIQUE(track_id, line_id)`]) are used via `AnalyticsRepository`,
+  - **Then** `AnalyticsRepository` validates `detector_model.kind == 'detector'` and `tracker_model.kind == 'tracker'`, filters soft-deleted cameras via `Camera.not_deleted()`, stores UTC-aware `event_timestamp = recorded_start_at + video_time_s` (measuring `E4` lag via `created_at - event_timestamp`), rejects naive datetimes/absolute paths/RTSP credentials, and returns accurate hourly and per-class `IN`/`OUT` summaries.
 
 - **`[REQ-CVA-09]` (End-to-End Pipeline Orchestrator & Singleton Model Lifecycle):**
   - **Given** a recorded video clip or frame iterable, a detector, a tracker, and a virtual line counter,

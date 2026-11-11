@@ -1,18 +1,18 @@
-# Directional Virtual Counting Lines per Camera (Slide 24)
-# Rule: Each ByteTrack ID keeps its previous centroid. A count is triggered when the
-# centroid moves from one side of the line to the other between consecutive frames.
-# Each track ID is counted at most once per direction (IN / OUT).
+# Directional Virtual Counting Lines per Camera (Slide 24, docs/schema_seminar2.sql & ADR-0002)
+# Rule: With endpoints A -> B and cross = (B - A) x (P - A) for centroid P:
+#   - 'positive': IN = crossing from cross < 0 side to cross > 0 side
+#   - 'negative': IN = crossing from cross > 0 side (below horizontal A->B) to cross < 0 side (above A->B)
+# Active lines have deactivated_at IS NULL. Each track is counted at most once per line: UNIQUE(track_id, line_id).
 cameras:
   gate_a_cam_01:
     location: "UCSY Main Entrance Gate A"
+    source_type: "file"
     lines:
       - line_id: 1
         name: "main_gate_line"
-        orientation: "horizontal"
-        endpoints:
+        frame_width: 1280
+        frame_height: 720
+        coordinates:
           - {x: 150, y: 420}
           - {x: 1130, y: 420}
-        in_direction: "below_to_above"
-        out_direction: "above_to_below"
-        is_active: true
-
+        in_direction: "negative"
