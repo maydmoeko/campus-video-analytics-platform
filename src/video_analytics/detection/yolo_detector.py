@@ -1,0 +1,126 @@
+"""Singleton YOLOv8 FP32 object detector supporting Campus6 (`nc=6`) and COCO (`nc=80`) weights."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+import numpy as np
+
+from video_analytics.common.config import (
+    EXPECTED_CAMPUS_CLASSES,
+    ConfigValidationError,
+    ModelConfig,
+    load_model_config,
+)
+
+
+@dataclass(frozen=True)
+class Detection:
+    """Single 2D object detection normalized to the 6 Campus classes (`0..5`)."""
+
+    bbox_xyxy: tuple[float, float, float, float]
+    confidence: float
+    class_id: int
+    class_name: str
+
+    @property
+    def centroid(self) -> tuple[float, float]:
+        x1, y1, x2, y2 = self.bbox_xyxy
+        return ((x1 + x2) * 0.5, (y1 + y2) * 0.5)
+
+
+class DetectorProtocol(Protocol):
+    """Pluggable detector contract for `PipelineOrchestrator` and unit tests."""
+
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        """Run object detection on a single BGR frame."""
+
+
+class YOLODetector:
+    """Singleton Ultralytics YOLOv8 wrapper enforcing FP32 (`half=False`) on Pascal GTX 1080."""
+
+    def __init__(
+        self,
+        config: ModelConfig | None = None,
+        *,
+        repo_root: Path | None = None,
+    ) -> None:
+        self.config = config or load_model_config()
+        if self.config.half is not False:
+            raise ConfigValidationError(
+                "GTX 1080 Pascal GP104 requires FP32 inference (half=False)."
+            )
+        self._repo_root = repo_root or Path(__file__).resolve().parents[3]
+        self._model = None
+        self._num_model_classes: int | None = None
+
+    @staticmethod
+    def resolve_campus_class_id(
+        raw_class_id: int,
+        *,
+        num_model_classes: int,
+        cfg: ModelConfig,
+    ) -> int | None:
+        """Map raw model class index to Campus6 `0..5` (identity for `nc=6`, remapped for `nc=80`)."""
+        if num_model_classes == len(EXPECTED_CAMPUS_CLASSES):
+            return raw_class_id if raw_class_id in cfg.classes else None
+        return cfg.coco_class_map.get(raw_class_id)
+
+    def _ensure_loaded(self) -> None:
+        if self._model is not None:
+            return
+        from ultralytics import YOLO
+
+        weights_file = self._repo_root / self.config.weights_path
+        target_weights = str(weights_file) if weights_file.is_file() else f"{self.config.scale}.pt"
+        self._model = YOLO(target_weights)
+        names = getattr(self._model, "names", None) or {}
+        self._num_model_classes = len(names) if names else 80
+
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        """Run single-frame FP32 inference and return Campus6-filtered detections."""
+        self._ensure_loaded()
+        assert self._model is not None and self._num_model_classes is not None
+
+        results = self._model.predict(
+            source=frame,
+            imgsz=self.config.imgsz,
+            conf=self.config.conf_threshold,
+            iou=self.config.iou_threshold,
+            device=self.config.device,
+            half=False,
+            verbose=False,
+        )
+        if not results:
+            return []
+
+        boxes = results[0].boxes
+        if boxes is None or len(boxes) == 0:
+            return []
+
+        xyxy_arr = boxes.xyxy.detach().cpu().numpy()
+        conf_arr = boxes.conf.detach().cpu().numpy()
+        cls_arr = boxes.cls.detach().cpu().numpy().astype(int)
+
+        detections: list[Detection] = []
+        for idx in range(len(cls_arr)):
+            campus_cls = self.resolve_campus_class_id(
+                int(cls_arr[idx]),
+                num_model_classes=self._num_model_classes,
+                cfg=self.config,
+            )
+            if campus_cls is None:
+                continue
+            x1, y1, x2, y2 = (float(v) for v in xyxy_arr[idx])
+            detections.append(
+                Detection(
+                    bbox_xyxy=(x1, y1, x2, y2),
+                    confidence=float(conf_arr[idx]),
+                    class_id=campus_cls,
+                    class_name=self.config.classes[campus_cls],
+                )
+            )
+        return detections
+
