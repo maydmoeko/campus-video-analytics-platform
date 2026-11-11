@@ -1,0 +1,245 @@
+"""Directional virtual counting line engine (`[REQ-CVA-07]`, `ADR-0002`).
+
+Implements:
+  * Proportional endpoint scaling when frame resolution differs from `(frame_width, frame_height)`
+  * Cross-product side detection `(B - A) x (P - A)` with exact-on-line (`cross == 0`) persistence
+  * Proper segment intersection check so trajectories passing outside `[A, B]` do not trigger
+  * Strict single-count deduplication per `(line_id, tracker_track_id)` matching DB `uq_detection_events_track_line`
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES, CountingLineSpec
+from video_analytics.tracking.bytetrack_wrapper import TrackedObject
+
+_EPS = 1e-6
+
+
+@dataclass(frozen=True)
+class CrossingEvent:
+    """Verified line-crossing event ready for `AnalyticsRepository.record_crossing_event`."""
+
+    line_id: int
+    line_name: str
+    tracker_track_id: int
+    class_id: int
+    class_name: str
+    direction: str  # 'IN' | 'OUT'
+    frame_index: int
+    video_time_s: float
+    centroid: tuple[float, float]
+    confidence: float
+
+
+@dataclass(frozen=True)
+class LineCountSummary:
+    """In-memory running IN/OUT counters across all classes (`0..5`)."""
+
+    total_in: int
+    total_out: int
+    by_class: dict[int, dict[str, int | str]]
+
+    @property
+    def active_inside(self) -> int:
+        return max(0, self.total_in - self.total_out)
+
+
+def _cross_product(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    px: float,
+    py: float,
+) -> float:
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+
+
+def _point_on_segment(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> bool:
+    return (
+        min(ax, bx) - _EPS <= px <= max(ax, bx) + _EPS
+        and min(ay, by) - _EPS <= py <= max(ay, by) + _EPS
+    )
+
+
+def _segments_intersect(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    a: tuple[float, float],
+    b: tuple[float, float],
+) -> bool:
+    """Return True if motion segment `p1 -> p2` intersects counting segment `a -> b`."""
+    p1x, p1y = p1
+    p2x, p2y = p2
+    ax, ay = a
+    bx, by = b
+
+    d1 = _cross_product(ax, ay, bx, by, p1x, p1y)
+    d2 = _cross_product(ax, ay, bx, by, p2x, p2y)
+    d3 = _cross_product(p1x, p1y, p2x, p2y, ax, ay)
+    d4 = _cross_product(p1x, p1y, p2x, p2y, bx, by)
+
+    if ((d1 > _EPS and d2 < -_EPS) or (d1 < -_EPS and d2 > _EPS)) and (
+        (d3 > _EPS and d4 < -_EPS) or (d3 < -_EPS and d4 > _EPS)
+    ):
+        return True
+
+    if abs(d1) <= _EPS and _point_on_segment(p1x, p1y, ax, ay, bx, by):
+        return True
+    if abs(d2) <= _EPS and _point_on_segment(p2x, p2y, ax, ay, bx, by):
+        return True
+    if abs(d3) <= _EPS and _point_on_segment(ax, ay, p1x, p1y, p2x, p2y):
+        return True
+    if abs(d4) <= _EPS and _point_on_segment(bx, by, p1x, p1y, p2x, p2y):
+        return True
+    return False
+
+
+class VirtualLineCounter:
+    """Stateful O(T * L) virtual gate counter enforcing at most one count per `(line_id, track_id)`."""
+
+    def __init__(self, lines: Sequence[CountingLineSpec]) -> None:
+        if not lines:
+            raise ValueError("VirtualLineCounter requires at least one CountingLineSpec.")
+        self._lines: dict[int, CountingLineSpec] = {}
+        for idx, spec in enumerate(lines, start=1):
+            lid = spec.line_id if spec.line_id is not None else idx
+            if spec.in_direction not in {"positive", "negative"}:
+                raise ValueError(
+                    f"Line {spec.name!r} has invalid in_direction={spec.in_direction!r}"
+                )
+            self._lines[lid] = CountingLineSpec(
+                line_id=lid,
+                name=spec.name,
+                frame_width=spec.frame_width,
+                frame_height=spec.frame_height,
+                coordinates=spec.coordinates,
+                in_direction=spec.in_direction,
+            )
+
+        # (line_id, tracker_track_id) -> (last_nonzero_side, anchor_centroid)
+        self._last_side: dict[tuple[int, int], tuple[int, tuple[float, float]]] = {}
+        self._counted: set[tuple[int, int]] = set()
+        self._counts_by_class: dict[int, dict[str, int]] = {
+            cid: {"IN": 0, "OUT": 0} for cid in EXPECTED_CAMPUS_CLASSES
+        }
+
+    @property
+    def lines(self) -> tuple[CountingLineSpec, ...]:
+        return tuple(self._lines.values())
+
+    def reset(self) -> None:
+        self._last_side.clear()
+        self._counted.clear()
+        for cid in self._counts_by_class:
+            self._counts_by_class[cid]["IN"] = 0
+            self._counts_by_class[cid]["OUT"] = 0
+
+    def scaled_endpoints(
+        self,
+        line_id: int,
+        *,
+        frame_size: tuple[int, int] | None = None,
+    ) -> tuple[tuple[float, float], tuple[float, float]]:
+        """Return `(A, B)` endpoints scaled proportionally to `frame_size=(width, height)`."""
+        spec = self._lines[line_id]
+        (x1, y1), (x2, y2) = spec.coordinates
+        if frame_size is None:
+            return ((float(x1), float(y1)), (float(x2), float(y2)))
+
+        fw, fh = frame_size
+        sx = fw / spec.frame_width if spec.frame_width > 0 else 1.0
+        sy = fh / spec.frame_height if spec.frame_height > 0 else 1.0
+        return ((x1 * sx, y1 * sy), (x2 * sx, y2 * sy))
+
+    def _resolve_direction(self, spec: CountingLineSpec, prev_side: int, curr_side: int) -> str:
+        # prev_side == -1 and curr_side == +1 means cross went from <0 to >0
+        crossed_to_positive = prev_side < 0 < curr_side
+        if spec.in_direction == "positive":
+            return "IN" if crossed_to_positive else "OUT"
+        return "OUT" if crossed_to_positive else "IN"
+
+    def update(
+        self,
+        tracks: Sequence[TrackedObject],
+        *,
+        frame_index: int,
+        video_time_s: float,
+        frame_size: tuple[int, int] | None = None,
+    ) -> list[CrossingEvent]:
+        """Evaluate all active tracks against all configured lines in O(T * L) time."""
+        emitted: list[CrossingEvent] = []
+
+        for lid, spec in self._lines.items():
+            pt_a, pt_b = self.scaled_endpoints(lid, frame_size=frame_size)
+            ax, ay = pt_a
+            bx, by = pt_b
+
+            for trk in tracks:
+                key = (lid, trk.tracker_track_id)
+                if key in self._counted:
+                    continue
+
+                cx, cy = trk.centroid
+                cross_val = _cross_product(ax, ay, bx, by, cx, cy)
+                if abs(cross_val) <= _EPS:
+                    # Centroid landed strictly on the line; keep prior non-zero side & anchor
+                    continue
+
+                curr_side = 1 if cross_val > 0.0 else -1
+                prev = self._last_side.get(key)
+                if prev is None:
+                    self._last_side[key] = (curr_side, (cx, cy))
+                    continue
+
+                prev_side, prev_pt = prev
+                if curr_side != prev_side and _segments_intersect(prev_pt, (cx, cy), pt_a, pt_b):
+                    direction = self._resolve_direction(spec, prev_side, curr_side)
+                    self._counted.add(key)
+                    if trk.class_id not in self._counts_by_class:
+                        self._counts_by_class[trk.class_id] = {"IN": 0, "OUT": 0}
+                    self._counts_by_class[trk.class_id][direction] += 1
+
+                    emitted.append(
+                        CrossingEvent(
+                            line_id=lid,
+                            line_name=spec.name,
+                            tracker_track_id=trk.tracker_track_id,
+                            class_id=trk.class_id,
+                            class_name=trk.class_name,
+                            direction=direction,
+                            frame_index=frame_index,
+                            video_time_s=video_time_s,
+                            centroid=(cx, cy),
+                            confidence=trk.confidence,
+                        )
+                    )
+
+                self._last_side[key] = (curr_side, (cx, cy))
+
+        return emitted
+
+    def get_summary(self) -> LineCountSummary:
+        total_in = sum(v["IN"] for v in self._counts_by_class.values())
+        total_out = sum(v["OUT"] for v in self._counts_by_class.values())
+        by_cls: dict[int, dict[str, int | str]] = {}
+        for cid, cname in EXPECTED_CAMPUS_CLASSES.items():
+            counts = self._counts_by_class.get(cid, {"IN": 0, "OUT": 0})
+            by_cls[cid] = {
+                "class_name": cname,
+                "IN": counts["IN"],
+                "OUT": counts["OUT"],
+                "TOTAL": counts["IN"] + counts["OUT"],
+            }
+        return LineCountSummary(total_in=total_in, total_out=total_out, by_class=by_cls)
+
