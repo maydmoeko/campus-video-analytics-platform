@@ -20,4 +20,5 @@ data/datasets/**/labels/
 *.avi
 *.db
 *.sqlite3
+note.txt
 
