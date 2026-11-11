@@ -18,6 +18,8 @@ from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
+from video_analytics.common.security import decrypt_secret, is_encrypted_secret
+
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _SAFE_DB_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DEFAULT_DB_URL = "sqlite:///data/campus_analytics.db"
@@ -73,6 +75,11 @@ def resolve_database_url(
         resolved = _DEFAULT_DB_URL
 
     parsed = make_url(resolved)
+    if parsed.password and is_encrypted_secret(parsed.password):
+        decrypted_pw = decrypt_secret(parsed.password)
+        parsed = parsed.set(password=decrypted_pw)
+        resolved = parsed.render_as_string(hide_password=False)
+
     if (
         parsed.get_backend_name() == "sqlite"
         and parsed.database

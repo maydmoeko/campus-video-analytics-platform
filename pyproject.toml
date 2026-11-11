@@ -18,6 +18,7 @@ dependencies = [
     "psycopg2-binary>=2.9.9",
     "Flask>=3.0.0",
     "python-dotenv>=1.0.0",
+    "cryptography>=42.0.0",
 ]
 
 [project.optional-dependencies]

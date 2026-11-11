@@ -21,15 +21,17 @@ load_dotenv(REPO_ROOT / ".env", override=False)
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from video_analytics.storage.models import Base  # noqa: E402
+from video_analytics.storage.session import resolve_database_url  # noqa: E402
 
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-db_url = os.environ.get("DATABASE_URL")
+db_url = os.environ.get("DATABASE_URL", "").strip()
 if db_url:
+    resolved_url = resolve_database_url(db_url)
     # ConfigParser treats % as interpolation, so escape it (URL-encoded passwords).
-    config.set_main_option("sqlalchemy.url", db_url.replace("%", "%%"))
+    config.set_main_option("sqlalchemy.url", resolved_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 
