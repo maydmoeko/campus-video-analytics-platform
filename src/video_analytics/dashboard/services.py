@@ -8,7 +8,7 @@ import json
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -18,24 +18,43 @@ from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from video_analytics.capture.video_source import OpenCVVideoSource
+from video_analytics.capture.video_source import (
+    FramePacket,
+    LatestFrameVideoSource,
+    OpenCVVideoSource,
+    VALID_VIDEO_FILE_EXTS,
+    parse_capture_target,
+)
 from video_analytics.common.config import (
     ConfigValidationError,
     CountingLineSpec,
     EXPECTED_CAMPUS_CLASSES,
+    FPSProfileConfig,
+    LifecycleConfig,
+    ModelRoutingConfig,
+    PhotometricConfig,
+    VALID_YOLO_SCALES,
+    load_lifecycle_config,
     load_model_config,
+    load_tracker_config,
+    save_lifecycle_config,
 )
 from video_analytics.common.logging import get_logger
 from video_analytics.counting.virtual_line import VirtualLineCounter
+from video_analytics.dataset.annotator import AnnotationStudioService
 from video_analytics.dataset.curation import (
     MENUS_REFERENCE,
     THREE_CAUTIONS,
 )
-from video_analytics.detection.yolo_detector import DetectorProtocol
+from video_analytics.dataset.vault import DataVaultService
+from video_analytics.detection.photometric import PhotometricPreconditioner
+from video_analytics.detection.yolo_detector import DetectorProtocol, YOLODetector
+from video_analytics.evaluation.gate_runner import GateEvaluationRunner
 from video_analytics.pipeline.orchestrator import (
     PipelineOrchestrator,
     counting_line_row_to_spec,
 )
+from video_analytics.tracking.bytetrack_wrapper import ByteTrackerWrapper
 from video_analytics.storage.models import (
     Camera,
     CountingLine,
@@ -61,23 +80,63 @@ class DashboardRuntime:
         database_url: str,
         repo_root: Path,
         detector_override: DetectorProtocol | None = None,
+        pre_annotator_override: DetectorProtocol | None = None,
+        capture_source_factory: Callable[[str], Iterable[FramePacket]] | None = None,
+        allow_loopback_http: bool = False,
+        max_upload_bytes: int = 512 * 1024 * 1024,
     ) -> None:
         self.engine = engine
         self.session_factory = session_factory
         self.database_url = database_url
         self.repo_root = repo_root
+        self._detector_override = detector_override
+        self._capture_source_factory = capture_source_factory
+        self.allow_loopback_http = bool(allow_loopback_http)
+        self.max_upload_bytes = int(max_upload_bytes)
 
         scripts_dir = str(self.repo_root / "scripts")
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
+        real_scripts = str(Path(__file__).resolve().parents[3] / "scripts")
+        for sdir in (scripts_dir, real_scripts):
+            if Path(sdir).is_dir() and sdir not in sys.path:
+                sys.path.insert(0, sdir)
+
+        self.lifecycle_config: LifecycleConfig = load_lifecycle_config(
+            self.repo_root / "configs" / "lifecycle.yaml"
+        )
+        self.annotator = AnnotationStudioService(
+            repo_root=self.repo_root,
+            pre_annotator_override=pre_annotator_override,
+            capture_source_factory=capture_source_factory,
+        )
+        self.vault = DataVaultService(repo_root=self.repo_root)
 
         cam_id, det_id, trk_id = self._resolve_default_pipeline_entities()
+        if self.lifecycle_config.model_routing.active_live_detector_model_id is not None:
+            det_id = self.lifecycle_config.model_routing.active_live_detector_model_id
+
+        trk_yaml = self.repo_root / "configs" / "tracking.yaml"
+        base_trk_cfg = load_tracker_config(trk_yaml) if trk_yaml.is_file() else None
+        fps_tracker = ByteTrackerWrapper.from_camera_fps(
+            base_trk_cfg,
+            native_fps=self.lifecycle_config.fps_profile.native_fps,
+            lost_hold_seconds=self.lifecycle_config.fps_profile.lost_hold_seconds,
+        )
+        photometric = PhotometricPreconditioner.from_config(
+            self.lifecycle_config.photometric
+        )
+
         self.orchestrator = PipelineOrchestrator(
             session_factory=self.session_factory,
             camera_id=cam_id,
             detector_model_id=det_id,
             tracker_model_id=trk_id,
             detector=detector_override,
+            tracker=fps_tracker,
+            photometric=photometric,
+            roi_polygon_norm=self.lifecycle_config.photometric.roi_polygon_normalized,
+            min_box_area_px=self.lifecycle_config.photometric.min_box_area_px,
+            max_aspect_ratio=self.lifecycle_config.photometric.max_aspect_ratio,
+            min_track_frames=self.lifecycle_config.fps_profile.min_track_frames,
             encode_jpeg=True,
             repo_root=self.repo_root,
         )
@@ -315,41 +374,46 @@ class DashboardRuntime:
         video_source: str,
         max_frames: int | None = None,
     ) -> dict[str, Any]:
-        """Launch background `OpenCVVideoSource -> PipelineOrchestrator` thread."""
-        clean_src = video_source.strip()
-        if not clean_src:
-            raise ConfigValidationError("video_source must not be empty.")
-
-        is_rtsp = clean_src.lower().startswith("rtsp://")
-        if not is_rtsp:
-            rel_candidate = (self.repo_root / clean_src).resolve()
-            try:
-                rel_candidate.relative_to(self.repo_root.resolve())
-            except ValueError as exc:
-                raise ConfigValidationError(
-                    "Video path must reside inside the repository directory."
-                ) from exc
-            if not rel_candidate.is_file():
-                raise FileNotFoundError(f"Video file not found: {clean_src}")
-            resolved_open_target: str | Path = rel_candidate
-        else:
-            resolved_open_target = clean_src
+        """Launch background `OpenCVVideoSource -> PipelineOrchestrator` thread (`file`/`rtsp`/`http`/`webcam`)."""
+        target = parse_capture_target(
+            video_source,
+            repo_root=self.repo_root,
+            allow_loopback_http=self.allow_loopback_http,
+        )
 
         self.stop_video_stream()
         from run_pipeline import parse_recorded_timestamp
 
-        rec_utc = parse_recorded_timestamp(clean_src)
+        rec_utc = parse_recorded_timestamp(target.source_uri)
 
         def _worker() -> None:
             try:
-                with OpenCVVideoSource(
-                    resolved_open_target, max_frames=max_frames
-                ) as src:
+                if self._capture_source_factory is not None and target.is_live:
+                    ctx_src = self._capture_source_factory(target.source_uri)
+                    use_latest = False
+                else:
+                    base_src = OpenCVVideoSource(
+                        target.open_arg,
+                        fallback_fps=self.lifecycle_config.fps_profile.native_fps,
+                        max_frames=max_frames,
+                        allow_loopback_http=self.allow_loopback_http,
+                    )
+                    use_latest = (
+                        target.is_live
+                        and self.lifecycle_config.fps_profile.drop_frames_when_behind
+                    )
+                    ctx_src = LatestFrameVideoSource(base_src) if use_latest else base_src
+                with ctx_src as src:
                     self.orchestrator.run_source(
                         src,
-                        source_uri=clean_src,
+                        source_uri=target.source_uri,
                         recorded_start_at=rec_utc,
-                        params={"half": False},
+                        params={
+                            "half": False,
+                            "source_kind": target.kind,
+                            "native_fps": self.lifecycle_config.fps_profile.native_fps,
+                            "drop_frames_when_behind": use_latest,
+                        },
                     )
             except Exception as exc:
                 logger.error("Background video stream failed: %s", exc)
@@ -357,7 +421,11 @@ class DashboardRuntime:
         t = threading.Thread(target=_worker, name="cva-stream-worker", daemon=True)
         self._stream_thread = t
         t.start()
-        return {"status": "started", "source_uri": clean_src}
+        return {
+            "status": "started",
+            "source_uri": target.source_uri,
+            "source_kind": target.kind,
+        }
 
     def stop_video_stream(self) -> dict[str, Any]:
         """Signal the active video worker thread (if any) to stop cleanly."""
@@ -445,6 +513,7 @@ class DashboardRuntime:
         scale: str = "yolov8s",
         epochs: int = 50,
         batch: int = 8,
+        profile: str = "campus_lighting",
         dry_run: bool = False,
         synchronous: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
@@ -467,6 +536,7 @@ class DashboardRuntime:
                 data_yaml="data/datasets/campus6/data.yaml",
                 epochs=int(epochs),
                 batch=int(batch),
+                profile=profile,
                 amp=False,
                 half=False,
                 repo_root=self.repo_root,
@@ -482,6 +552,10 @@ class DashboardRuntime:
             str(int(epochs)),
             "--batch",
             str(int(batch)),
+            "--profile",
+            str(profile),
+            "--repo-root",
+            str(self.repo_root),
             "--database-url",
             self.database_url,
         ]
@@ -595,6 +669,8 @@ class DashboardRuntime:
                     for r in eval_runs
                 ],
                 "count_validations": count_validations,
+                "routing_ctx": self.get_model_routing_context(),
+                "available_clips": self.list_available_clips(),
             }
 
     def load_settings_context(self) -> dict[str, Any]:
@@ -644,7 +720,284 @@ class DashboardRuntime:
                     }
                     for r in runs
                 ],
+                "routing_ctx": self.get_model_routing_context(),
             }
+
+    def get_model_routing_context(self) -> dict[str, Any]:
+        """Return 4-slot YOLOv8 routing, CCTV FPS profile, photometric filter, and detector models."""
+        lc = self.lifecycle_config
+        with session_scope(self.session_factory) as session:
+            detectors = session.scalars(
+                select(ModelVersion)
+                .where(ModelVersion.kind == "detector")
+                .order_by(ModelVersion.model_id.desc())
+            ).all()
+            det_list = [
+                {
+                    "model_id": int(m.model_id),
+                    "name": m.name,
+                    "version": m.version,
+                    "weights_path": m.weights_path,
+                    "gate_certified": bool((m.config or {}).get("gate_certified", False)),
+                    "last_gate_eval": (m.config or {}).get("last_gate_eval"),
+                }
+                for m in detectors
+            ]
+
+        active_id = (
+            lc.model_routing.active_live_detector_model_id
+            or self.orchestrator.detector_model_id
+        )
+        return {
+            "scales": sorted(VALID_YOLO_SCALES),
+            "routing": {
+                "pre_annotation_model": lc.model_routing.pre_annotation_model,
+                "training_base_scale": lc.model_routing.training_base_scale,
+                "evaluation_candidate_model_id": lc.model_routing.evaluation_candidate_model_id,
+                "active_live_detector_model_id": active_id,
+            },
+            "fps_profile": {
+                "native_fps": lc.fps_profile.native_fps,
+                "sample_fps": lc.fps_profile.sample_fps,
+                "lost_hold_seconds": lc.fps_profile.lost_hold_seconds,
+                "drop_frames_when_behind": lc.fps_profile.drop_frames_when_behind,
+                "min_track_frames": lc.fps_profile.min_track_frames,
+                "computed_track_buffer": max(
+                    5,
+                    int(
+                        round(
+                            lc.fps_profile.lost_hold_seconds
+                            * lc.fps_profile.native_fps
+                        )
+                    ),
+                ),
+            },
+            "photometric": {
+                "enable_low_light_clahe": lc.photometric.enable_low_light_clahe,
+                "clahe_luma_threshold": lc.photometric.clahe_luma_threshold,
+                "clahe_clip_limit": lc.photometric.clahe_clip_limit,
+                "min_box_area_px": lc.photometric.min_box_area_px,
+                "max_aspect_ratio": lc.photometric.max_aspect_ratio,
+            },
+            "promotion_gates": {
+                "require_passing_gate": lc.promotion_gates.require_passing_gate,
+                "min_map50": lc.promotion_gates.min_map50,
+                "min_counting_accuracy_pct": lc.promotion_gates.min_counting_accuracy_pct,
+                "min_live_fps": lc.promotion_gates.min_live_fps,
+            },
+            "detector_models": det_list,
+        }
+
+    def update_model_routing(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate & persist 4-slot YOLOv8 routing + FPS/photometric settings (`[REQ-CVA-20]`)."""
+        from dataclasses import replace
+
+        curr = self.lifecycle_config
+        pre_ann = str(
+            payload.get("pre_annotation_model", curr.model_routing.pre_annotation_model)
+        ).strip().lower()
+        if pre_ann.endswith(".pt"):
+            pre_ann = pre_ann[:-3]
+        train_scale = str(
+            payload.get("training_base_scale", curr.model_routing.training_base_scale)
+        ).strip().lower()
+        if train_scale.endswith(".pt"):
+            train_scale = train_scale[:-3]
+
+        if pre_ann not in VALID_YOLO_SCALES or train_scale not in VALID_YOLO_SCALES:
+            raise ConfigValidationError(
+                f"YOLOv8 scale must be one of {sorted(VALID_YOLO_SCALES)}."
+            )
+
+        raw_eval_id = payload.get(
+            "evaluation_candidate_model_id",
+            curr.model_routing.evaluation_candidate_model_id,
+        )
+        eval_id = int(raw_eval_id) if raw_eval_id not in (None, "") else None
+
+        raw_active_id = payload.get(
+            "active_live_detector_model_id",
+            curr.model_routing.active_live_detector_model_id,
+        )
+        active_id = int(raw_active_id) if raw_active_id not in (None, "") else None
+        force_promote = bool(payload.get("force_promote", False))
+
+        promoted_det_row: dict[str, Any] | None = None
+        with session_scope(self.session_factory) as session:
+            if eval_id is not None:
+                ev_m = session.get(ModelVersion, eval_id)
+                if ev_m is None or ev_m.kind != "detector":
+                    raise ConfigValidationError(
+                        f"evaluation_candidate_model_id={eval_id} not found."
+                    )
+            if active_id is not None:
+                act_m = session.get(ModelVersion, active_id)
+                if act_m is None or act_m.kind != "detector":
+                    raise ConfigValidationError(
+                        f"active_live_detector_model_id={active_id} not found."
+                    )
+                is_certified = bool((act_m.config or {}).get("gate_certified", False))
+                if (
+                    curr.promotion_gates.require_passing_gate
+                    and not is_certified
+                    and not force_promote
+                    and active_id != self.orchestrator.detector_model_id
+                ):
+                    raise ConfigValidationError(
+                        "Gate T1-T4 certification is required before promoting model_id="
+                        f"{active_id} to live CCTV (run 4-Gate Testing first or set force_promote=True)."
+                    )
+                promoted_det_row = {
+                    "model_id": int(act_m.model_id),
+                    "scale": act_m.name if act_m.name in VALID_YOLO_SCALES else "yolov8s",
+                    "weights_path": act_m.weights_path or f"models/weights/{act_m.name}.pt",
+                }
+
+        new_fps = FPSProfileConfig(
+            native_fps=float(payload.get("native_fps", curr.fps_profile.native_fps)),
+            sample_fps=float(payload.get("sample_fps", curr.fps_profile.sample_fps)),
+            lost_hold_seconds=float(
+                payload.get("lost_hold_seconds", curr.fps_profile.lost_hold_seconds)
+            ),
+            drop_frames_when_behind=bool(
+                payload.get(
+                    "drop_frames_when_behind", curr.fps_profile.drop_frames_when_behind
+                )
+            ),
+            min_track_frames=max(
+                1,
+                int(payload.get("min_track_frames", curr.fps_profile.min_track_frames)),
+            ),
+        )
+        new_photo = PhotometricConfig(
+            enable_low_light_clahe=bool(
+                payload.get(
+                    "enable_low_light_clahe", curr.photometric.enable_low_light_clahe
+                )
+            ),
+            clahe_luma_threshold=float(
+                payload.get(
+                    "clahe_luma_threshold", curr.photometric.clahe_luma_threshold
+                )
+            ),
+            clahe_clip_limit=float(
+                payload.get("clahe_clip_limit", curr.photometric.clahe_clip_limit)
+            ),
+            min_box_area_px=float(
+                payload.get("min_box_area_px", curr.photometric.min_box_area_px)
+            ),
+            max_aspect_ratio=float(
+                payload.get("max_aspect_ratio", curr.photometric.max_aspect_ratio)
+            ),
+            roi_polygon_normalized=curr.photometric.roi_polygon_normalized,
+        )
+        new_lc = LifecycleConfig(
+            model_routing=ModelRoutingConfig(
+                pre_annotation_model=pre_ann,
+                training_base_scale=train_scale,
+                evaluation_candidate_model_id=eval_id,
+                active_live_detector_model_id=active_id,
+            ),
+            fps_profile=new_fps,
+            photometric=new_photo,
+            promotion_gates=curr.promotion_gates,
+        )
+        save_lifecycle_config(new_lc, self.repo_root / "configs" / "lifecycle.yaml")
+        self.lifecycle_config = new_lc
+
+        # Update live pipeline photometric & FPS tracker settings
+        self.orchestrator.photometric = PhotometricPreconditioner.from_config(new_photo)
+        self.orchestrator.min_box_area_px = new_photo.min_box_area_px
+        self.orchestrator.max_aspect_ratio = new_photo.max_aspect_ratio
+        trk_yaml = self.repo_root / "configs" / "tracking.yaml"
+        base_trk = load_tracker_config(trk_yaml) if trk_yaml.is_file() else None
+        self.orchestrator.tracker = ByteTrackerWrapper.from_camera_fps(
+            base_trk,
+            native_fps=new_fps.native_fps,
+            lost_hold_seconds=new_fps.lost_hold_seconds,
+        )
+
+        # Hot-swap live detector when active_live_detector_model_id is assigned
+        if promoted_det_row is not None:
+            if self._detector_override is not None:
+                next_det: DetectorProtocol = self._detector_override
+            else:
+                base_mcfg = load_model_config(self.repo_root / "configs" / "model.yaml")
+                next_det = YOLODetector(
+                    replace(
+                        base_mcfg,
+                        scale=promoted_det_row["scale"],
+                        weights_path=promoted_det_row["weights_path"],
+                        half=False,
+                    ),
+                    repo_root=self.repo_root,
+                )
+            self.orchestrator.swap_detector(
+                detector=next_det,
+                detector_model_id=promoted_det_row["model_id"],
+            )
+
+        ctx = self.get_model_routing_context()
+        return {"status": "updated", **ctx}
+
+    def run_testing_gates(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Execute the 4-Gate Testing Suite (`T1..T4`) on a candidate `ModelVersion`."""
+        from dataclasses import replace
+
+        raw_det_id = (
+            payload.get("detector_model_id")
+            or self.lifecycle_config.model_routing.evaluation_candidate_model_id
+            or self.orchestrator.detector_model_id
+        )
+        det_id = int(raw_det_id)
+
+        with session_scope(self.session_factory) as session:
+            det_row = session.get(ModelVersion, det_id)
+            if det_row is None or det_row.kind != "detector":
+                raise ConfigValidationError(f"Detector model_id={det_id} not found.")
+            det_scale = det_row.name if det_row.name in VALID_YOLO_SCALES else "yolov8s"
+            det_weights = det_row.weights_path or f"models/weights/{det_scale}.pt"
+
+        if self._detector_override is not None:
+            detector: DetectorProtocol = self._detector_override
+        else:
+            base_mcfg = load_model_config(self.repo_root / "configs" / "model.yaml")
+            detector = YOLODetector(
+                replace(base_mcfg, scale=det_scale, weights_path=det_weights, half=False),
+                repo_root=self.repo_root,
+            )
+
+        clip_ref = str(payload.get("clip_ref") or "").strip() or None
+        if clip_ref is None:
+            clips = self.list_available_clips()
+            clip_ref = clips[0] if clips else None
+
+        native_fps = float(
+            payload.get("native_fps") or self.lifecycle_config.fps_profile.native_fps
+        )
+        raw_expected = payload.get("expected_counts") or []
+        expected_map: dict[tuple[int, str], int] | None = None
+        if isinstance(raw_expected, list) and raw_expected:
+            expected_map = {}
+            for item in raw_expected:
+                cid = int(item["class_id"])
+                direction = str(item["direction"]).upper()
+                expected_map[(cid, direction)] = int(item["gt"])
+
+        runner = GateEvaluationRunner(
+            session_factory=self.session_factory,
+            repo_root=self.repo_root,
+            promotion_thresholds=self.lifecycle_config.promotion_gates,
+        )
+        return runner.run_all_gates(
+            detector=detector,
+            detector_model_id=det_id,
+            tracker_model_id=self.orchestrator.tracker_model_id,
+            camera_id=self.orchestrator.camera_id,
+            expected_counts=expected_map,
+            clip_ref=clip_ref,
+            native_fps=native_fps,
+        )
 
     def load_dataset_studio_context(self) -> dict[str, Any]:
         """Return cached 6-Point Dataset Health Profile + 8-Menu & Three Cautions metadata in < 5 ms."""
@@ -746,15 +1099,72 @@ class DashboardRuntime:
             "version_registry": version_registry,
         }
 
+    def list_vault_assets(
+        self,
+        category: str = "raw_videos",
+        *,
+        page: int = 1,
+        per_page: int = 24,
+        q: str = "",
+    ) -> dict[str, Any]:
+        """Return paginated project Data Vault items enriched with DB detector metadata."""
+        db_models: list[dict[str, Any]] | None = None
+        if category == "trained_models":
+            db_models = self.get_model_routing_context().get("detector_models", [])
+        return self.vault.list_assets(
+            category,
+            page=page,
+            per_page=per_page,
+            q=q,
+            db_models=db_models,
+        )
+
     def list_available_clips(self) -> list[str]:
-        """Return repo-relative `.mp4` clips discovered under `data/raw/` for Operator convenience."""
+        """Return repo-relative video clips under `data/raw/` (uploads newest first, then records)."""
         raw_dir = self.repo_root / "data" / "raw"
         if not raw_dir.is_dir():
             return []
-        clips = sorted(raw_dir.rglob("*.mp4"))
+        allowed = set(VALID_VIDEO_FILE_EXTS)
+        uploads_dir = raw_dir / "uploads"
+        records_dir = raw_dir / "video_records"
+
+        up_clips: list[Path] = []
+        if uploads_dir.is_dir():
+            up_clips = sorted(
+                (
+                    p
+                    for p in uploads_dir.rglob("*")
+                    if p.is_file()
+                    and not p.name.startswith("._tmp_")
+                    and p.suffix.lower() in allowed
+                ),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+
+        rec_clips: list[Path] = []
+        if records_dir.is_dir():
+            rec_clips = sorted(
+                p
+                for p in records_dir.rglob("*")
+                if p.is_file()
+                and not p.name.startswith(".")
+                and p.suffix.lower() in allowed
+            )
+
+        other_clips = sorted(
+            p
+            for p in raw_dir.rglob("*")
+            if p.is_file()
+            and not p.name.startswith(".")
+            and p.suffix.lower() in allowed
+            and p not in up_clips
+            and p not in rec_clips
+        )
+        merged = (up_clips + rec_clips + other_clips)[:100]
         return [
             p.resolve().relative_to(self.repo_root.resolve()).as_posix()
-            for p in clips[:25]
+            for p in merged
         ]
 
     def shutdown(self) -> None:

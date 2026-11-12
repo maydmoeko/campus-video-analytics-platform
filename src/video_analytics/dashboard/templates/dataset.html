@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_icons.html" import icon %}
 {% block title %}Dataset Studio · UCSY Campus Video Analytics{% endblock %}
 
 {% block content %}
@@ -9,67 +10,79 @@
 {% set dups = prof.near_duplicates %}
 {% set issues = prof.annotation_issues %}
 
-<div class="cva-page-header">
-  <div>
-    <h1 class="cva-page-title">Dataset Studio &amp; Health Check</h1>
-    <p class="cva-page-subtitle">Leakage-free UCSY Campus6 curation guide, Three Cautions guardrails, and 6-point YOLOv8 label profiler.</p>
+<div class="cva-page-header align-items-center">
+  <div class="d-flex align-items-center gap-2">
+    <span class="cva-pastel-icon cva-icon-sky">{{ icon('dataset', 18) }}</span>
+    <h1 class="cva-page-title m-0">Dataset Studio</h1>
   </div>
   <div class="d-flex flex-wrap gap-2">
-    <a href="{{ url_for('api.api_dataset_profile') }}" class="cva-btn-ghost">JSON Profile API</a>
-    <a href="{{ url_for('views.training_view') }}" class="cva-btn-charcoal">Benchmarks &amp; FP32 Train →</a>
+    {% if current_user and current_user.is_admin %}
+    <a href="{{ url_for('views.vault_view') }}" class="cva-btn-ghost" title="Data Vault">
+      {{ icon('vault', 15) }} <span>Vault</span>
+    </a>
+    <a href="{{ url_for('views.annotate_studio_view') }}" class="cva-btn-ghost" title="Annotation Studio">
+      {{ icon('annotate', 15) }} <span>Annotate</span>
+    </a>
+    {% endif %}
+    <a href="{{ url_for('api.api_dataset_profile') }}" class="cva-btn-ghost" title="Dataset JSON Profile">
+      {{ icon('layers', 15) }} <span>JSON</span>
+    </a>
+    <a href="{{ url_for('views.training_view') }}" class="cva-btn-charcoal" title="FP32 Training &amp; Gates">
+      {{ icon('cpu', 15) }} <span>Train</span>
+    </a>
   </div>
 </div>
 
 <nav class="cva-underline-tabs" aria-label="Dataset Studio Sections">
-  <a class="cva-underline-tab active" href="#health-check">6-Point Health Check</a>
+  <a class="cva-underline-tab active" href="#health-check">Health Check</a>
   <a class="cva-underline-tab" href="#three-cautions">Three Cautions</a>
-  <a class="cva-underline-tab" href="#menus-reference">8-Menu Thesis Reference</a>
-  <a class="cva-underline-tab" href="#version-registry">Frozen Version Registry</a>
+  <a class="cva-underline-tab" href="#menus-reference">Workflow</a>
+  <a class="cva-underline-tab" href="#version-registry">Versions</a>
 </nav>
 
-<!-- Unified Dataset KPI Strip -->
+<!-- Minimalist Dataset KPI Strip -->
 <div class="cva-kpi-strip" id="health-check">
   <div class="row g-3 align-items-center">
     <div class="col-6 col-xl-3 cva-kpi-divider">
-      <div class="cva-kpi-cell">
-        <span class="cva-pastel-icon cva-icon-sky">▣</span>
+      <div class="cva-kpi-cell" title="Train {{ studio.splits.train }} · Val {{ studio.splits.val }} · Test {{ studio.splits.test }}">
+        <span class="cva-pastel-icon cva-icon-sky">{{ icon('dataset', 16) }}</span>
         <div>
-          <div class="cva-kpi-label">Indexed Frames</div>
+          <div class="cva-kpi-label">Frames</div>
           <div class="cva-kpi-value">{{ prof.total_images }}</div>
-          <div class="cva-muted" style="font-size:0.74rem;">
-            {{ studio.splits.train }} train · {{ studio.splits.val }} val · {{ studio.splits.test }} test
+          <div class="cva-muted" style="font-size:0.72rem;">
+            {{ studio.splits.train }} / {{ studio.splits.val }} / {{ studio.splits.test }}
           </div>
         </div>
       </div>
     </div>
     <div class="col-6 col-xl-3 cva-kpi-divider">
-      <div class="cva-kpi-cell">
-        <span class="cva-pastel-icon cva-icon-mint">⊞</span>
+      <div class="cva-kpi-cell" title="Bounding Boxes &amp; Imbalance Ratio">
+        <span class="cva-pastel-icon cva-icon-mint">{{ icon('annotate', 16) }}</span>
         <div>
-          <div class="cva-kpi-label">Bounding Boxes</div>
+          <div class="cva-kpi-label">Boxes</div>
           <div class="cva-kpi-value">{{ prof.total_boxes }}</div>
-          <div class="cva-muted" style="font-size:0.74rem;">Imbalance: {{ cls_dist.imbalance_ratio }}×</div>
+          <div class="cva-muted" style="font-size:0.72rem;">{{ cls_dist.imbalance_ratio }}× ratio</div>
         </div>
       </div>
     </div>
     <div class="col-6 col-xl-3 cva-kpi-divider">
-      <div class="cva-kpi-cell">
+      <div class="cva-kpi-cell" title="Hard-Negative / Empty Background Frames">
         <span class="cva-pastel-icon cva-icon-lavender">∅</span>
         <div>
-          <div class="cva-kpi-label">Empty-Label Frames</div>
+          <div class="cva-kpi-label">Empty</div>
           <div class="cva-kpi-value">{{ empty_info.total }}</div>
-          <div class="cva-muted" style="font-size:0.74rem;">{{ empty_info.pct }}% background scenes</div>
+          <div class="cva-muted" style="font-size:0.72rem;">{{ empty_info.pct }}%</div>
         </div>
       </div>
     </div>
     <div class="col-6 col-xl-3">
-      <div class="cva-kpi-cell">
-        <span class="cva-pastel-icon cva-icon-peach">✓</span>
+      <div class="cva-kpi-cell" title="Split Leakage &amp; Box Warnings">
+        <span class="cva-pastel-icon cva-icon-peach">{{ icon('shield', 16) }}</span>
         <div>
-          <div class="cva-kpi-label">Leakage &amp; Box Warnings</div>
+          <div class="cva-kpi-label">Alerts</div>
           <div class="cva-kpi-value">{{ dups.cross_split_pairs|length + issues.total }}</div>
-          <div class="cva-muted" style="font-size:0.74rem;">
-            {{ dups.cross_split_pairs|length }} cross-split dHash · {{ issues.total }} box issues
+          <div class="cva-muted" style="font-size:0.72rem;">
+            {{ dups.cross_split_pairs|length }} dHash · {{ issues.total }} box
           </div>
         </div>
       </div>
@@ -77,18 +90,20 @@
   </div>
 </div>
 
-<!-- Three Cautions Pastel Callout Row -->
+<!-- Three Cautions Compact Row -->
 <div class="mb-4" id="three-cautions">
   <div class="d-flex justify-content-between align-items-center mb-2">
-    <h2 class="h6 fw-semibold mb-0">Three Cautions Before Local Training</h2>
-    <span class="cva-muted small">Enforced by <code>scripts/prepare_dataset.py ingest-export</code></span>
+    <h2 class="h6 fw-semibold mb-0 d-inline-flex align-items-center gap-2">
+      {{ icon('shield', 16) }} <span>Three Cautions</span>
+    </h2>
+    <span class="cva-soft-badge cva-icon-mint">Guardrails</span>
   </div>
   <div class="row g-3">
     {% set caution_icons = ['cva-icon-sky', 'cva-icon-peach', 'cva-icon-mint'] %}
     {% for item in studio.three_cautions %}
     <div class="col-lg-4">
-      <div class="cva-card p-3 h-100">
-        <div class="d-flex align-items-center gap-2 mb-2">
+      <div class="cva-card p-3 h-100" title="{{ item.detail }}">
+        <div class="d-flex align-items-center gap-2 mb-1">
           <span class="cva-pastel-icon {{ caution_icons[loop.index0 % 3] }}">0{{ loop.index }}</span>
           <span class="fw-semibold small">{{ item.title }}</span>
         </div>
@@ -99,24 +114,24 @@
   </div>
 </div>
 
-<!-- 6-Point Dataset Analytics / Data Profile -->
+<!-- 6-Point Dataset Profile -->
 <div class="row g-4 mb-4">
   <div class="col-lg-7">
     <div class="cva-card h-100">
       <div class="cva-card-header d-flex justify-content-between align-items-center">
-        <span>1. Class Counts &amp; Imbalance (COCO-Aligned Campus6)</span>
-        <span class="cva-soft-badge cva-icon-peach">Rare &lt; 5% Flagged</span>
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('layers', 15) }} <span>Campus6 Classes</span></span>
+        <span class="cva-soft-badge cva-icon-peach">&lt; 5% Rare</span>
       </div>
       <div class="table-responsive px-3 py-2">
         <table class="table table-sm align-middle mb-0">
           <thead>
             <tr>
-              <th>ID</th>
+              <th>#</th>
               <th>Class</th>
               <th class="text-end">Boxes</th>
-              <th class="text-end">Share</th>
-              <th class="text-end">Train / Val / Test</th>
-              <th class="text-end">Health</th>
+              <th class="text-end">%</th>
+              <th class="text-end">Tr / Va / Te</th>
+              <th class="text-end">Status</th>
             </tr>
           </thead>
           <tbody>
@@ -136,7 +151,7 @@
                 {% if is_rare %}
                   <span class="cva-soft-badge cva-icon-peach">Rare</span>
                 {% else %}
-                  <span class="cva-soft-badge cva-icon-mint">Balanced</span>
+                  <span class="cva-soft-badge cva-icon-mint">OK</span>
                 {% endif %}
               </td>
             </tr>
@@ -149,59 +164,52 @@
 
   <div class="col-lg-5">
     <div class="cva-card p-3 h-100">
-      <div class="fw-semibold small mb-3">2–6. Exported Label Diagnostics Summary</div>
+      <div class="fw-semibold small mb-3 d-flex align-items-center gap-2">
+        {{ icon('sliders', 15) }} <span>Diagnostics</span>
+      </div>
 
-      <div class="cva-resource-item">
-        <span class="cva-pastel-icon cva-icon-sky">3</span>
+      <div class="cva-resource-item" title="COCO Box Area Buckets at 640×640">
+        <span class="cva-pastel-icon cva-icon-sky">S</span>
         <div>
-          <div class="fw-semibold small">Box Size Distribution (at 640×640)</div>
+          <div class="fw-semibold small">Box Scales</div>
           <div class="cva-muted small">
-            Small (<code>&lt;32²</code>): <strong>{{ sizes.small }}</strong> ·
-            Medium (<code>32²–96²</code>): <strong>{{ sizes.medium }}</strong> ·
-            Large (<code>&ge;96²</code>): <strong>{{ sizes.large }}</strong>
+            S: <strong>{{ sizes.small }}</strong> · M: <strong>{{ sizes.medium }}</strong> · L: <strong>{{ sizes.large }}</strong>
           </div>
         </div>
       </div>
 
-      <div class="cva-resource-item">
-        <span class="cva-pastel-icon cva-icon-mint">5</span>
+      <div class="cva-resource-item" title="Session &amp; 64-bit dHash Cross-Split Audit">
+        <span class="cva-pastel-icon cva-icon-mint">{{ icon('split', 15) }}</span>
         <div>
-          <div class="fw-semibold small">Near-Duplicate &amp; Split Leakage</div>
+          <div class="fw-semibold small">Split Hygiene</div>
           <div class="cva-muted small">
-            Session overlaps: <strong>{{ dups.session_split_overlaps|length }}</strong> ·
-            Cross-split 64-bit <code>dHash</code> pairs (&le;{{ dups.max_hamming }}): <strong>{{ dups.cross_split_pairs|length }}</strong>
+            Overlap: <strong>{{ dups.session_split_overlaps|length }}</strong> · dHash: <strong>{{ dups.cross_split_pairs|length }}</strong>
           </div>
         </div>
       </div>
 
-      <div class="cva-resource-item mb-0">
-        <span class="cva-pastel-icon cva-icon-peach">6</span>
+      <div class="cva-resource-item mb-0" title="Out-of-Bounds &amp; Tiny Box Audit">
+        <span class="cva-pastel-icon cva-icon-peach">{{ icon('check', 15) }}</span>
         <div>
-          <div class="fw-semibold small">Out-of-Bounds &amp; Tiny Box Audit</div>
-          <div class="cva-muted small">
-            Total flagged rows: <strong>{{ issues.total }}</strong>
-            {% if not studio.has_cached_report %}
-              — Run <code>python scripts/prepare_dataset.py profile</code> after exporting labels.
-            {% endif %}
-          </div>
+          <div class="fw-semibold small">Box Audit</div>
+          <div class="cva-muted small">Flagged: <strong>{{ issues.total }}</strong></div>
         </div>
       </div>
     </div>
   </div>
 </div>
 
-<!-- Per-Session Contributions -->
 {% if prof.per_session_counts %}
 <div class="cva-card mb-4">
-  <div class="cva-card-header">4. Per-Session / Time-Block Contributions</div>
+  <div class="cva-card-header d-flex align-items-center gap-2">{{ icon('video', 15) }} <span>Sessions</span></div>
   <div class="table-responsive px-3 py-2">
     <table class="table table-sm align-middle mb-0">
       <thead>
         <tr>
-          <th>Session / Batch Key</th>
-          <th>Condition Tag</th>
-          <th>Assigned Split(s)</th>
-          <th class="text-end">Images</th>
+          <th>Session</th>
+          <th>Tag</th>
+          <th>Split</th>
+          <th class="text-end">Frames</th>
           <th class="text-end">Boxes</th>
         </tr>
       </thead>
@@ -221,20 +229,19 @@
 </div>
 {% endif %}
 
-<!-- 8-Menu Annotation & Thesis Reference Matrix -->
 <div class="cva-card mb-4" id="menus-reference">
   <div class="cva-card-header d-flex justify-content-between align-items-center">
-    <span>Menus to Reference (Annotation Platform → Thesis Chapter Mapping)</span>
-    <span class="cva-soft-badge cva-icon-sky">8 Workflow Stages</span>
+    <span class="d-inline-flex align-items-center gap-2">{{ icon('layers', 15) }} <span>Workflow Map</span></span>
+    <span class="cva-soft-badge cva-icon-sky">8 Stages</span>
   </div>
   <div class="table-responsive px-3 py-2">
     <table class="table table-sm align-middle mb-0">
       <thead>
         <tr>
-          <th>Area</th>
-          <th>Use It For</th>
-          <th>Thesis Link</th>
-          <th class="text-end">Priority</th>
+          <th>Stage</th>
+          <th>Role</th>
+          <th>Ref</th>
+          <th class="text-end">Tier</th>
         </tr>
       </thead>
       <tbody>
@@ -259,22 +266,21 @@
   </div>
 </div>
 
-<!-- Frozen Dataset Version Registry -->
 <div class="cva-card" id="version-registry">
   <div class="cva-card-header d-flex justify-content-between align-items-center">
-    <span>Frozen Dataset Version Registry (<code>data/README.md</code>)</span>
-    <span class="cva-muted small">Reproducibility Log</span>
+    <span class="d-inline-flex align-items-center gap-2">{{ icon('vault', 15) }} <span>Versions</span></span>
+    <span class="cva-soft-badge cva-icon-sky">Frozen</span>
   </div>
   <div class="table-responsive px-3 py-2">
     <table class="table table-sm align-middle mb-0">
       <thead>
         <tr>
-          <th>Project Name</th>
-          <th>Version</th>
-          <th>Preprocess / Resize</th>
-          <th class="text-end">Images</th>
+          <th>Project</th>
+          <th>Ver</th>
+          <th>Resize</th>
+          <th class="text-end">Frames</th>
           <th class="text-end">Boxes</th>
-          <th class="text-end">Exported (UTC)</th>
+          <th class="text-end">UTC</th>
         </tr>
       </thead>
       <tbody>
@@ -289,7 +295,7 @@
         </tr>
         {% else %}
         <tr>
-          <td colspan="6" class="text-center cva-muted py-3">No frozen versions recorded yet.</td>
+          <td colspan="6" class="text-center cva-muted py-3">—</td>
         </tr>
         {% endfor %}
       </tbody>
@@ -297,4 +303,3 @@
   </div>
 </div>
 {% endblock %}
-

@@ -52,18 +52,27 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     pkg_dir = Path(__file__).resolve().parent
     repo_root = pkg_dir.parents[2]
 
+    cfg = dict(test_config or {})
+    repo_root = (
+        Path(cfg["REPO_ROOT"]).resolve()
+        if cfg.get("REPO_ROOT")
+        else pkg_dir.parents[2]
+    )
+
     app = Flask(
         __name__,
         template_folder=str(pkg_dir / "templates"),
         static_folder=str(pkg_dir / "static"),
     )
 
-    cfg = dict(test_config or {})
+    max_upload_mb = int(cfg.get("MAX_UPLOAD_MB") or os.environ.get("MAX_UPLOAD_MB", "512"))
     app.config.from_mapping(
         SECRET_KEY=_resolve_secret_key(cfg.get("SECRET_KEY")),
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         JSON_SORT_KEYS=False,
+        MAX_UPLOAD_MB=max_upload_mb,
+        MAX_CONTENT_LENGTH=max_upload_mb * 1024 * 1024,
     )
     app.config.update(cfg)
 
@@ -77,6 +86,10 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         database_url=resolved_db_url,
         repo_root=repo_root,
         detector_override=app.config.get("DETECTOR_OVERRIDE"),
+        pre_annotator_override=app.config.get("PRE_ANNOTATOR_OVERRIDE"),
+        capture_source_factory=app.config.get("CAPTURE_SOURCE_FACTORY"),
+        allow_loopback_http=bool(app.config.get("ALLOW_LOOPBACK_STREAM", False)),
+        max_upload_bytes=int(app.config["MAX_CONTENT_LENGTH"]),
     )
     app.extensions["dashboard_runtime"] = runtime
 

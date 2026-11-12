@@ -1,0 +1,231 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Annotation Studio · UCSY Campus Video Analytics{% endblock %}
+
+{% block content %}
+<div class="cva-page-header align-items-center">
+  <div class="d-flex align-items-center gap-2">
+    <span class="cva-pastel-icon cva-icon-sky">{{ icon('annotate', 18) }}</span>
+    <h1 class="cva-page-title m-0">Annotation Studio</h1>
+  </div>
+  <div class="d-flex flex-wrap gap-2">
+    <a href="{{ url_for('views.vault_view') }}" class="cva-btn-ghost" title="Browse Data Vault">
+      {{ icon('vault', 15) }} <span>Vault</span>
+    </a>
+    <a href="{{ url_for('views.dataset_studio_view') }}" class="cva-btn-ghost" title="Dataset Health Check">
+      {{ icon('dataset', 15) }} <span>Dataset</span>
+    </a>
+    <a href="{{ url_for('views.training_view') }}" class="cva-btn-charcoal" title="FP32 Training &amp; 4-Gate Testing">
+      {{ icon('cpu', 15) }} <span>Train</span>
+    </a>
+  </div>
+</div>
+
+<!-- Compact Icon-First Ingestion & COCO Toolbar -->
+<div class="row g-3 mb-3">
+  <div class="col-xl-7">
+    <div class="cva-card h-100">
+      <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2">
+        <div class="d-flex flex-wrap gap-1">
+          <button type="button" class="cva-source-pill active" data-source-mode="file" title="Select project video clip">
+            {{ icon('video', 14) }} <span>Clip</span>
+          </button>
+          <button type="button" class="cva-source-pill" data-source-mode="upload" title="Upload video or record browser camera">
+            {{ icon('upload', 14) }} <span>Upload</span>
+          </button>
+          <button type="button" class="cva-source-pill" data-source-mode="rtsp" title="Sample frames from CCTV RTSP">
+            {{ icon('cctv', 14) }} <span>CCTV</span>
+          </button>
+          <button type="button" class="cva-source-pill" data-source-mode="webcam" title="Sample frames from USB/Laptop Webcam">
+            {{ icon('webcam', 14) }} <span>Webcam</span>
+          </button>
+          <button type="button" class="cva-source-pill" data-source-mode="phone" title="Sample frames from Phone IP stream">
+            {{ icon('phone', 14) }} <span>Phone</span>
+          </button>
+        </div>
+        <span id="computedStrideBadge" class="cva-soft-badge cva-icon-sky" title="Frame sampling stride">
+          ×{{ (routing_ctx.fps_profile.native_fps / routing_ctx.fps_profile.sample_fps)|round(0)|int if routing_ctx.fps_profile.sample_fps else 1 }}
+        </span>
+      </div>
+
+      <div class="p-3">
+        <!-- Upload / Browser Camera Panel (shown when Upload mode active) -->
+        <div id="annotateUploadBar" class="d-none mb-2 d-flex flex-wrap align-items-center gap-2">
+          <label for="annotateUploadInput" class="cva-btn-charcoal m-0" title="Pick .mp4 / .mov / .avi / .mkv / .webm">
+            {{ icon('upload', 14) }} <span>Choose Video</span>
+          </label>
+          <input id="annotateUploadInput" type="file" accept=".mp4,.mov,.avi,.mkv,.webm" hidden>
+          <button type="button" id="browserRecordBtn" class="cva-btn-ghost" title="Record 5s clip from browser camera/phone">
+            {{ icon('record', 14) }} <span id="browserRecordLabel">Cam Rec</span>
+          </button>
+          <video id="browserCamPreview" class="d-none rounded border" style="height: 38px;" muted playsinline></video>
+        </div>
+
+        <form id="extractFramesForm" class="row g-2 align-items-center">
+          <div class="col-md-5">
+            <input id="extractVideoInput" list="annotateClipList" class="form-control form-control-sm"
+                   placeholder="data/raw/... | rtsp://... | webcam:0 | http://..."
+                   title="Video file path or live stream URI"
+                   value="{{ selected_clip or (available_clips[0] if available_clips else '') }}" required>
+            <datalist id="annotateClipList">
+              {% for clip in available_clips %}
+                <option value="{{ clip }}"></option>
+              {% endfor %}
+            </datalist>
+          </div>
+          <div class="col-3 col-md-2" title="Source native FPS (or max frames in live mode)">
+            <input id="extractNativeFps" type="number" step="0.5" min="1" max="120"
+                   value="{{ routing_ctx.fps_profile.native_fps }}" class="form-control form-control-sm" aria-label="Native FPS" required>
+          </div>
+          <div class="col-3 col-md-1" title="Target sample FPS">
+            <input id="extractSampleFps" type="number" step="0.5" min="0.5" max="60"
+                   value="{{ routing_ctx.fps_profile.sample_fps }}" class="form-control form-control-sm" aria-label="Sample FPS" required>
+          </div>
+          <div class="col-6 col-md-2" title="Scene illumination / weather tag">
+            <select id="extractConditionSelect" class="form-select form-select-sm" aria-label="Condition">
+              {% for cond in conditions %}
+                <option value="{{ cond }}">{{ cond|replace('_', ' ') }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <input id="extractPrefixInput" type="hidden" value="gateA">
+          <div class="col-12 col-md-2 d-grid">
+            <button type="submit" class="cva-btn-charcoal justify-content-center" title="Extract / capture frames">
+              {{ icon('scissors', 14) }} <span>Sample</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-xl-5">
+    <div class="cva-card h-100">
+      <div class="cva-card-header d-flex justify-content-between align-items-center py-2">
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('sparkles', 15) }} <span>COCO Auto-Label</span></span>
+        <span class="cva-soft-badge cva-icon-mint">FP32</span>
+      </div>
+      <div class="p-3 d-flex flex-wrap align-items-center gap-2">
+        <select id="autoModelScaleSelect" class="form-select form-select-sm" style="width: auto; flex: 1 1 120px;" title="Pretrained COCO YOLOv8 scale">
+          {% for sc in routing_ctx.scales %}
+            <option value="{{ sc }}" {% if sc == routing_ctx.routing.pre_annotation_model %}selected{% endif %}>{{ sc }} · COCO</option>
+          {% endfor %}
+        </select>
+        <input id="autoConfInput" type="number" step="0.05" min="0.05" max="0.95" value="0.25"
+               class="form-control form-control-sm" style="width: 74px;" title="Confidence threshold">
+        <button type="button" id="autoLabelCurrentBtn" class="cva-btn-charcoal" title="COCO auto-label current frame">
+          {{ icon('sparkles', 14) }} <span>COCO</span>
+        </button>
+        <button type="button" id="autoLabelUnlabeledBtn" class="cva-btn-ghost" title="Batch auto-label all unlabeled frames">
+          {{ icon('layers', 14) }} <span>Batch</span>
+        </button>
+        <button type="button" id="finalizeDatasetBtn" class="cva-btn-ghost ms-auto" title="Rebuild 64/20/16 session splits &amp; health profile">
+          {{ icon('split', 14) }} <span>Split</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="annotateFeedback" class="small cva-muted mb-2"></div>
+
+<!-- 3-Column Interactive Studio -->
+<div class="row g-3">
+  <!-- Left: Frame Queue -->
+  <div class="col-lg-3">
+    <div class="cva-card h-100">
+      <div class="cva-card-header d-flex justify-content-between align-items-center py-2">
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('video', 15) }} <span>Frames</span></span>
+        <span id="frameCountBadge" class="cva-soft-badge cva-icon-lavender">{{ frames|length }}</span>
+      </div>
+      <div class="p-2 border-bottom d-flex flex-wrap gap-1" style="border-color: var(--cva-border-soft) !important;">
+        <button type="button" class="cva-class-chip active" data-frame-filter="all" title="All frames">All</button>
+        <button type="button" class="cva-class-chip" data-frame-filter="unlabeled" title="Unlabeled">0</button>
+        <button type="button" class="cva-class-chip" data-frame-filter="labeled" title="Labeled">+</button>
+        <button type="button" class="cva-class-chip" data-frame-filter="hard_neg" title="Hard-negative">∅</button>
+      </div>
+      <div id="frameListContainer" class="p-2 cva-frame-queue"></div>
+    </div>
+  </div>
+
+  <!-- Center: Bounding-Box Canvas -->
+  <div class="col-lg-6">
+    <div class="cva-card">
+      <div class="cva-card-header d-flex justify-content-between align-items-center gap-2 py-2">
+        <span id="activeFrameTitle" class="small fw-semibold text-truncate" style="max-width: 68%;">—</span>
+        <div class="d-flex gap-1">
+          <button type="button" id="prevFrameBtn" class="cva-btn-ghost py-1 px-2" title="Previous frame (←)">←</button>
+          <button type="button" id="nextFrameBtn" class="cva-btn-ghost py-1 px-2" title="Next frame (→)">→</button>
+        </div>
+      </div>
+
+      <div class="px-3 py-2 d-flex flex-wrap align-items-center gap-1 border-bottom" style="border-color: var(--cva-border-soft) !important;">
+        {% for cid, cname in campus_classes.items() %}
+          <button type="button" class="cva-class-chip {% if loop.first %}active{% endif %}" data-class-id="{{ cid }}" title="Class {{ cid }}: {{ cname }}">
+            <span class="cva-class-dot" data-class-dot="{{ cid }}"></span>
+            <span>{{ cname }}</span>
+          </button>
+        {% endfor %}
+        <button type="button" id="deleteBoxBtn" class="cva-btn-ghost py-1 px-2 ms-auto" title="Delete selected box (Del)">
+          {{ icon('trash', 14) }}
+        </button>
+      </div>
+
+      <div class="p-2">
+        <div class="cva-canvas-wrap">
+          <canvas id="annotationCanvas" width="960" height="540"></canvas>
+        </div>
+        <div class="d-flex justify-content-between align-items-center mt-1 px-1" style="font-size:0.73rem;">
+          <span class="cva-muted">Drag = draw · Click = select · Del = remove</span>
+          <span id="canvasCoordsReadout" class="cva-muted">[x, y]</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Right: Tag & Box Inspector -->
+  <div class="col-lg-3">
+    <div class="cva-card h-100">
+      <div class="cva-card-header d-flex justify-content-between align-items-center py-2">
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('sliders', 15) }} <span>Inspector</span></span>
+        <span id="inspectorBoxCount" class="cva-soft-badge cva-icon-sky">0</span>
+      </div>
+      <div class="p-3">
+        <div class="mb-2">
+          <select id="frameConditionSelect" class="form-select form-select-sm" title="Illumination / weather condition">
+            {% for cond in conditions %}
+              <option value="{{ cond }}">{{ cond|replace('_', ' ') }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div class="cva-resource-item py-2 px-2 mb-2" title="Save empty .txt background label for shadow/glare/reflection">
+          <div class="form-check m-0">
+            <input id="hardNegativeCheck" class="form-check-input" type="checkbox">
+            <label class="form-check-label small fw-semibold" for="hardNegativeCheck">∅ Hard-Neg (Shadow/Glare)</label>
+          </div>
+        </div>
+
+        <div id="boxInspectorList" class="mb-3" style="max-height: 260px; overflow-y: auto;"></div>
+
+        <button type="button" id="saveAnnotationBtn" class="cva-btn-charcoal w-100 justify-content-center" title="Save YOLO .txt &amp; condition tag">
+          {{ icon('save', 15) }} <span>Save</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script id="annotateInitialData" type="application/json">
+{{ {
+  "frames": frames,
+  "conditions": conditions,
+  "campus_classes": campus_classes,
+  "routing": routing_ctx.routing
+}|tojson }}
+</script>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="{{ url_for('static', filename='js/annotator.js') }}"></script>
+{% endblock %}

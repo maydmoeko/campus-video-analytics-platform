@@ -1,14 +1,18 @@
 {% extends "base.html" %}
+{% from "_icons.html" import icon %}
 {% block title %}Traffic Reports · UCSY Campus Video Analytics{% endblock %}
 
 {% block content %}
-<div class="cva-page-header">
-  <div>
-    <h1 class="cva-page-title">Traffic Reports &amp; Modal Share</h1>
-    <p class="cva-page-subtitle">3NF aggregated hourly campus inflows/outflows and 6-class modal distribution ({{ stats.camera_name }}).</p>
+<div class="cva-page-header align-items-center">
+  <div class="d-flex align-items-center gap-2">
+    <span class="cva-pastel-icon cva-icon-mint">{{ icon('chart', 18) }}</span>
+    <h1 class="cva-page-title m-0">Traffic Reports</h1>
+    <span class="cva-soft-badge cva-icon-sky">{{ stats.camera_name }}</span>
   </div>
   <div class="d-flex gap-2">
-    <a href="{{ url_for('api.api_export_csv') }}" class="cva-btn-charcoal">Download CSV Report</a>
+    <a href="{{ url_for('api.api_export_csv') }}" class="cva-btn-charcoal" title="Export CSV">
+      {{ icon('download', 15) }} <span>CSV</span>
+    </a>
   </div>
 </div>
 
@@ -18,8 +22,8 @@
   <div class="col-lg-8">
     <div class="cva-card h-100">
       <div class="cva-card-header d-flex justify-content-between align-items-center">
-        <span>Hourly Gate Entries (IN) vs. Exits (OUT) — UTC</span>
-        <span class="cva-soft-badge cva-icon-mint">Operational</span>
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('chart', 15) }} <span>Hourly IN / OUT</span></span>
+        <span class="cva-soft-badge cva-icon-mint">UTC</span>
       </div>
       <div class="p-3">
         <canvas id="hourlyTrafficChart" height="125"></canvas>
@@ -28,7 +32,9 @@
   </div>
   <div class="col-lg-4">
     <div class="cva-card h-100">
-      <div class="cva-card-header">6-Class Modal Share</div>
+      <div class="cva-card-header d-flex align-items-center gap-2">
+        {{ icon('layers', 15) }} <span>Modal Share</span>
+      </div>
       <div class="p-3">
         <canvas id="classBreakdownChart" height="220"></canvas>
       </div>

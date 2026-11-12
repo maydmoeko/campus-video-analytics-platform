@@ -21,8 +21,10 @@ from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES
 from video_analytics.dashboard.auth import (
     authenticate_credentials,
     login_required,
+    roles_required,
     verify_csrf,
 )
+from video_analytics.dataset.annotator import VALID_ANNOTATION_CONDITIONS
 from video_analytics.storage.session import session_scope
 
 views_bp = Blueprint("views", __name__)
@@ -88,12 +90,31 @@ def live_dashboard() -> str:
     runtime = current_app.extensions["dashboard_runtime"]
     stats = runtime.build_stats_payload()
     clips = runtime.list_available_clips()
+    selected_clip = (request.args.get("clip") or "").strip()
     return render_template(
         "live.html",
         active_nav="live",
         stats=stats,
         available_clips=clips,
+        selected_clip=selected_clip,
         campus_classes=EXPECTED_CAMPUS_CLASSES,
+    )
+
+
+@views_bp.get("/vault")
+@roles_required("Admin")
+def vault_view() -> str:
+    """Admin-only Unified Project Data & Model Vault (`/vault`, `[REQ-CVA-22]`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    cat = (request.args.get("category") or "raw_videos").strip()
+    try:
+        vault_init = runtime.list_vault_assets(cat, page=1, per_page=24)
+    except Exception:
+        vault_init = runtime.list_vault_assets("raw_videos", page=1, per_page=24)
+    return render_template(
+        "vault.html",
+        active_nav="vault",
+        vault_init=vault_init,
     )
 
 
@@ -107,6 +128,24 @@ def reports_view() -> str:
         "reports.html",
         active_nav="reports",
         stats=stats,
+    )
+
+
+@views_bp.get("/annotate")
+@roles_required("Admin")
+def annotate_studio_view() -> str:
+    """Admin-only COCO Pre-Annotation & CCTV Frame Extraction Studio (`/annotate`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    selected_clip = (request.args.get("clip") or "").strip()
+    return render_template(
+        "annotate.html",
+        active_nav="annotate",
+        available_clips=runtime.list_available_clips(),
+        selected_clip=selected_clip,
+        frames=runtime.annotator.list_frames(),
+        routing_ctx=runtime.get_model_routing_context(),
+        conditions=VALID_ANNOTATION_CONDITIONS,
+        campus_classes=EXPECTED_CAMPUS_CLASSES,
     )
 
 
