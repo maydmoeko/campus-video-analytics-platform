@@ -311,3 +311,47 @@ class TestDashboardRBACAndStreaming:
         )
         assert train_resp.status_code in (200, 202)
         assert train_resp.get_json()["status"] in ("completed", "started")
+
+    def test_req_cva_15_bright_white_sidebar_shell_and_dataset_studio_routes(
+        self, dashboard_env
+    ) -> None:
+        """[REQ-CVA-15] Verify Bright-White default theme, sidebar '/' search shell, and /dataset Studio routes."""
+        app, _seeded = dashboard_env
+
+        # 1. Unauthenticated guards on new Dataset Studio endpoints
+        anon_client = app.test_client()
+        assert anon_client.get("/dataset").status_code == 302
+        assert anon_client.get("/api/dataset/profile").status_code == 401
+
+        # 2. Authenticated Viewer inspects Bright-White Minimalist Sidebar Shell & Dataset Studio
+        viewer_client = app.test_client()
+        _login(viewer_client, "viewer_test", "SyntheticViewerPass!01")
+
+        home_resp = viewer_client.get("/")
+        assert home_resp.status_code == 200
+        home_html = home_resp.get_data(as_text=True)
+        # Default primary theme MUST be Bright-White Light Mode (data-bs-theme="light")
+        assert 'data-bs-theme="light"' in home_html
+        assert 'class="cva-app-body"' in home_html
+        assert 'id="cvaSidebar"' in home_html
+        assert 'id="cvaWorkspace"' in home_html
+        assert 'id="sidebarSearchInput"' in home_html
+        assert "All OK" in home_html or "cva-status-pill" in home_html
+
+        shell_css = viewer_client.get("/static/css/theme.css").get_data(as_text=True)
+        assert "body.cva-app-body" in shell_css
+        assert "overflow: hidden" in shell_css
+        assert "overflow-y: auto" in shell_css
+
+        ds_resp = viewer_client.get("/dataset")
+        assert ds_resp.status_code == 200
+        ds_html = ds_resp.get_data(as_text=True)
+        assert "Dataset Studio" in ds_html
+        assert "Three Cautions" in ds_html
+        assert "Health Check" in ds_html
+
+        prof_resp = viewer_client.get("/api/dataset/profile")
+        assert prof_resp.status_code == 200
+        prof_json = prof_resp.get_json()
+        assert "splits" in prof_json
+        assert "menus_reference" in prof_json

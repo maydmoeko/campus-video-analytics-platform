@@ -1,50 +1,128 @@
 {% extends "base.html" %}
-{% block title %}Live Gate Stream · UCSY Campus Video Analytics{% endblock %}
+{% block title %}Overview · UCSY Campus Video Analytics{% endblock %}
 
 {% block content %}
 <div id="liveTelemetryRoot">
-  <div class="row g-3 mb-4">
-    <div class="col-6 col-xl-3">
-      <div class="cva-card p-3">
-        <div class="cva-muted small fw-semibold">TOTAL ENTERED (IN)</div>
-        <div id="kpiTotalIn" class="cva-kpi-value mt-1" style="color: var(--cva-in);">{{ stats.total_in }}</div>
+  <div class="cva-page-header">
+    <div>
+      <h1 class="cva-page-title">Campus Video Operations Center</h1>
+      <p class="cva-page-subtitle">Monitor live gate crossings, 6-class modal flow, dataset health, and GTX 1080 FP32 throughput in real time.</p>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+      <a href="{{ url_for('views.dataset_studio_view') }}" class="cva-btn-charcoal">Dataset Studio</a>
+      <a href="{{ url_for('api.api_export_csv') }}" class="cva-btn-ghost">Export CSV</a>
+      <a href="{{ url_for('views.reports_view') }}" class="cva-btn-ghost">Peak Reports</a>
+    </div>
+  </div>
+
+  <!-- Minimalist 4-Step Thesis Workflow Tray -->
+  <div class="cva-workflow-tray">
+    <div class="d-flex justify-content-between align-items-center mb-2 px-1">
+      <span class="small fw-semibold">Research &amp; Gate Operations Workflow</span>
+      <span class="cva-muted" style="font-size: 0.76rem;">UCSY Campus6 · 64 / 20 / 16 Split</span>
+    </div>
+    <div class="row g-2">
+      <div class="col-md-6 col-xl-3">
+        <a href="{{ url_for('views.dataset_studio_view') }}" class="cva-workflow-card">
+          <div class="d-flex justify-content-between align-items-center mb-2">
+            <span class="cva-pastel-icon cva-icon-sky">1</span>
+            <span class="cva-muted">›</span>
+          </div>
+          <div class="fw-semibold small mb-1">Dataset Health Check</div>
+          <div class="cva-muted" style="font-size:0.77rem;">Audit class balance, box sizes, session tags, and split leakage.</div>
+        </a>
+      </div>
+      <div class="col-md-6 col-xl-3">
+        <a href="{{ url_for('views.settings_view') }}" class="cva-workflow-card">
+          <div class="d-flex justify-content-between align-items-center mb-2">
+            <span class="cva-pastel-icon cva-icon-mint">2</span>
+            <span class="cva-muted">›</span>
+          </div>
+          <div class="fw-semibold small mb-1">Virtual Gate Line</div>
+          <div class="cva-muted" style="font-size:0.77rem;">Configure directional A→B line geometry and FP32 thresholds.</div>
+        </a>
+      </div>
+      <div class="col-md-6 col-xl-3">
+        <a href="{{ url_for('views.training_view') }}" class="cva-workflow-card">
+          <div class="d-flex justify-content-between align-items-center mb-2">
+            <span class="cva-pastel-icon cva-icon-lavender">3</span>
+            <span class="cva-muted">›</span>
+          </div>
+          <div class="fw-semibold small mb-1">E1–E4 Benchmarks</div>
+          <div class="cva-muted" style="font-size:0.77rem;">Compare YOLOv8n/s/m mAP@0.5, MOTA, IDF1, and count accuracy.</div>
+        </a>
+      </div>
+      <div class="col-md-6 col-xl-3">
+        <a href="{{ url_for('views.reports_view') }}" class="cva-workflow-card">
+          <div class="d-flex justify-content-between align-items-center mb-2">
+            <span class="cva-pastel-icon cva-icon-peach">4</span>
+            <span class="cva-muted">›</span>
+          </div>
+          <div class="fw-semibold small mb-1">Traffic Analytics</div>
+          <div class="cva-muted" style="font-size:0.77rem;">Inspect hourly campus inflows/outflows and download 3NF CSV logs.</div>
+        </a>
       </div>
     </div>
-    <div class="col-6 col-xl-3">
-      <div class="cva-card p-3">
-        <div class="cva-muted small fw-semibold">TOTAL EXITED (OUT)</div>
-        <div id="kpiTotalOut" class="cva-kpi-value mt-1" style="color: var(--cva-out);">{{ stats.total_out }}</div>
+  </div>
+
+  <!-- Unified 4-Column KPI Strip -->
+  <div class="cva-kpi-strip">
+    <div class="row g-3 align-items-center">
+      <div class="col-6 col-xl-3 cva-kpi-divider">
+        <div class="cva-kpi-cell">
+          <span class="cva-pastel-icon cva-icon-mint">↓</span>
+          <div>
+            <div class="cva-kpi-label">Total Entered (IN)</div>
+            <div id="kpiTotalIn" class="cva-kpi-value">{{ stats.total_in }}</div>
+          </div>
+        </div>
       </div>
-    </div>
-    <div class="col-6 col-xl-3">
-      <div class="cva-card p-3">
-        <div class="cva-muted small fw-semibold">ESTIMATED ON CAMPUS</div>
-        <div id="kpiActiveInside" class="cva-kpi-value mt-1" style="color: var(--cva-inside);">{{ stats.active_inside }}</div>
+      <div class="col-6 col-xl-3 cva-kpi-divider">
+        <div class="cva-kpi-cell">
+          <span class="cva-pastel-icon cva-icon-peach">↑</span>
+          <div>
+            <div class="cva-kpi-label">Total Exited (OUT)</div>
+            <div id="kpiTotalOut" class="cva-kpi-value">{{ stats.total_out }}</div>
+          </div>
+        </div>
       </div>
-    </div>
-    <div class="col-6 col-xl-3">
-      <div class="cva-card p-3">
-        <div class="cva-muted small fw-semibold">PIPELINE THROUGHPUT</div>
-        <div class="d-flex align-items-baseline gap-2 mt-1">
-          <span id="kpiFps" class="cva-kpi-value">{{ "%.1f"|format(stats.fps) }}</span>
-          <span class="cva-muted small">FPS (<span id="kpiLatency">{{ "%.1f"|format(stats.inference_ms) }} ms</span>)</span>
+      <div class="col-6 col-xl-3 cva-kpi-divider">
+        <div class="cva-kpi-cell">
+          <span class="cva-pastel-icon cva-icon-lavender">◎</span>
+          <div>
+            <div class="cva-kpi-label">Estimated On Campus</div>
+            <div id="kpiActiveInside" class="cva-kpi-value">{{ stats.active_inside }}</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-xl-3">
+        <div class="cva-kpi-cell">
+          <span class="cva-pastel-icon cva-icon-sky">⚡</span>
+          <div>
+            <div class="cva-kpi-label">Pipeline Throughput</div>
+            <div class="d-flex align-items-baseline gap-2">
+              <span id="kpiFps" class="cva-kpi-value">{{ "%.1f"|format(stats.fps) }}</span>
+              <span class="cva-muted small">FPS · <span id="kpiLatency">{{ "%.1f"|format(stats.inference_ms) }} ms</span></span>
+            </div>
+          </div>
         </div>
       </div>
     </div>
   </div>
 
+  <!-- Live Stream + 6-Class & Recent Crossings -->
   <div class="row g-4">
     <div class="col-lg-8">
       <div class="cva-card">
         <div class="cva-card-header d-flex justify-content-between align-items-center">
-          <span>Camera: <strong>{{ stats.camera_name }}</strong></span>
-          <span id="streamStatusBadge" class="badge bg-secondary">{{ stats.status|upper }}</span>
+          <span>Active Gate Feed · <strong>{{ stats.camera_name }}</strong></span>
+          <span id="streamStatusBadge" class="cva-soft-badge cva-icon-mint">{{ stats.status|upper }}</span>
         </div>
         <div class="p-3">
           <img class="cva-video-frame" src="{{ url_for('api.video_feed') }}" alt="Live annotated MJPEG campus stream">
         </div>
         {% if current_user and current_user.can_operate %}
-        <div class="px-3 pb-3 border-top pt-3" style="border-color: var(--cva-border) !important;">
+        <div class="px-3 pb-3 border-top pt-3" style="border-color: var(--cva-border-soft) !important;">
           <form id="startStreamForm" class="row g-2 align-items-center">
             <div class="col-md-8">
               <input id="videoSourceInput" list="clipSuggestions" class="form-control form-control-sm"
@@ -57,8 +135,8 @@
               </datalist>
             </div>
             <div class="col-md-4 d-flex gap-2">
-              <button type="submit" class="btn btn-sm btn-primary flex-grow-1">Start Stream</button>
-              <button type="button" id="stopStreamBtn" class="btn btn-sm btn-outline-danger">Stop</button>
+              <button type="submit" class="cva-btn-charcoal flex-grow-1 justify-content-center">Start Stream</button>
+              <button type="button" id="stopStreamBtn" class="cva-btn-ghost">Stop</button>
             </div>
           </form>
           <div id="streamActionFeedback" class="small cva-muted mt-2"></div>
@@ -71,12 +149,12 @@
       <div class="cva-card">
         <div class="cva-card-header d-flex justify-content-between align-items-center">
           <span>6-Class Gate Breakdown</span>
-          <a href="{{ url_for('api.api_export_csv') }}" class="btn btn-sm btn-outline-primary py-0">Export CSV</a>
+          <span class="cva-muted small">Campus6</span>
         </div>
-        <div class="table-responsive p-2">
+        <div class="table-responsive px-3 py-2">
           <table class="table table-sm align-middle mb-0">
             <thead>
-              <tr class="cva-muted small">
+              <tr>
                 <th>Class</th>
                 <th class="text-end">IN</th>
                 <th class="text-end">OUT</th>
@@ -99,10 +177,10 @@
 
       <div class="cva-card flex-grow-1">
         <div class="cva-card-header">Recent Gate Crossings</div>
-        <div class="table-responsive p-2">
+        <div class="table-responsive px-3 py-2">
           <table class="table table-sm align-middle mb-0">
             <thead>
-              <tr class="cva-muted small">
+              <tr>
                 <th>Track</th>
                 <th>Class</th>
                 <th>Dir</th>
@@ -134,4 +212,3 @@
   </div>
 </div>
 {% endblock %}
-

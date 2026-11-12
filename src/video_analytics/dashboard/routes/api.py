@@ -60,6 +60,14 @@ def api_events() -> Response:
     )
 
 
+@api_bp.get("/api/dataset/profile")
+@login_required
+def api_dataset_profile() -> Response:
+    """Return Dataset Studio 6-Point Health Check + 8-Menu Reference JSON (`[REQ-CVA-15]`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return jsonify(runtime.load_dataset_studio_context())
+
+
 @api_bp.get("/api/reports/export.csv")
 @login_required
 def api_export_csv() -> Response:

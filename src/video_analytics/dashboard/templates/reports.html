@@ -2,27 +2,32 @@
 {% block title %}Traffic Reports · UCSY Campus Video Analytics{% endblock %}
 
 {% block content %}
-<div class="d-flex justify-content-between align-items-center mb-4">
+<div class="cva-page-header">
   <div>
-    <h1 class="h4 fw-bold mb-1">Historical Campus Traffic Reports</h1>
-    <p class="cva-muted small mb-0">3NF Aggregated Hourly Peak Traffic &amp; Modal Split ({{ stats.camera_name }})</p>
+    <h1 class="cva-page-title">Traffic Reports &amp; Modal Share</h1>
+    <p class="cva-page-subtitle">3NF aggregated hourly campus inflows/outflows and 6-class modal distribution ({{ stats.camera_name }}).</p>
   </div>
-  <a href="{{ url_for('api.api_export_csv') }}" class="btn btn-primary btn-sm fw-semibold">Download CSV Report</a>
+  <div class="d-flex gap-2">
+    <a href="{{ url_for('api.api_export_csv') }}" class="cva-btn-charcoal">Download CSV Report</a>
+  </div>
 </div>
 
 <script id="reportsInitialData" type="application/json">{{ stats | tojson }}</script>
 
 <div class="row g-4">
   <div class="col-lg-8">
-    <div class="cva-card">
-      <div class="cva-card-header">Hourly Gate Entries (IN) vs. Exits (OUT) — UTC</div>
+    <div class="cva-card h-100">
+      <div class="cva-card-header d-flex justify-content-between align-items-center">
+        <span>Hourly Gate Entries (IN) vs. Exits (OUT) — UTC</span>
+        <span class="cva-soft-badge cva-icon-mint">Operational</span>
+      </div>
       <div class="p-3">
-        <canvas id="hourlyTrafficChart" height="120"></canvas>
+        <canvas id="hourlyTrafficChart" height="125"></canvas>
       </div>
     </div>
   </div>
   <div class="col-lg-4">
-    <div class="cva-card">
+    <div class="cva-card h-100">
       <div class="cva-card-header">6-Class Modal Share</div>
       <div class="p-3">
         <canvas id="classBreakdownChart" height="220"></canvas>
@@ -35,4 +40,3 @@
 {% block extra_scripts %}
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 {% endblock %}
-

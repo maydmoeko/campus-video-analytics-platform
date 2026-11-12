@@ -110,6 +110,22 @@ def reports_view() -> str:
     )
 
 
+@views_bp.get("/dataset")
+@login_required
+def dataset_studio_view() -> str:
+    """Dataset Studio view: 8-Menu Thesis Workflow, Three Cautions, and 6-Point Health Check."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    studio = runtime.load_dataset_studio_context()
+    stats = runtime.build_stats_payload()
+    return render_template(
+        "dataset.html",
+        active_nav="dataset",
+        studio=studio,
+        stats=stats,
+        campus_classes=EXPECTED_CAMPUS_CLASSES,
+    )
+
+
 @views_bp.get("/training")
 @login_required
 def training_view() -> str:

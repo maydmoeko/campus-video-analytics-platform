@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-bs-theme="dark">
+<html lang="en" data-bs-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,9 +9,9 @@
     (function () {
       try {
         var saved = localStorage.getItem("cva-theme");
-        if (saved === "light" || saved === "dark") {
+        if (saved === "dark" || saved === "light") {
           document.documentElement.setAttribute("data-bs-theme", saved);
-        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        } else {
           document.documentElement.setAttribute("data-bs-theme", "light");
         }
       } catch (_e) {}
@@ -22,13 +22,16 @@
 </head>
 <body>
   <div class="cva-login-shell">
-    <div class="cva-card p-4 p-md-5" style="width: 100%; max-width: 440px;">
+    <div class="cva-card p-4 p-md-5" style="width: 100%; max-width: 440px; border-radius: 18px;">
       <div class="d-flex justify-content-between align-items-center mb-3">
-        <span class="badge bg-primary-subtle text-primary-emphasis">UCSY Monitoring</span>
-        <button type="button" id="themeToggleBtn" class="cva-theme-btn">☀ Light Mode</button>
+        <div class="d-flex align-items-center gap-2">
+          <span class="cva-brand-monogram">U</span>
+          <span class="cva-soft-badge cva-icon-sky">UCSY Gate Platform</span>
+        </div>
+        <button type="button" id="themeToggleBtn" class="cva-theme-btn">🌙 Dark</button>
       </div>
-      <h1 class="h4 fw-bold mb-1">Campus Video Analytics</h1>
-      <p class="cva-muted small mb-4">YOLOv8 FP32 · ByteTrack · Directional Virtual Gate Counting</p>
+      <h1 class="h4 fw-semibold mb-1" style="letter-spacing: -0.02em;">Campus Video Analytics</h1>
+      <p class="cva-muted small mb-4">YOLOv8 FP32 · ByteTrack · Directional Gate Counting &amp; Dataset Studio</p>
 
       {% if error %}
         <div class="alert alert-danger py-2 small" role="alert">{{ error }}</div>
@@ -47,11 +50,10 @@
           <label for="passwordInput" class="form-label small fw-semibold">Password</label>
           <input id="passwordInput" name="password" type="password" class="form-control" required autocomplete="current-password">
         </div>
-        <button type="submit" class="btn btn-primary w-100 fw-semibold">Sign In</button>
+        <button type="submit" class="cva-btn-charcoal w-100 justify-content-center py-2">Sign In →</button>
       </form>
     </div>
   </div>
   <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
 </body>
 </html>
-

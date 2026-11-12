@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import sys
 import threading
 import time
@@ -21,10 +22,15 @@ from video_analytics.capture.video_source import OpenCVVideoSource
 from video_analytics.common.config import (
     ConfigValidationError,
     CountingLineSpec,
+    EXPECTED_CAMPUS_CLASSES,
     load_model_config,
 )
 from video_analytics.common.logging import get_logger
 from video_analytics.counting.virtual_line import VirtualLineCounter
+from video_analytics.dataset.curation import (
+    MENUS_REFERENCE,
+    THREE_CAUTIONS,
+)
 from video_analytics.detection.yolo_detector import DetectorProtocol
 from video_analytics.pipeline.orchestrator import (
     PipelineOrchestrator,
@@ -639,6 +645,106 @@ class DashboardRuntime:
                     for r in runs
                 ],
             }
+
+    def load_dataset_studio_context(self) -> dict[str, Any]:
+        """Return cached 6-Point Dataset Health Profile + 8-Menu & Three Cautions metadata in < 5 ms."""
+        ds_dir = self.repo_root / "data" / "datasets" / "campus6"
+        report_path = ds_dir / "profile_report.json"
+        has_cached_report = False
+        profile: dict[str, Any] | None = None
+
+        if report_path.is_file():
+            try:
+                profile = json.loads(report_path.read_text(encoding="utf-8"))
+                has_cached_report = True
+            except Exception as exc:
+                logger.warning("Failed to parse cached profile_report.json: %s", exc)
+
+        if profile is None:
+            splits_counts: dict[str, int] = {"train": 0, "val": 0, "test": 0}
+            for sp_name in ("train", "val", "test"):
+                sp_file = ds_dir / "splits" / f"{sp_name}.txt"
+                if sp_file.is_file():
+                    splits_counts[sp_name] = sum(
+                        1 for ln in sp_file.read_text(encoding="utf-8").splitlines() if ln.strip()
+                    )
+            zero_classes = {cname: 0 for cname in EXPECTED_CAMPUS_CLASSES.values()}
+            profile = {
+                "generated_at_utc": None,
+                "total_images": sum(splits_counts.values()),
+                "total_boxes": 0,
+                "splits": splits_counts,
+                "class_distribution": {
+                    "counts": dict(zero_classes),
+                    "shares_pct": {cname: 0.0 for cname in EXPECTED_CAMPUS_CLASSES.values()},
+                    "by_split": {sp: dict(zero_classes) for sp in ("train", "val", "test")},
+                    "max_count": 0,
+                    "min_count": 0,
+                    "imbalance_ratio": 0.0,
+                    "rare_classes": ["bicycle", "motorcycle"],
+                },
+                "empty_label_images": {
+                    "total": 0,
+                    "pct": 0.0,
+                    "by_split": {"train": 0, "val": 0, "test": 0},
+                },
+                "box_size_distribution": {
+                    "small": 0,
+                    "medium": 0,
+                    "large": 0,
+                    "by_class": {
+                        cname: {"small": 0, "medium": 0, "large": 0}
+                        for cname in EXPECTED_CAMPUS_CLASSES.values()
+                    },
+                },
+                "per_session_counts": [],
+                "near_duplicates": {
+                    "max_hamming": 4,
+                    "session_split_overlaps": [],
+                    "cross_split_pairs": [],
+                },
+                "annotation_issues": {
+                    "total": 0,
+                    "counts_by_type": {},
+                    "items": [],
+                },
+            }
+
+        version_registry: list[dict[str, str]] = []
+        readme_path = self.repo_root / "data" / "README.md"
+        if readme_path.is_file():
+            in_reg = False
+            for ln in readme_path.read_text(encoding="utf-8").splitlines():
+                stripped = ln.strip()
+                if stripped.startswith("## Frozen Dataset Version Registry"):
+                    in_reg = True
+                    continue
+                if in_reg:
+                    if stripped.startswith("## "):
+                        break
+                    if stripped.startswith("|") and "Project Name" not in stripped and ":---" not in stripped:
+                        cells = [c.strip().strip("`") for c in stripped.strip("|").split("|")]
+                        if len(cells) >= 6:
+                            version_registry.append(
+                                {
+                                    "project_name": cells[0],
+                                    "version": cells[1],
+                                    "preprocess": cells[2],
+                                    "images": cells[3],
+                                    "boxes": cells[4],
+                                    "exported_utc": cells[5],
+                                }
+                            )
+
+        return {
+            "dataset_path": "data/datasets/campus6",
+            "has_cached_report": has_cached_report,
+            "splits": profile.get("splits", {"train": 0, "val": 0, "test": 0}),
+            "profile": profile,
+            "menus_reference": list(MENUS_REFERENCE),
+            "three_cautions": list(THREE_CAUTIONS),
+            "version_registry": version_registry,
+        }
 
     def list_available_clips(self) -> list[str]:
         """Return repo-relative `.mp4` clips discovered under `data/raw/` for Operator convenience."""

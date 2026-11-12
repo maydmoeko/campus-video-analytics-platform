@@ -2,14 +2,27 @@
 {% block title %}Benchmarks &amp; FP32 Training · UCSY Campus Video Analytics{% endblock %}
 
 {% block content %}
+<div class="cva-page-header">
+  <div>
+    <h1 class="cva-page-title">Benchmarks &amp; GTX 1080 FP32 Training</h1>
+    <p class="cva-page-subtitle">Thesis Experiments E1–E4 leaderboard, counting validations, and Pascal GP104 local fine-tuning.</p>
+  </div>
+  <div class="d-flex gap-2">
+    <a href="{{ url_for('views.dataset_studio_view') }}" class="cva-btn-ghost">← Dataset Studio</a>
+  </div>
+</div>
+
 <div class="row g-4">
   <div class="col-lg-8">
     <div class="cva-card mb-4">
-      <div class="cva-card-header">Thesis Benchmark Runs (Experiments E1–E4)</div>
-      <div class="table-responsive p-2">
+      <div class="cva-card-header d-flex justify-content-between align-items-center">
+        <span>Thesis Benchmark Runs (Experiments E1–E4)</span>
+        <span class="cva-soft-badge cva-icon-sky">GTX 1080 · FP32</span>
+      </div>
+      <div class="table-responsive px-3 py-2">
         <table class="table table-sm align-middle mb-0">
           <thead>
-            <tr class="cva-muted small">
+            <tr>
               <th>Run</th>
               <th>Exp</th>
               <th>mAP@0.5</th>
@@ -24,8 +37,8 @@
             {% for r in bench.eval_runs %}
             <tr>
               <td>#{{ r.run_id }}</td>
-              <td><span class="badge bg-info-subtle text-info-emphasis">{{ r.experiment_code }}</span></td>
-              <td>{{ "%.3f"|format(r.map_50) if r.map_50 is not none else "—" }}</td>
+              <td><span class="cva-soft-badge cva-icon-lavender">{{ r.experiment_code }}</span></td>
+              <td class="fw-medium">{{ "%.3f"|format(r.map_50) if r.map_50 is not none else "—" }}</td>
               <td>{{ "%.1f%%"|format(r.mota) if r.mota is not none else "—" }}</td>
               <td>{{ "%.1f%%"|format(r.idf1) if r.idf1 is not none else "—" }}</td>
               <td>{{ "%.2f%%"|format(r.id_switch_rate) if r.id_switch_rate is not none else "—" }}</td>
@@ -44,10 +57,10 @@
 
     <div class="cva-card">
       <div class="cva-card-header">Counting Accuracy Validations (<code>v_count_validations</code>)</div>
-      <div class="table-responsive p-2">
+      <div class="table-responsive px-3 py-2">
         <table class="table table-sm align-middle mb-0">
           <thead>
-            <tr class="cva-muted small">
+            <tr>
               <th>Eval Run</th>
               <th>Class</th>
               <th>Direction</th>
@@ -79,14 +92,20 @@
 
   <div class="col-lg-4">
     <div class="cva-card mb-4">
-      <div class="cva-card-header">GTX 1080 FP32 Fine-Tuning (<code>amp=False</code>)</div>
+      <div class="cva-card-header d-flex justify-content-between align-items-center">
+        <span>Local Fine-Tuning (<code>amp=False</code>)</span>
+        <span class="cva-soft-badge cva-icon-mint">{{ training_state.status|upper }}</span>
+      </div>
       <div class="p-3">
-        <p class="small cva-muted">
-          Status: <strong>{{ training_state.status|upper }}</strong>
-          (Pascal GP104 single-GPU mutex enforced; concurrent jobs return <code>409 Conflict</code>).
-        </p>
+        <div class="cva-resource-item">
+          <span class="cva-pastel-icon cva-icon-sky">⚙</span>
+          <div>
+            <div class="fw-semibold small">Single-GPU Mutex Active</div>
+            <div class="cva-muted" style="font-size:0.76rem;">Concurrent GTX 1080 jobs safely return <code>409 Conflict</code>.</div>
+          </div>
+        </div>
         {% if current_user and current_user.is_admin %}
-        <form id="trainForm">
+        <form id="trainForm" class="mt-3">
           <div class="mb-3">
             <label for="trainScaleSelect" class="form-label small fw-semibold">YOLOv8 Scale</label>
             <select id="trainScaleSelect" class="form-select form-select-sm">
@@ -109,30 +128,32 @@
             <input id="trainDryRunCheck" class="form-check-input" type="checkbox" checked>
             <label class="form-check-label small" for="trainDryRunCheck">Dry-run validation &amp; DB registration only</label>
           </div>
-          <button type="submit" class="btn btn-primary btn-sm w-100 fw-semibold">Launch FP32 Training</button>
+          <button type="submit" class="cva-btn-charcoal w-100 justify-content-center">Launch FP32 Training</button>
         </form>
         <div id="trainFeedback" class="small cva-muted mt-2"></div>
         {% else %}
-        <div class="alert alert-secondary small mb-0">Admin role required to trigger GPU training jobs.</div>
+        <div class="cva-muted small mt-2">Admin role required to launch GPU training jobs.</div>
         {% endif %}
       </div>
     </div>
 
     <div class="cva-card">
       <div class="cva-card-header">Registered Model Versions</div>
-      <ul class="list-group list-group-flush">
+      <div class="p-3">
         {% for m in bench.models %}
-        <li class="list-group-item bg-transparent d-flex justify-content-between align-items-center" style="color: var(--cva-text); border-color: var(--cva-border);">
-          <div>
-            <div class="fw-semibold">{{ m.name }} <span class="small cva-muted">({{ m.version }})</span></div>
-            <div class="small cva-muted">{{ m.weights_path or "tracker config" }}</div>
+        <div class="cva-resource-item {% if loop.last %}mb-0{% endif %}">
+          <span class="cva-pastel-icon cva-icon-lavender">M</span>
+          <div class="flex-grow-1">
+            <div class="d-flex justify-content-between align-items-center">
+              <span class="fw-semibold small">{{ m.name }} <span class="cva-muted">({{ m.version }})</span></span>
+              <span class="cva-soft-badge cva-icon-sky">{{ m.kind }}</span>
+            </div>
+            <div class="cva-muted" style="font-size:0.75rem;">{{ m.weights_path or "tracker configuration" }}</div>
           </div>
-          <span class="badge bg-secondary">{{ m.kind }}</span>
-        </li>
+        </div>
         {% endfor %}
-      </ul>
+      </div>
     </div>
   </div>
 </div>
 {% endblock %}
-

@@ -1,15 +1,15 @@
-/* Dual Light/Dark Theme Switcher, Live Telemetry Poller, Chart.js & Operator Controls */
+/* Bright-White Minimalist + Dual Dark Theme, '/' Sidebar Filter, Live Poller & Soft Pastel Charts */
 (function () {
   "use strict";
 
   const THEME_STORAGE_KEY = "cva-theme";
 
   function getActiveTheme() {
-    return document.documentElement.getAttribute("data-bs-theme") === "light" ? "light" : "dark";
+    return document.documentElement.getAttribute("data-bs-theme") === "dark" ? "dark" : "light";
   }
 
   function applyTheme(theme, persist) {
-    const normalized = theme === "light" ? "light" : "dark";
+    const normalized = theme === "dark" ? "dark" : "light";
     document.documentElement.setAttribute("data-bs-theme", normalized);
     if (persist) {
       try {
@@ -20,7 +20,7 @@
     }
     const btn = document.getElementById("themeToggleBtn");
     if (btn) {
-      btn.textContent = normalized === "dark" ? "☀ Light Mode" : "🌙 Dark Mode";
+      btn.textContent = normalized === "dark" ? "☀ Light" : "🌙 Dark";
       btn.setAttribute("aria-label", "Switch to " + (normalized === "dark" ? "light" : "dark") + " mode");
     }
     window.dispatchEvent(new CustomEvent("cva:themechange", { detail: { theme: normalized } }));
@@ -51,6 +51,39 @@
     btn.addEventListener("click", function () {
       const next = getActiveTheme() === "dark" ? "light" : "dark";
       applyTheme(next, true);
+    });
+  }
+
+  function bindSidebarSearch() {
+    const searchInput = document.getElementById("sidebarSearchInput");
+    if (!searchInput) return;
+
+    const navItems = Array.from(document.querySelectorAll("#cvaSidebar [data-nav-item]"));
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "/" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      const tag = (document.activeElement && document.activeElement.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      ev.preventDefault();
+      searchInput.focus();
+    });
+
+    searchInput.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        searchInput.value = "";
+        navItems.forEach((el) => {
+          el.style.display = "";
+        });
+        searchInput.blur();
+      }
+    });
+
+    searchInput.addEventListener("input", function () {
+      const q = searchInput.value.trim().toLowerCase();
+      navItems.forEach((el) => {
+        const text = (el.getAttribute("data-nav-keywords") || el.textContent || "").toLowerCase();
+        el.style.display = !q || text.includes(q) ? "" : "none";
+      });
     });
   }
 
@@ -126,11 +159,9 @@
     function chartColors() {
       const style = getComputedStyle(document.documentElement);
       return {
-        text: style.getPropertyValue("--cva-text").trim() || "#94a3b8",
+        text: style.getPropertyValue("--cva-text").trim() || "#0f172a",
         muted: style.getPropertyValue("--cva-muted").trim() || "#64748b",
-        grid: style.getPropertyValue("--cva-chart-grid").trim() || "rgba(148,163,184,0.15)",
-        inColor: style.getPropertyValue("--cva-in").trim() || "#10b981",
-        outColor: style.getPropertyValue("--cva-out").trim() || "#f59e0b",
+        grid: style.getPropertyValue("--cva-chart-grid").trim() || "rgba(15,23,42,0.06)",
       };
     }
 
@@ -143,14 +174,28 @@
     const clsNames = Object.keys(byClass);
     const clsTotals = clsNames.map((k) => (byClass[k].IN || 0) + (byClass[k].OUT || 0));
 
-    let c = chartColors();
+    const c = chartColors();
     const hourlyChart = new window.Chart(hourlyCanvas, {
       type: "bar",
       data: {
         labels: labels.length ? labels : ["No Data"],
         datasets: [
-          { label: "IN (Entries)", data: labels.length ? inVals : [0], backgroundColor: c.inColor },
-          { label: "OUT (Exits)", data: labels.length ? outVals : [0], backgroundColor: c.outColor },
+          {
+            label: "IN (Entries)",
+            data: labels.length ? inVals : [0],
+            backgroundColor: "#6ee7b7",
+            borderColor: "#10b981",
+            borderWidth: 1,
+            borderRadius: 6,
+          },
+          {
+            label: "OUT (Exits)",
+            data: labels.length ? outVals : [0],
+            backgroundColor: "#93c5fd",
+            borderColor: "#3b82f6",
+            borderWidth: 1,
+            borderRadius: 6,
+          },
         ],
       },
       options: {
@@ -170,12 +215,14 @@
         datasets: [
           {
             data: clsTotals,
-            backgroundColor: ["#10b981", "#38bdf8", "#f59e0b", "#ec4899", "#eab308", "#ef4444"],
+            backgroundColor: ["#6ee7b7", "#93c5fd", "#fdba74", "#c4b5fd", "#fde68a", "#fbcfe8"],
+            borderWidth: 0,
           },
         ],
       },
       options: {
         responsive: true,
+        cutout: "66%",
         plugins: { legend: { position: "bottom", labels: { color: c.text } } },
       },
     });
@@ -273,11 +320,30 @@
     }
   }
 
+  function bindWorkspaceTabs() {
+    const workspace = document.getElementById("cvaWorkspace");
+    const tabs = Array.from(document.querySelectorAll(".cva-underline-tab[href^='#']"));
+    if (!workspace || !tabs.length) return;
+
+    tabs.forEach((tab) => {
+      tab.addEventListener("click", function (ev) {
+        const targetId = (tab.getAttribute("href") || "").slice(1);
+        const targetEl = targetId ? document.getElementById(targetId) : null;
+        if (!targetEl) return;
+        ev.preventDefault();
+        tabs.forEach((t) => t.classList.remove("active"));
+        tab.classList.add("active");
+        targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     bindThemeToggle();
+    bindSidebarSearch();
+    bindWorkspaceTabs();
     startLivePolling();
     initReportsCharts();
     bindOperatorForms();
   });
 })();
-
