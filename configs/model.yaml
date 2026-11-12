@@ -22,4 +22,10 @@ model:
     3: 3  # motorcycle -> motorcycle
     5: 4  # bus -> bus
     7: 5  # truck -> truck
+  photometric_defaults:
+    enable_low_light_clahe: true
+    clahe_luma_threshold: 65.0
+    min_box_area_px: 36.0
+    max_aspect_ratio: 6.5
+
 

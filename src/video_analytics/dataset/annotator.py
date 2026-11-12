@@ -1,0 +1,655 @@
+"""In-App COCO-Assisted CCTV Frame Extraction & Annotation Studio Service (`[REQ-CVA-17]`).
+
+Provides the backend workflow for `/annotate` (`Admin`-only):
+  1. `extract_clip_batch`: Samples frames from repo-local CCTV `.mp4` clips at
+     `stride = max(1, round(native_fps / sample_fps))` using `cap.grab()` skipping,
+     generating session-grouped provenance filenames (`<cam>_<YYYYMMDD>_<clip>_<cond>_f<NNNNNN>.jpg`).
+  2. `auto_label_frames`: Runs `FP32` (`half=False`) pretrained COCO YOLOv8 (`n`/`s`/`m`),
+     filtering and remapping COCO `{0,1,2,3,5,7} -> Campus6 {0..5}` as normalized `[0,1]` draft boxes.
+  3. `save_frame_annotations`: Validates class IDs (`0..5`) and normalized coordinates, persists
+     YOLO `.txt` files (supporting zero-byte `.txt` Hard-Negative shadow/reflection frames), and
+     tracks environmental condition tags in `annotations_meta.json`.
+  4. `finalize_splits_and_profile`: Rebuilds leakage-free `64/20/16` session splits, `data.yaml`,
+     and the 6-Point Dataset Health Profile (`profile_report.json` + `profile_report.md`).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any, Sequence
+
+import cv2
+
+from video_analytics.capture.video_source import (
+    FramePacket,
+    OpenCVVideoSource,
+    VALID_VIDEO_FILE_EXTS,
+    parse_capture_target,
+)
+from video_analytics.common.config import (
+    ConfigValidationError,
+    EXPECTED_CAMPUS_CLASSES,
+    VALID_YOLO_SCALES,
+    load_model_config,
+)
+from video_analytics.dataset.curation import (
+    assign_leakage_free_splits,
+    infer_condition_tag,
+    profile_dataset,
+    render_profile_markdown,
+)
+from video_analytics.detection.yolo_detector import DetectorProtocol, YOLODetector
+
+VALID_ANNOTATION_CONDITIONS: tuple[str, ...] = (
+    "day",
+    "low_light",
+    "night",
+    "glare",
+    "shadow_reflection",
+    "rain",
+    "crowded",
+)
+_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+_DATE_RE = re.compile(r"(20\d{2})[-_]?(\d{2})[-_]?(\d{2})")
+_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+def _sanitize_image_name(image_name: str) -> str:
+    clean = str(image_name or "").strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean:
+        raise ConfigValidationError(f"Unsafe image filename: {image_name!r}")
+    ext = Path(clean).suffix.lower()
+    if ext not in _IMAGE_EXTS:
+        raise ConfigValidationError(f"Unsupported image extension in {image_name!r}")
+    return clean
+
+
+def _normalize_condition(raw_cond: str | None) -> str:
+    cond = str(raw_cond or "day").strip().lower()
+    if cond not in VALID_ANNOTATION_CONDITIONS:
+        raise ConfigValidationError(
+            f"Unsupported condition {raw_cond!r}; expected one of {VALID_ANNOTATION_CONDITIONS}."
+        )
+    return cond
+
+
+class AnnotationStudioService:
+    """Manages FPS-aware CCTV frame sampling, COCO pre-labeling, and Campus6 `.txt` labels."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        dataset_rel_dir: str = "data/datasets/campus6",
+        pre_annotator_override: DetectorProtocol | None = None,
+        capture_source_factory: Callable[[str], Iterable[FramePacket]] | None = None,
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.dataset_rel_dir = dataset_rel_dir.strip("/")
+        self.dataset_dir = (self.repo_root / self.dataset_rel_dir).resolve()
+        self.images_dir = self.dataset_dir / "images"
+        self.labels_dir = self.dataset_dir / "labels"
+        self.splits_dir = self.dataset_dir / "splits"
+        self.meta_path = self.dataset_dir / "annotations_meta.json"
+        self._pre_annotator_override = pre_annotator_override
+        self._capture_source_factory = capture_source_factory
+        self._cached_detectors: dict[tuple[str, float], YOLODetector] = {}
+
+    def _ensure_dirs(self) -> None:
+        self.images_dir.mkdir(parents=True, exist_ok=True)
+        self.labels_dir.mkdir(parents=True, exist_ok=True)
+        self.splits_dir.mkdir(parents=True, exist_ok=True)
+
+    def load_metadata(self) -> dict[str, Any]:
+        if self.meta_path.is_file():
+            try:
+                data = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("frames"), dict):
+                    return data
+            except Exception:
+                pass
+        return {"frames": {}}
+
+    def _save_metadata(self, meta: dict[str, Any]) -> None:
+        self._ensure_dirs()
+        self.meta_path.write_text(
+            json.dumps(meta, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+
+    def _resolve_repo_video(self, video_rel_path: str) -> tuple[Path, str]:
+        raw = str(video_rel_path or "").strip()
+        if not raw:
+            raise ConfigValidationError("video_path must not be empty.")
+        resolved = (self.repo_root / raw).resolve()
+        try:
+            rel_posix = resolved.relative_to(self.repo_root).as_posix()
+        except ValueError as exc:
+            raise ConfigValidationError(
+                "CCTV video path must reside inside the repository directory."
+            ) from exc
+        if not resolved.is_file():
+            raise FileNotFoundError(f"CCTV video file not found: {rel_posix}")
+        if resolved.suffix.lower() not in VALID_VIDEO_FILE_EXTS:
+            raise ConfigValidationError(
+                f"Unsupported video extension {resolved.suffix!r}; expected {VALID_VIDEO_FILE_EXTS}."
+            )
+        return resolved, rel_posix
+
+    def extract_clip_batch(
+        self,
+        video_rel_path: str,
+        *,
+        native_fps: float | None = None,
+        sample_fps: float = 2.0,
+        camera_prefix: str = "gateA",
+        condition: str = "day",
+        jpeg_quality: int = 95,
+        max_extracted: int = 250,
+    ) -> dict[str, Any]:
+        """Sample frames from a CCTV `.mp4` clip at `stride = max(1, round(native_fps / sample_fps))`."""
+        video_file, rel_posix = self._resolve_repo_video(video_rel_path)
+        norm_cond = _normalize_condition(condition)
+        if sample_fps <= 0.0:
+            raise ConfigValidationError(f"sample_fps must be > 0, got {sample_fps}")
+
+        safe_cam = _ALNUM_RE.sub("", camera_prefix.strip()) or "gateA"
+        date_match = _DATE_RE.search(rel_posix)
+        if date_match:
+            date_tok = "".join(date_match.groups())
+        else:
+            date_tok = datetime.now(timezone.utc).strftime("%Y%m%d")
+        clip_tok = _ALNUM_RE.sub("", video_file.stem)[:20] or "clip01"
+
+        cap = cv2.VideoCapture(str(video_file))
+        if not cap.isOpened():
+            cap.release()
+            raise ConfigValidationError(f"OpenCV could not open video clip: {rel_posix}")
+
+        try:
+            detected_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            eff_native_fps = (
+                float(native_fps)
+                if native_fps is not None and float(native_fps) > 0.0
+                else (detected_fps if 0.0 < detected_fps <= 240.0 else 25.0)
+            )
+            stride = max(1, int(round(eff_native_fps / float(sample_fps))))
+
+            self._ensure_dirs()
+            meta = self.load_metadata()
+            frames_meta = meta.setdefault("frames", {})
+
+            extracted_names: list[str] = []
+            frame_idx = 0
+            now_iso = datetime.now(timezone.utc).isoformat()
+
+            while len(extracted_names) < max_extracted:
+                grabbed = cap.grab()
+                if not grabbed:
+                    break
+                if frame_idx % stride == 0:
+                    ok, frame = cap.retrieve()
+                    if not ok or frame is None:
+                        break
+                    h, w = frame.shape[:2]
+                    fname = f"{safe_cam}_{date_tok}_{clip_tok}_{norm_cond}_f{frame_idx:06d}.jpg"
+                    dst_img = self.images_dir / fname
+                    cv2.imwrite(
+                        str(dst_img),
+                        frame,
+                        [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)],
+                    )
+                    lbl_file = self.labels_dir / f"{Path(fname).stem}.txt"
+                    if not lbl_file.is_file():
+                        lbl_file.write_text("", encoding="utf-8")
+
+                    existing = frames_meta.get(fname) or {}
+                    frames_meta[fname] = {
+                        "condition": existing.get("condition", norm_cond),
+                        "is_hard_negative": bool(existing.get("is_hard_negative", False)),
+                        "annotated": bool(existing.get("annotated", False)),
+                        "box_count": int(existing.get("box_count", 0)),
+                        "width": int(w),
+                        "height": int(h),
+                        "native_fps": round(eff_native_fps, 2),
+                        "sample_fps": round(float(sample_fps), 2),
+                        "source_video": rel_posix,
+                        "updated_at_utc": now_iso,
+                    }
+                    extracted_names.append(fname)
+                frame_idx += 1
+
+            self._save_metadata(meta)
+        finally:
+            cap.release()
+
+        return {
+            "video_path": rel_posix,
+            "native_fps": round(eff_native_fps, 2),
+            "sample_fps": round(float(sample_fps), 2),
+            "stride": stride,
+            "condition": norm_cond,
+            "extracted_count": len(extracted_names),
+            "extracted_images": extracted_names,
+        }
+
+    def capture_source_frames(
+        self,
+        source_uri: str,
+        *,
+        sample_fps: float = 2.0,
+        max_frames: int = 15,
+        camera_prefix: str = "gateA",
+        condition: str = "day",
+        allow_loopback_http: bool = False,
+        jpeg_quality: int = 95,
+    ) -> dict[str, Any]:
+        """Sample frames from `webcam:N`, `rtsp://`, `http(s)://` phone stream, or repo video (`[REQ-CVA-24]`)."""
+        norm_cond = _normalize_condition(condition)
+        if sample_fps <= 0.0:
+            raise ConfigValidationError(f"sample_fps must be > 0, got {sample_fps}")
+        capped_max = max(1, min(250, int(max_frames)))
+
+        target = parse_capture_target(
+            source_uri,
+            repo_root=self.repo_root,
+            allow_loopback_http=allow_loopback_http,
+        )
+        if target.kind == "file" and self._capture_source_factory is None:
+            res = self.extract_clip_batch(
+                target.source_uri,
+                sample_fps=sample_fps,
+                camera_prefix=camera_prefix,
+                condition=norm_cond,
+                jpeg_quality=jpeg_quality,
+                max_extracted=capped_max,
+            )
+            return {
+                **res,
+                "source_uri": target.source_uri,
+                "source_kind": "file",
+            }
+
+        safe_cam = _ALNUM_RE.sub("", camera_prefix.strip()) or "gateA"
+        now_utc = datetime.now(timezone.utc)
+        date_tok = now_utc.strftime("%Y%m%d")
+        src_tok = _ALNUM_RE.sub("", f"{target.kind}{now_utc.strftime('%H%M%S')}")[:20]
+
+        if self._capture_source_factory is not None:
+            src_ctx = self._capture_source_factory(target.source_uri)
+        else:
+            src_ctx = OpenCVVideoSource(
+                target.open_arg,
+                fallback_fps=20.0,
+                allow_loopback_http=allow_loopback_http,
+            )
+
+        extracted_names: list[str] = []
+        self._ensure_dirs()
+        meta = self.load_metadata()
+        frames_meta = meta.setdefault("frames", {})
+        now_iso = now_utc.isoformat()
+
+        close_fn = getattr(src_ctx, "close", None)
+        try:
+            src_fps = float(getattr(src_ctx, "fps", 20.0) or 20.0)
+            stride = max(1, int(round(src_fps / float(sample_fps))))
+            for idx, pkt in enumerate(src_ctx):
+                if len(extracted_names) >= capped_max:
+                    break
+                src_fps = float(getattr(src_ctx, "fps", src_fps) or src_fps)
+                stride = max(1, int(round(src_fps / float(sample_fps))))
+                if idx % stride != 0:
+                    continue
+                fname = f"{safe_cam}_{date_tok}_{src_tok}_{norm_cond}_f{idx:06d}.jpg"
+                dst_img = self.images_dir / fname
+                cv2.imwrite(
+                    str(dst_img),
+                    pkt.frame,
+                    [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)],
+                )
+                lbl_file = self.labels_dir / f"{Path(fname).stem}.txt"
+                if not lbl_file.is_file():
+                    lbl_file.write_text("", encoding="utf-8")
+
+                frames_meta[fname] = {
+                    "condition": norm_cond,
+                    "is_hard_negative": False,
+                    "annotated": False,
+                    "box_count": 0,
+                    "width": int(pkt.width),
+                    "height": int(pkt.height),
+                    "native_fps": round(src_fps, 2),
+                    "sample_fps": round(float(sample_fps), 2),
+                    "source_video": target.source_uri,
+                    "updated_at_utc": now_iso,
+                }
+                extracted_names.append(fname)
+            self._save_metadata(meta)
+        finally:
+            if callable(close_fn):
+                close_fn()
+
+        return {
+            "source_uri": target.source_uri,
+            "source_kind": target.kind,
+            "native_fps": round(src_fps, 2),
+            "sample_fps": round(float(sample_fps), 2),
+            "stride": stride,
+            "condition": norm_cond,
+            "extracted_count": len(extracted_names),
+            "extracted_images": extracted_names,
+        }
+
+    @staticmethod
+    def _parse_yolo_boxes(raw_text: str) -> list[dict[str, float | int | str]]:
+        boxes: list[dict[str, float | int | str]] = []
+        for ln in raw_text.splitlines():
+            parts = ln.strip().split()
+            if len(parts) != 5:
+                continue
+            try:
+                cid = int(parts[0])
+                xc, yc, bw, bh = (
+                    float(parts[1]),
+                    float(parts[2]),
+                    float(parts[3]),
+                    float(parts[4]),
+                )
+            except ValueError:
+                continue
+            if cid in EXPECTED_CAMPUS_CLASSES:
+                boxes.append(
+                    {
+                        "class_id": cid,
+                        "class_name": EXPECTED_CAMPUS_CLASSES[cid],
+                        "xc": round(xc, 6),
+                        "yc": round(yc, 6),
+                        "w": round(bw, 6),
+                        "h": round(bh, 6),
+                    }
+                )
+        return boxes
+
+    def list_frames(self) -> list[dict[str, Any]]:
+        """List all extracted/curated Campus6 images with current `.txt` boxes and condition tags."""
+        if not self.images_dir.is_dir():
+            return []
+
+        meta_frames = self.load_metadata().get("frames", {})
+        label_files = (
+            {e.name for e in os.scandir(self.labels_dir) if e.is_file()}
+            if self.labels_dir.is_dir()
+            else set()
+        )
+        items: list[dict[str, Any]] = []
+        for entry in sorted(os.scandir(self.images_dir), key=lambda e: e.name):
+            if not entry.is_file() or Path(entry.name).suffix.lower() not in _IMAGE_EXTS:
+                continue
+            stem = Path(entry.name).stem
+            lbl_name = f"{stem}.txt"
+            raw_lbl = (
+                (self.labels_dir / lbl_name).read_text(encoding="utf-8")
+                if lbl_name in label_files
+                else ""
+            )
+            boxes = self._parse_yolo_boxes(raw_lbl)
+            m = meta_frames.get(entry.name) or {}
+            inferred_cond = infer_condition_tag(stem)
+            default_cond = (
+                inferred_cond.split("+")[0]
+                if inferred_cond in VALID_ANNOTATION_CONDITIONS
+                else "day"
+            )
+            items.append(
+                {
+                    "image_name": entry.name,
+                    "condition": m.get("condition", default_cond),
+                    "is_hard_negative": bool(m.get("is_hard_negative", False)),
+                    "annotated": bool(m.get("annotated", bool(boxes))),
+                    "box_count": len(boxes),
+                    "boxes": boxes,
+                    "width": m.get("width"),
+                    "height": m.get("height"),
+                    "source_video": m.get("source_video"),
+                }
+            )
+        return items
+
+    def resolve_image_file(self, image_name: str) -> Path:
+        clean = _sanitize_image_name(image_name)
+        img_path = (self.images_dir / clean).resolve()
+        if not img_path.is_file():
+            raise FileNotFoundError(f"Frame image not found: {clean}")
+        return img_path
+
+    def _get_coco_pre_annotator(
+        self, model_scale: str, conf_threshold: float
+    ) -> DetectorProtocol:
+        if self._pre_annotator_override is not None:
+            return self._pre_annotator_override
+
+        norm_scale = model_scale.strip().lower()
+        if norm_scale.endswith(".pt"):
+            norm_scale = norm_scale[:-3]
+        if norm_scale not in VALID_YOLO_SCALES:
+            raise ConfigValidationError(
+                f"pre_annotation_model must be one of {sorted(VALID_YOLO_SCALES)}, got {model_scale!r}"
+            )
+        key = (norm_scale, round(float(conf_threshold), 3))
+        cached = self._cached_detectors.get(key)
+        if cached is not None:
+            return cached
+
+        model_yaml = self.repo_root / "configs" / "model.yaml"
+        base_cfg = load_model_config(model_yaml) if model_yaml.is_file() else load_model_config()
+        coco_cfg = replace(
+            base_cfg,
+            scale=norm_scale,
+            weights_path=f"models/weights/{norm_scale}.pt",
+            conf_threshold=float(conf_threshold),
+            half=False,
+        )
+        det = YOLODetector(coco_cfg, repo_root=self.repo_root)
+        self._cached_detectors[key] = det
+        return det
+
+    def auto_label_frames(
+        self,
+        image_names: Sequence[str],
+        *,
+        model_scale: str = "yolov8m",
+        conf_threshold: float = 0.25,
+    ) -> dict[str, Any]:
+        """Run `FP32` COCO pretrained YOLOv8 (`nc=80 -> Campus6 0..5`) on selected frames."""
+        norm_scale = model_scale.strip().lower()
+        if norm_scale.endswith(".pt"):
+            norm_scale = norm_scale[:-3]
+        if norm_scale not in VALID_YOLO_SCALES:
+            raise ConfigValidationError(
+                f"Unsupported COCO pre-annotation scale {model_scale!r}."
+            )
+        if not (0.01 <= float(conf_threshold) <= 0.99):
+            raise ConfigValidationError("conf_threshold must be between 0.01 and 0.99.")
+
+        detector = self._get_coco_pre_annotator(norm_scale, float(conf_threshold))
+        predictions: dict[str, list[dict[str, Any]]] = {}
+
+        for raw_name in image_names:
+            img_path = self.resolve_image_file(raw_name)
+            frame = cv2.imread(str(img_path))
+            if frame is None:
+                predictions[img_path.name] = []
+                continue
+            h, w = frame.shape[:2]
+            if w <= 0 or h <= 0:
+                predictions[img_path.name] = []
+                continue
+
+            dets = detector.detect(frame)
+            frame_boxes: list[dict[str, Any]] = []
+            for d in dets:
+                x1 = max(0.0, min(float(w), d.bbox_xyxy[0]))
+                y1 = max(0.0, min(float(h), d.bbox_xyxy[1]))
+                x2 = max(0.0, min(float(w), d.bbox_xyxy[2]))
+                y2 = max(0.0, min(float(h), d.bbox_xyxy[3]))
+                bw = (x2 - x1) / float(w)
+                bh = (y2 - y1) / float(h)
+                if bw <= 1e-4 or bh <= 1e-4:
+                    continue
+                xc = ((x1 + x2) * 0.5) / float(w)
+                yc = ((y1 + y2) * 0.5) / float(h)
+                frame_boxes.append(
+                    {
+                        "class_id": int(d.class_id),
+                        "class_name": EXPECTED_CAMPUS_CLASSES[int(d.class_id)],
+                        "xc": round(xc, 6),
+                        "yc": round(yc, 6),
+                        "w": round(bw, 6),
+                        "h": round(bh, 6),
+                        "confidence": round(float(d.confidence), 4),
+                    }
+                )
+            predictions[img_path.name] = frame_boxes
+
+        return {
+            "model_scale": norm_scale,
+            "half": False,
+            "predictions": predictions,
+        }
+
+    def save_frame_annotations(
+        self,
+        image_name: str,
+        *,
+        boxes: Sequence[dict[str, Any]],
+        condition: str = "day",
+        is_hard_negative: bool = False,
+    ) -> dict[str, Any]:
+        """Persist human-verified normalized YOLO `.txt` boxes (or empty hard-negative `.txt`)."""
+        img_path = self.resolve_image_file(image_name)
+        norm_cond = _normalize_condition(condition)
+        hard_neg = bool(is_hard_negative)
+
+        yolo_lines: list[str] = []
+        if not hard_neg:
+            for idx, b in enumerate(boxes):
+                cid = int(b["class_id"])
+                if cid not in EXPECTED_CAMPUS_CLASSES:
+                    raise ConfigValidationError(
+                        f"Box #{idx + 1} has invalid class_id={cid}; expected 0..5."
+                    )
+                xc = float(b["xc"])
+                yc = float(b["yc"])
+                bw = float(b["w"])
+                bh = float(b["h"])
+                if bw <= 0.0 or bh <= 0.0 or bw > 1.0 or bh > 1.0:
+                    raise ConfigValidationError(
+                        f"Box #{idx + 1} width/height must be in (0, 1], got ({bw}, {bh})."
+                    )
+                # Clamp edges strictly inside [0, 1]
+                x1 = max(0.0, min(1.0, xc - bw * 0.5))
+                y1 = max(0.0, min(1.0, yc - bh * 0.5))
+                x2 = max(0.0, min(1.0, xc + bw * 0.5))
+                y2 = max(0.0, min(1.0, yc + bh * 0.5))
+                c_bw = x2 - x1
+                c_bh = y2 - y1
+                if c_bw <= 1e-4 or c_bh <= 1e-4:
+                    continue
+                c_xc = (x1 + x2) * 0.5
+                c_yc = (y1 + y2) * 0.5
+                yolo_lines.append(f"{cid} {c_xc:.6f} {c_yc:.6f} {c_bw:.6f} {c_bh:.6f}")
+
+        self._ensure_dirs()
+        lbl_path = self.labels_dir / f"{img_path.stem}.txt"
+        lbl_path.write_text(
+            "\n".join(yolo_lines) + ("\n" if yolo_lines else ""),
+            encoding="utf-8",
+        )
+
+        meta = self.load_metadata()
+        frames_meta = meta.setdefault("frames", {})
+        prev = frames_meta.get(img_path.name) or {}
+        frames_meta[img_path.name] = {
+            **prev,
+            "condition": norm_cond,
+            "is_hard_negative": hard_neg,
+            "annotated": True,
+            "box_count": len(yolo_lines),
+            "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        self._save_metadata(meta)
+
+        return {
+            "status": "saved",
+            "image_name": img_path.name,
+            "condition": norm_cond,
+            "is_hard_negative": hard_neg,
+            "box_count": len(yolo_lines),
+        }
+
+    def finalize_splits_and_profile(self) -> dict[str, Any]:
+        """Rebuild leakage-free `train/val/test` splits, `data.yaml`, and 6-point health report."""
+        self._ensure_dirs()
+        rel_images: list[str] = []
+        for entry in sorted(os.scandir(self.images_dir), key=lambda e: e.name):
+            if not entry.is_file() or Path(entry.name).suffix.lower() not in _IMAGE_EXTS:
+                continue
+            img_p = Path(entry.path).resolve()
+            rel_images.append(img_p.relative_to(self.repo_root).as_posix())
+            lbl_p = self.labels_dir / f"{img_p.stem}.txt"
+            if not lbl_p.is_file():
+                lbl_p.write_text("", encoding="utf-8")
+
+        splits = assign_leakage_free_splits(rel_images)
+        for sp_name in ("train", "val", "test"):
+            rows = splits[sp_name]
+            (self.splits_dir / f"{sp_name}.txt").write_text(
+                "\n".join(rows) + ("\n" if rows else ""),
+                encoding="utf-8",
+            )
+
+        rel_ds = self.dataset_dir.relative_to(self.repo_root).as_posix()
+        (self.dataset_dir / "data.yaml").write_text(
+            f"path: {rel_ds}\n"
+            "train: splits/train.txt\n"
+            "val: splits/val.txt\n"
+            "test: splits/test.txt\n"
+            "names: {0: person, 1: bicycle, 2: car, 3: motorcycle, 4: bus, 5: truck}\n",
+            encoding="utf-8",
+        )
+
+        report = profile_dataset(self.dataset_dir, repo_root=self.repo_root)
+        meta_frames = self.load_metadata().get("frames", {})
+        hard_neg_count = sum(
+            1 for item in meta_frames.values() if bool(item.get("is_hard_negative"))
+        )
+        report["hard_negative_frames"] = hard_neg_count
+
+        (self.dataset_dir / "profile_report.json").write_text(
+            json.dumps(report, indent=2),
+            encoding="utf-8",
+        )
+        (self.dataset_dir / "profile_report.md").write_text(
+            render_profile_markdown(report),
+            encoding="utf-8",
+        )
+
+        return {
+            "status": "finalized",
+            "total_images": report["total_images"],
+            "total_boxes": report["total_boxes"],
+            "splits": report["splits"],
+            "hard_negative_frames": hard_neg_count,
+            "session_split_overlaps": len(
+                report["near_duplicates"]["session_split_overlaps"]
+            ),
+            "annotation_issues": report["annotation_issues"]["total"],
+        }
+

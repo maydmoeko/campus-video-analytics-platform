@@ -108,9 +108,15 @@ def _segments_intersect(
 class VirtualLineCounter:
     """Stateful O(T * L) virtual gate counter enforcing at most one count per `(line_id, track_id)`."""
 
-    def __init__(self, lines: Sequence[CountingLineSpec]) -> None:
+    def __init__(
+        self,
+        lines: Sequence[CountingLineSpec],
+        *,
+        min_track_frames: int = 2,
+    ) -> None:
         if not lines:
             raise ValueError("VirtualLineCounter requires at least one CountingLineSpec.")
+        self._min_track_frames = max(1, int(min_track_frames))
         self._lines: dict[int, CountingLineSpec] = {}
         for idx, spec in enumerate(lines, start=1):
             lid = spec.line_id if spec.line_id is not None else idx
@@ -204,6 +210,9 @@ class VirtualLineCounter:
 
                 prev_side, prev_pt = prev
                 if curr_side != prev_side and _segments_intersect(prev_pt, (cx, cy), pt_a, pt_b):
+                    if trk.frames_seen < self._min_track_frames:
+                        # Hold origin anchor until track persistence confirms non-reflection object
+                        continue
                     direction = self._resolve_direction(spec, prev_side, curr_side)
                     self._counted.add(key)
                     if trk.class_id not in self._counts_by_class:

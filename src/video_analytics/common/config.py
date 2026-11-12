@@ -1,9 +1,9 @@
 """YAML configuration loader, environment interpolation, and GTX 1080 FP32 validation.
 
-Loads `configs/{model,tracking,counting_lines,db}.yaml` with:
+Loads `configs/{model,tracking,counting_lines,db,lifecycle}.yaml` with:
   * `${VAR:-default}` and `${VAR}` environment variable interpolation
   * Transparent `ENC(v1$...)` salted AES-256-GCM secret decryption
-  * NVIDIA GeForce GTX 1080 (Pascal GP104) `FP32` guard (`half=False` enforced)
+  * NVIDIA GeForce GTX 1080 (Pascal GP104) `FP32` guard (`half=False`, `amp=False` enforced)
   * Campus 6-class taxonomy `{0: person, 1: bicycle, 2: car, 3: motorcycle, 4: bus, 5: truck}`
 """
 
@@ -28,6 +28,7 @@ EXPECTED_CAMPUS_CLASSES: dict[int, str] = {
     4: "bus",
     5: "truck",
 }
+VALID_YOLO_SCALES: frozenset[str] = frozenset({"yolov8n", "yolov8s", "yolov8m"})
 
 _ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
@@ -62,6 +63,8 @@ class TrackerConfig:
     track_buffer: int
     match_thresh: float
     fuse_score: bool
+    lost_hold_seconds: float = 1.2
+    min_track_frames: int = 2
 
 
 @dataclass(frozen=True)
@@ -94,6 +97,59 @@ class DatabaseConfig:
     url: str
     echo: bool
     pool_pre_ping: bool
+
+
+@dataclass(frozen=True)
+class ModelRoutingConfig:
+    """4-slot YOLOv8 sub-variant and checkpoint assignment (`[REQ-CVA-20]`)."""
+
+    pre_annotation_model: str = "yolov8m"
+    training_base_scale: str = "yolov8s"
+    evaluation_candidate_model_id: int | None = None
+    active_live_detector_model_id: int | None = None
+
+
+@dataclass(frozen=True)
+class FPSProfileConfig:
+    """Camera FPS sampling, ByteTrack hold duration, and live ring-buffer pacing (`[REQ-CVA-18]`)."""
+
+    native_fps: float = 25.0
+    sample_fps: float = 2.0
+    lost_hold_seconds: float = 1.2
+    drop_frames_when_behind: bool = True
+    min_track_frames: int = 2
+
+
+@dataclass(frozen=True)
+class PhotometricConfig:
+    """Low-light `LAB-CLAHE` pre-conditioning and active gate ROI / shadow filter (`[REQ-CVA-19]`)."""
+
+    enable_low_light_clahe: bool = True
+    clahe_luma_threshold: float = 65.0
+    clahe_clip_limit: float = 2.0
+    min_box_area_px: float = 36.0
+    max_aspect_ratio: float = 6.5
+    roi_polygon_normalized: tuple[tuple[float, float], ...] = ()
+
+
+@dataclass(frozen=True)
+class PromotionGateConfig:
+    """Disciplined 4-Gate testing thresholds governing live promotion (`[REQ-CVA-21]`)."""
+
+    require_passing_gate: bool = True
+    min_map50: float = 0.50
+    min_counting_accuracy_pct: float = 85.0
+    min_live_fps: float = 5.0
+
+
+@dataclass(frozen=True)
+class LifecycleConfig:
+    """Full 7-component CCTV lifecycle configuration (`configs/lifecycle.yaml`)."""
+
+    model_routing: ModelRoutingConfig
+    fps_profile: FPSProfileConfig
+    photometric: PhotometricConfig
+    promotion_gates: PromotionGateConfig
 
 
 def _repo_root() -> Path:
@@ -164,7 +220,7 @@ def load_model_config(path: str | Path | None = None) -> ModelConfig:
         )
 
     scale = str(raw.get("scale", "yolov8s")).strip()
-    if scale not in {"yolov8n", "yolov8s", "yolov8m"}:
+    if scale not in VALID_YOLO_SCALES:
         raise ConfigValidationError(f"Unsupported YOLOv8 scale {scale!r}; expected yolov8n/s/m.")
 
     weights_path = str(raw.get("weights_path", f"models/weights/{scale}.pt")).strip()
@@ -225,6 +281,9 @@ def load_tracker_config(path: str | Path | None = None) -> TrackerConfig:
     if track_buffer <= 0:
         raise ConfigValidationError(f"track_buffer must be > 0, got {track_buffer}")
 
+    lost_hold_s = float(raw.get("lost_hold_seconds", 1.2))
+    min_trk_frames = max(1, int(raw.get("min_track_frames", 2)))
+
     return TrackerConfig(
         tracker_type=tracker_type,
         track_high_thresh=float(raw.get("track_high_thresh", 0.5)),
@@ -233,6 +292,8 @@ def load_tracker_config(path: str | Path | None = None) -> TrackerConfig:
         track_buffer=track_buffer,
         match_thresh=float(raw.get("match_thresh", 0.8)),
         fuse_score=bool(raw.get("fuse_score", True)),
+        lost_hold_seconds=lost_hold_s,
+        min_track_frames=min_trk_frames,
     )
 
 
@@ -331,3 +392,149 @@ def load_db_config(
         pool_pre_ping=bool(raw.get("pool_pre_ping", True)),
     )
 
+
+def _normalize_yolo_scale(raw_scale: str, field_name: str) -> str:
+    cleaned = str(raw_scale).strip().lower()
+    if cleaned.endswith(".pt"):
+        cleaned = cleaned[:-3]
+    if cleaned not in VALID_YOLO_SCALES:
+        raise ConfigValidationError(
+            f"{field_name} must be one of {sorted(VALID_YOLO_SCALES)}, got {raw_scale!r}."
+        )
+    return cleaned
+
+
+def load_lifecycle_config(path: str | Path | None = None) -> LifecycleConfig:
+    """Load `configs/lifecycle.yaml` (returning safe defaults if the file does not exist yet)."""
+    cfg_path = Path(path) if path is not None else (_repo_root() / "configs" / "lifecycle.yaml")
+    if not cfg_path.is_file():
+        return LifecycleConfig(
+            model_routing=ModelRoutingConfig(),
+            fps_profile=FPSProfileConfig(),
+            photometric=PhotometricConfig(),
+            promotion_gates=PromotionGateConfig(),
+        )
+
+    raw_lc = load_yaml_config(cfg_path).get("lifecycle") or {}
+    if not isinstance(raw_lc, dict):
+        raise ConfigValidationError(f"Invalid 'lifecycle' mapping in {cfg_path}")
+
+    aug_raw = raw_lc.get("training_augmentation") or {}
+    if aug_raw.get("amp", False) is not False or aug_raw.get("half", False) is not False:
+        raise ConfigValidationError(
+            "GTX 1080 Pascal GP104 requires FP32 lifecycle training (amp=False, half=False)."
+        )
+
+    mr_raw = raw_lc.get("model_routing") or {}
+    pre_ann = _normalize_yolo_scale(
+        str(mr_raw.get("pre_annotation_model", "yolov8m")), "pre_annotation_model"
+    )
+    train_scale = _normalize_yolo_scale(
+        str(mr_raw.get("training_base_scale", "yolov8s")), "training_base_scale"
+    )
+    eval_cand = mr_raw.get("evaluation_candidate_model_id")
+    active_det = mr_raw.get("active_live_detector_model_id")
+
+    fps_raw = raw_lc.get("fps_profile") or {}
+    native_fps = float(fps_raw.get("native_fps", 25.0))
+    sample_fps = float(fps_raw.get("sample_fps", 2.0))
+    if native_fps <= 0.0 or sample_fps <= 0.0:
+        raise ConfigValidationError("native_fps and sample_fps must be positive.")
+
+    ph_raw = raw_lc.get("photometric") or {}
+    raw_poly = ph_raw.get("roi_polygon_normalized") or []
+    poly_pts: list[tuple[float, float]] = []
+    for pt in raw_poly:
+        if isinstance(pt, dict):
+            poly_pts.append((float(pt["x"]), float(pt["y"])))
+        elif isinstance(pt, (list, tuple)) and len(pt) == 2:
+            poly_pts.append((float(pt[0]), float(pt[1])))
+
+    pg_raw = raw_lc.get("promotion_gates") or {}
+    return LifecycleConfig(
+        model_routing=ModelRoutingConfig(
+            pre_annotation_model=pre_ann,
+            training_base_scale=train_scale,
+            evaluation_candidate_model_id=int(eval_cand) if eval_cand is not None else None,
+            active_live_detector_model_id=int(active_det) if active_det is not None else None,
+        ),
+        fps_profile=FPSProfileConfig(
+            native_fps=native_fps,
+            sample_fps=sample_fps,
+            lost_hold_seconds=float(fps_raw.get("lost_hold_seconds", 1.2)),
+            drop_frames_when_behind=bool(fps_raw.get("drop_frames_when_behind", True)),
+            min_track_frames=max(1, int(fps_raw.get("min_track_frames", 2))),
+        ),
+        photometric=PhotometricConfig(
+            enable_low_light_clahe=bool(ph_raw.get("enable_low_light_clahe", True)),
+            clahe_luma_threshold=float(ph_raw.get("clahe_luma_threshold", 65.0)),
+            clahe_clip_limit=float(ph_raw.get("clahe_clip_limit", 2.0)),
+            min_box_area_px=float(ph_raw.get("min_box_area_px", 36.0)),
+            max_aspect_ratio=float(ph_raw.get("max_aspect_ratio", 6.5)),
+            roi_polygon_normalized=tuple(poly_pts),
+        ),
+        promotion_gates=PromotionGateConfig(
+            require_passing_gate=bool(pg_raw.get("require_passing_gate", True)),
+            min_map50=float(pg_raw.get("min_map50", 0.50)),
+            min_counting_accuracy_pct=float(pg_raw.get("min_counting_accuracy_pct", 85.0)),
+            min_live_fps=float(pg_raw.get("min_live_fps", 5.0)),
+        ),
+    )
+
+
+def save_lifecycle_config(cfg: LifecycleConfig, path: str | Path | None = None) -> None:
+    """Persist validated `LifecycleConfig` to `configs/lifecycle.yaml` (`FP32` enforced)."""
+    cfg_path = Path(path) if path is not None else (_repo_root() / "configs" / "lifecycle.yaml")
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+
+    pre_ann = _normalize_yolo_scale(cfg.model_routing.pre_annotation_model, "pre_annotation_model")
+    train_scale = _normalize_yolo_scale(
+        cfg.model_routing.training_base_scale, "training_base_scale"
+    )
+    payload = {
+        "lifecycle": {
+            "model_routing": {
+                "pre_annotation_model": pre_ann,
+                "training_base_scale": train_scale,
+                "evaluation_candidate_model_id": cfg.model_routing.evaluation_candidate_model_id,
+                "active_live_detector_model_id": cfg.model_routing.active_live_detector_model_id,
+            },
+            "fps_profile": {
+                "native_fps": float(cfg.fps_profile.native_fps),
+                "sample_fps": float(cfg.fps_profile.sample_fps),
+                "lost_hold_seconds": float(cfg.fps_profile.lost_hold_seconds),
+                "drop_frames_when_behind": bool(cfg.fps_profile.drop_frames_when_behind),
+                "min_track_frames": int(cfg.fps_profile.min_track_frames),
+            },
+            "photometric": {
+                "enable_low_light_clahe": bool(cfg.photometric.enable_low_light_clahe),
+                "clahe_luma_threshold": float(cfg.photometric.clahe_luma_threshold),
+                "clahe_clip_limit": float(cfg.photometric.clahe_clip_limit),
+                "min_box_area_px": float(cfg.photometric.min_box_area_px),
+                "max_aspect_ratio": float(cfg.photometric.max_aspect_ratio),
+                "roi_polygon_normalized": [
+                    [float(x), float(y)] for x, y in cfg.photometric.roi_polygon_normalized
+                ],
+            },
+            "training_augmentation": {
+                "profile": "campus_lighting",
+                "amp": False,
+                "half": False,
+                "hsv_h": 0.015,
+                "hsv_s": 0.65,
+                "hsv_v": 0.45,
+                "erasing": 0.25,
+                "mosaic": 1.0,
+                "fliplr": 0.5,
+            },
+            "promotion_gates": {
+                "require_passing_gate": bool(cfg.promotion_gates.require_passing_gate),
+                "min_map50": float(cfg.promotion_gates.min_map50),
+                "min_counting_accuracy_pct": float(
+                    cfg.promotion_gates.min_counting_accuracy_pct
+                ),
+                "min_live_fps": float(cfg.promotion_gates.min_live_fps),
+            },
+        }
+    }
+    cfg_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")

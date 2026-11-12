@@ -1,0 +1,46 @@
+# Mandatory 7-Component CCTV Lifecycle Configuration (`SPEC-003`)
+# Hardware Invariant: NVIDIA GeForce GTX 1080 (Pascal GP104, 8 GB) -> FP32 strictly (half=false, amp=false)
+lifecycle:
+  # 1. Per-Slot YOLOv8 Sub-Variant & Checkpoint Routing (`[REQ-CVA-20]`)
+  model_routing:
+    pre_annotation_model: "yolov8m"          # yolov8n | yolov8s | yolov8m (COCO 80 -> Campus6 0..5)
+    training_base_scale: "yolov8s"           # yolov8n | yolov8s | yolov8m
+    evaluation_candidate_model_id: null      # ModelVersion.model_id under 4-Gate validation
+    active_live_detector_model_id: null      # Promoted ModelVersion.model_id running on /video_feed
+
+  # 2 & 3. Real CCTV FPS Profile & Frame Sampling (`[REQ-CVA-17]`, `[REQ-CVA-18]`)
+  fps_profile:
+    native_fps: 25.0
+    sample_fps: 2.0
+    lost_hold_seconds: 1.2
+    drop_frames_when_behind: true
+    min_track_frames: 2
+
+  # 4. Illumination, Darkness, Shadow & Reflection Defense (`[REQ-CVA-19]`)
+  photometric:
+    enable_low_light_clahe: true
+    clahe_luma_threshold: 65.0
+    clahe_clip_limit: 2.0
+    min_box_area_px: 36.0
+    max_aspect_ratio: 6.5
+    roi_polygon_normalized: []
+
+  # 5. FP32 Photometric Training Profile (`amp=false`, `half=false`)
+  training_augmentation:
+    profile: "campus_lighting"
+    amp: false
+    half: false
+    hsv_h: 0.015
+    hsv_s: 0.65
+    hsv_v: 0.45
+    erasing: 0.25
+    mosaic: 1.0
+    fliplr: 0.5
+
+  # 6 & 7. Disciplined 4-Gate Testing & Live Promotion Guard (`[REQ-CVA-21]`)
+  promotion_gates:
+    require_passing_gate: true
+    min_map50: 0.50
+    min_counting_accuracy_pct: 85.0
+    min_live_fps: 5.0
+

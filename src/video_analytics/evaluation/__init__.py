@@ -1,6 +1,12 @@
-"""Evaluation metrics package for thesis experiments E1-E4 (Slide 30-31)."""
+"""Evaluation metrics and 4-Gate testing package for thesis experiments E1-E4 (Slides 30-31)."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from video_analytics.evaluation.gate_runner import GateEvaluationRunner
 
 
 @dataclass(frozen=True)
@@ -60,3 +66,20 @@ def compute_idf1(idtp: int, idfp: int, idfn: int) -> float:
         raise ValueError("Denominator (2*IDTP + IDFP + IDFN) must be > 0 to compute IDF1")
     return (2.0 * float(idtp) / float(denom)) * 100.0
 
+
+def __getattr__(name: str):
+    if name == "GateEvaluationRunner":
+        from video_analytics.evaluation.gate_runner import GateEvaluationRunner
+
+        return GateEvaluationRunner
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "DetectionMetrics",
+    "GateEvaluationRunner",
+    "compute_counting_accuracy",
+    "compute_id_switch_rate",
+    "compute_idf1",
+    "compute_mota",
+]

@@ -68,6 +68,13 @@ def build_train_kwargs(
     device: str = "cuda:0",
     project: str = "models/runs",
     name: str | None = None,
+    profile: str | None = None,
+    hsv_h: float | None = None,
+    hsv_s: float | None = None,
+    hsv_v: float | None = None,
+    erasing: float | None = None,
+    mosaic: float | None = None,
+    fliplr: float | None = None,
     amp: bool = False,
     half: bool = False,
     repo_root: Path | None = None,
@@ -87,6 +94,10 @@ def build_train_kwargs(
         raise ConfigValidationError(f"imgsz must be > 0, got {imgsz}")
     if batch <= 0:
         raise ConfigValidationError(f"batch must be > 0, got {batch}")
+    if profile is not None and profile not in {"standard", "campus_lighting"}:
+        raise ConfigValidationError(
+            f"Unsupported training profile {profile!r}; expected 'standard' or 'campus_lighting'."
+        )
 
     root = repo_root or REPO_ROOT
     rel_yaml = _to_repo_relative(data_yaml, repo_root=root)
@@ -95,7 +106,7 @@ def build_train_kwargs(
         raise ConfigValidationError(f"Dataset YAML not found: {yaml_file}")
 
     run_name = name or f"{scale}_campus6_fp32"
-    return {
+    out: dict[str, Any] = {
         "data": str(yaml_file),
         "epochs": int(epochs),
         "imgsz": int(imgsz),
@@ -107,6 +118,28 @@ def build_train_kwargs(
         "name": run_name,
         "exist_ok": True,
     }
+    if profile == "campus_lighting":
+        out.update(
+            {
+                "hsv_h": 0.015,
+                "hsv_s": 0.65,
+                "hsv_v": 0.45,
+                "erasing": 0.25,
+                "mosaic": 1.0,
+                "fliplr": 0.5,
+            }
+        )
+    for aug_key, aug_val in (
+        ("hsv_h", hsv_h),
+        ("hsv_s", hsv_s),
+        ("hsv_v", hsv_v),
+        ("erasing", erasing),
+        ("mosaic", mosaic),
+        ("fliplr", fliplr),
+    ):
+        if aug_val is not None:
+            out[aug_key] = float(aug_val)
+    return out
 
 
 def register_trained_model(
@@ -172,6 +205,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--imgsz", type=int, default=None)
     parser.add_argument("--batch", type=int, default=8)
+    parser.add_argument(
+        "--profile",
+        choices=["standard", "campus_lighting"],
+        default="campus_lighting",
+        help="Photometric training augmentation preset (default: campus_lighting).",
+    )
     parser.add_argument("--device", default=None)
     parser.add_argument(
         "--weights-out",
@@ -193,21 +232,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip registering trained ModelVersion in database.",
     )
+    parser.add_argument(
+        "--repo-root",
+        default=None,
+        help="Optional repository root override for isolated testing.",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     configure_logging()
     args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    eff_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
 
-    base_cfg = load_model_config(REPO_ROOT / "configs" / "model.yaml")
+    base_cfg = load_model_config(eff_root / "configs" / "model.yaml")
     scale = args.scale or base_cfg.scale
     imgsz = args.imgsz or base_cfg.imgsz
     device = args.device or base_cfg.device
-    rel_data_yaml = _to_repo_relative(args.data_yaml, repo_root=REPO_ROOT)
+    rel_data_yaml = _to_repo_relative(args.data_yaml, repo_root=eff_root)
     rel_weights_out = _to_repo_relative(
         args.weights_out or f"models/weights/{scale}_campus6.pt",
-        repo_root=REPO_ROOT,
+        repo_root=eff_root,
     )
 
     kwargs = build_train_kwargs(
@@ -217,15 +262,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         imgsz=imgsz,
         batch=args.batch,
         device=device,
+        profile=args.profile,
         amp=False,
         half=False,
-        repo_root=REPO_ROOT,
+        repo_root=eff_root,
     )
 
     if not args.dry_run:
         from ultralytics import YOLO
 
-        init_weights = REPO_ROOT / f"models/weights/{scale}.pt"
+        init_weights = eff_root / f"models/weights/{scale}.pt"
         start_ckpt = str(init_weights) if init_weights.is_file() else f"{scale}.pt"
         yolo_kwargs = {k: v for k, v in kwargs.items() if k != "half"}
         model = YOLO(start_ckpt)
@@ -233,7 +279,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         best_ckpt = Path(kwargs["project"]) / kwargs["name"] / "weights" / "best.pt"
         if best_ckpt.is_file():
-            dst = REPO_ROOT / rel_weights_out
+            dst = eff_root / rel_weights_out
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(best_ckpt, dst)
 

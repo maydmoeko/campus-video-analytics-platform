@@ -322,6 +322,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help="Repeatable class:IN|OUT|TOTAL:manual_gt:system_count",
     )
+    parser.add_argument(
+        "--auto-eval",
+        action="store_true",
+        help="Execute automated 4-Gate testing suite (Gates T1..T4) on Campus6 test split & clip.",
+    )
+    parser.add_argument("--native-fps", type=float, default=25.0)
     parser.add_argument("--database-url", default=None)
     return parser
 
@@ -357,6 +363,61 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 .order_by(ModelVersion.model_id.desc())
             )
+            det_id = int(det_row.model_id)
+            trk_id = int(trk_row.model_id) if trk_row is not None else None
+            det_weights = det_row.weights_path or f"models/weights/{det_row.name}.pt"
+            det_scale = det_row.name if det_row.name in {"yolov8n", "yolov8s", "yolov8m"} else "yolov8s"
+
+        if args.auto_eval:
+            from dataclasses import replace
+
+            from video_analytics.common.config import load_lifecycle_config, load_model_config
+            from video_analytics.detection import YOLODetector
+            from video_analytics.evaluation import GateEvaluationRunner
+            from video_analytics.storage.models import Camera
+
+            with session_scope(factory) as session:
+                cam_row = session.scalar(
+                    select(Camera).where(Camera.not_deleted()).order_by(Camera.camera_id.asc())
+                )
+                cam_id = int(cam_row.camera_id) if cam_row is not None else 1
+
+            base_mcfg = load_model_config(REPO_ROOT / "configs" / "model.yaml")
+            lc_cfg = load_lifecycle_config(REPO_ROOT / "configs" / "lifecycle.yaml")
+            detector = YOLODetector(
+                replace(base_mcfg, scale=det_scale, weights_path=det_weights, half=False),
+                repo_root=REPO_ROOT,
+            )
+            expected_map = {
+                (cc.class_id, cc.direction): cc.manual_ground_truth_count
+                for cc in count_checks
+            } or None
+            runner = GateEvaluationRunner(
+                session_factory=factory,
+                repo_root=REPO_ROOT,
+                promotion_thresholds=lc_cfg.promotion_gates,
+            )
+            report = runner.run_all_gates(
+                detector=detector,
+                detector_model_id=det_id,
+                tracker_model_id=trk_id,
+                camera_id=cam_id,
+                expected_counts=expected_map,
+                clip_ref=args.clip_ref,
+                native_fps=args.native_fps,
+                gpu_name=args.gpu,
+            )
+            logger.info(
+                "4-Gate Evaluation overall_passed=%s (run_id=%s, mAP50=%.4f, MOTA=%.2f%%, CountAcc=%.2f%%)",
+                report["overall_passed"],
+                report["evaluation_run_id"],
+                report["gate_t2"]["overall"]["map_50"],
+                report["gate_t3"]["mota"],
+                report["gate_t4"]["counting_accuracy_pct"],
+            )
+            return 0
+
+        with session_scope(factory) as session:
 
             dataset_id: int | None = None
             if args.dataset_yaml:
@@ -380,8 +441,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             ev_run = record_evaluation_run(
                 session,
                 experiment_code=args.experiment,
-                detector_model_id=int(det_row.model_id),
-                tracker_model_id=int(trk_row.model_id) if trk_row is not None else None,
+                detector_model_id=det_id,
+                tracker_model_id=trk_id,
                 clip_ref=args.clip_ref,
                 dataset_id=dataset_id,
                 gpu_name=args.gpu,

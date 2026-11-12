@@ -16,8 +16,13 @@ data/raw/
 data/interim/
 data/datasets/**/images/
 data/datasets/**/labels/
+data/datasets/**/annotations_meta.json
+data/datasets/**/profile_report.json
 *.mp4
+*.mov
 *.avi
+*.mkv
+*.webm
 *.db
 *.sqlite3
 note.txt

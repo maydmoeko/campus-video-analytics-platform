@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -142,6 +142,45 @@ class ByteTrackerWrapper:
         self._next_id: int = 1
         self._tracks: dict[int, _InternalTrack] = {}
         self._closed_buffer: list[TrackedObject] = []
+
+    @classmethod
+    def from_camera_fps(
+        cls,
+        base_config: TrackerConfig | None = None,
+        *,
+        native_fps: float = 25.0,
+        lost_hold_seconds: float | None = None,
+    ) -> ByteTrackerWrapper:
+        """Construct an FPS-adapted ByteTrack wrapper (`[REQ-CVA-18]`).
+
+        Scales `track_buffer = max(5, round(lost_hold_seconds * native_fps))` so occlusion memory
+        spans a consistent wall-clock duration across `10..30 FPS` CCTV streams, and relaxes
+        Stage-1 IoU cost gating (`match_thresh`) when `native_fps <= 18 FPS` to accommodate larger
+        inter-frame object displacement.
+        """
+        cfg = base_config or load_tracker_config()
+        eff_fps = max(1.0, float(native_fps))
+        hold_s = (
+            max(0.2, float(lost_hold_seconds))
+            if lost_hold_seconds is not None
+            else max(0.2, float(cfg.lost_hold_seconds))
+        )
+        scaled_buffer = max(5, int(round(hold_s * eff_fps)))
+        if eff_fps <= 12.0:
+            adapted_match = min(0.92, cfg.match_thresh + 0.08)
+        elif eff_fps <= 18.0:
+            adapted_match = min(0.90, cfg.match_thresh + 0.04)
+        else:
+            adapted_match = cfg.match_thresh
+
+        return cls(
+            replace(
+                cfg,
+                track_buffer=scaled_buffer,
+                match_thresh=adapted_match,
+                lost_hold_seconds=hold_s,
+            )
+        )
 
     def reset(self) -> None:
         self._next_id = 1

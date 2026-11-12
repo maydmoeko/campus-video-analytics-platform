@@ -5,6 +5,8 @@ tracker:
   track_low_thresh: 0.1
   new_track_thresh: 0.6
   track_buffer: 30
+  lost_hold_seconds: 1.2
+  min_track_frames: 2
   match_thresh: 0.8
   fuse_score: true
 

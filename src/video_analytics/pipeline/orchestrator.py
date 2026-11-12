@@ -25,6 +25,10 @@ from sqlalchemy.orm import Session, sessionmaker
 from video_analytics.capture.video_source import FramePacket
 from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES, CountingLineSpec
 from video_analytics.counting.virtual_line import CrossingEvent, VirtualLineCounter
+from video_analytics.detection.photometric import (
+    PhotometricPreconditioner,
+    filter_detections_by_roi_and_geometry,
+)
 from video_analytics.detection.yolo_detector import Detection, DetectorProtocol, YOLODetector
 from video_analytics.storage.models import CountingLine, utcnow
 from video_analytics.storage.repository import AnalyticsRepository
@@ -254,6 +258,11 @@ class PipelineOrchestrator:
         detector: DetectorProtocol | None = None,
         tracker: ByteTrackerWrapper | None = None,
         counter: VirtualLineCounter | None = None,
+        photometric: PhotometricPreconditioner | None = None,
+        roi_polygon_norm: tuple[tuple[float, float], ...] = (),
+        min_box_area_px: float = 0.0,
+        max_aspect_ratio: float = 0.0,
+        min_track_frames: int = 2,
         camera_name: str | None = None,
         encode_jpeg: bool = True,
         jpeg_quality: int = 80,
@@ -269,9 +278,14 @@ class PipelineOrchestrator:
         resolved_cam_name, db_line_specs = self._load_camera_and_lines(camera_id)
         self.camera_name = camera_name or resolved_cam_name
 
-        # Singleton detector, tracker, and counter reused across all frames
+        # Singleton detector, tracker, photometric preconditioner, and counter reused across frames
         self.detector: DetectorProtocol = detector or YOLODetector(repo_root=self._repo_root)
         self.tracker: ByteTrackerWrapper = tracker or ByteTrackerWrapper()
+        self.photometric: PhotometricPreconditioner | None = photometric
+        self.roi_polygon_norm = tuple(roi_polygon_norm)
+        self.min_box_area_px = float(min_box_area_px)
+        self.max_aspect_ratio = float(max_aspect_ratio)
+        self._detector_lock = threading.Lock()
         if counter is not None:
             self.counter = counter
         else:
@@ -279,7 +293,9 @@ class PipelineOrchestrator:
                 raise ValueError(
                     f"Camera id={camera_id} has no active counting lines in database."
                 )
-            self.counter = VirtualLineCounter(db_line_specs)
+            self.counter = VirtualLineCounter(
+                db_line_specs, min_track_frames=min_track_frames
+            )
 
         self.encode_jpeg = bool(encode_jpeg)
         self.jpeg_quality = int(jpeg_quality)
@@ -368,6 +384,17 @@ class PipelineOrchestrator:
         """Signal a running `run_source` loop to stop cleanly after the current frame."""
         self._stop_event.set()
 
+    def swap_detector(
+        self,
+        *,
+        detector: DetectorProtocol,
+        detector_model_id: int,
+    ) -> None:
+        """Atomically promote a new certified detector into the live pipeline (`[REQ-CVA-20]`)."""
+        with self._detector_lock:
+            self.detector = detector
+            self.detector_model_id = int(detector_model_id)
+
     def start_run(
         self,
         *,
@@ -428,9 +455,30 @@ class PipelineOrchestrator:
 
         t_frame_start = time.perf_counter()
 
-        # 1. Singleton detection
+        # 1. Optional low-light LAB-CLAHE pre-conditioning + Singleton FP32 detection + ROI filter
         t_det0 = time.perf_counter()
-        detections = self.detector.detect(packet.frame)
+        det_input = (
+            self.photometric.apply(packet.frame)
+            if self.photometric is not None
+            else packet.frame
+        )
+        with self._detector_lock:
+            active_det = self.detector
+        raw_detections = active_det.detect(det_input)
+        if (
+            self.roi_polygon_norm
+            or self.min_box_area_px > 0.0
+            or self.max_aspect_ratio > 0.0
+        ):
+            detections = filter_detections_by_roi_and_geometry(
+                raw_detections,
+                frame_size=(packet.width, packet.height),
+                roi_polygon_norm=self.roi_polygon_norm,
+                min_box_area_px=self.min_box_area_px,
+                max_aspect_ratio=self.max_aspect_ratio,
+            )
+        else:
+            detections = raw_detections
         inference_ms = (time.perf_counter() - t_det0) * 1000.0
 
         # 2. Multi-object tracking (ByteTrack two-stage association)

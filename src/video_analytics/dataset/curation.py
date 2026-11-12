@@ -30,7 +30,18 @@ _NAME_TO_CAMPUS_ID: dict[str, int] = {
 }
 _RF_HASH_PATTERN = re.compile(r"(?:_(?:jpg|jpeg|png|bmp|webp))?\.rf\.[A-Za-z0-9]+$", re.IGNORECASE)
 _CLIP_GROUP_RE = re.compile(r"^(?P<prefix>[A-Za-z0-9]+_[0-9]{8}_[A-Za-z0-9]+)")
-_CONDITION_TOKENS = ("day", "night", "crowded", "morning", "evening", "rain")
+_CONDITION_TOKENS = (
+    "day",
+    "low_light",
+    "night",
+    "glare",
+    "shadow_reflection",
+    "shadow",
+    "crowded",
+    "morning",
+    "evening",
+    "rain",
+)
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _BOUND_EPS = 1e-4
 _MIN_BOX_PX_AT_640 = 4.0
