@@ -1,0 +1,821 @@
+"""Dataset curation, Roboflow YOLOv8 export remapping, and 6-point health profiler (`SPEC-002`).
+
+Implements:
+  * `[REQ-CVA-12]`: `ingest_yolo_export` — COCO-aligned class-ID remapper (`0..5`), `.rf.<hash>` cleaner,
+    and session/batch leakage-free split enforcement (`web_*` strictly in `train`).
+  * `[REQ-CVA-13]`: `profile_dataset` — Single-pass O(N + B) label scanner + 64-bit grayscale `dHash`
+    cross-split near-duplicate detector (`[REQ-PERF-01]` chunked L3-cache LUT popcount).
+  * `[REQ-CVA-14]`: `record_version_in_readme` — Idempotent Frozen Dataset Version Registry updater.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import re
+import shutil
+from typing import Any, Sequence
+
+import cv2
+import numpy as np
+import yaml
+
+from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES
+
+_NAME_TO_CAMPUS_ID: dict[str, int] = {
+    name: cid for cid, name in EXPECTED_CAMPUS_CLASSES.items()
+}
+_RF_HASH_PATTERN = re.compile(r"(?:_(?:jpg|jpeg|png|bmp|webp))?\.rf\.[A-Za-z0-9]+$", re.IGNORECASE)
+_CLIP_GROUP_RE = re.compile(r"^(?P<prefix>[A-Za-z0-9]+_[0-9]{8}_[A-Za-z0-9]+)")
+_CONDITION_TOKENS = ("day", "night", "crowded", "morning", "evening", "rain")
+_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+_BOUND_EPS = 1e-4
+_MIN_BOX_PX_AT_640 = 4.0
+
+# 256-entry byte popcount lookup table for vectorized uint64 Hamming distance
+_POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+
+MENUS_REFERENCE: tuple[dict[str, str], ...] = (
+    {
+        "area": "Upload (Images, Videos, Annotations)",
+        "use_for": "Upload extracted frames with provenance filenames, or pre-labelled YOLO annotations",
+        "thesis_link": "Dataset collection chapter",
+        "priority": "Core",
+    },
+    {
+        "area": "Dataset batches, classes, tags",
+        "use_for": "One batch per recording session or time block. Fix class order here. Tag images with time of day and crowding.",
+        "thesis_link": "Leakage-free split; per-condition results in E1",
+        "priority": "Core",
+    },
+    {
+        "area": "Annotate",
+        "use_for": "Draw boxes with annotation history and Label Assist (AI labeling).",
+        "thesis_link": "Annotation protocol",
+        "priority": "Core",
+    },
+    {
+        "area": "Annotation Insights",
+        "use_for": "Labeling counts and annotator effort tracking",
+        "thesis_link": "Methodology (annotation effort)",
+        "priority": "Useful",
+    },
+    {
+        "area": "Dataset Analytics (Health Check)",
+        "use_for": "Class balance, image sizes, box size distribution, and empty-frame ratio",
+        "thesis_link": "Dataset statistics chapter",
+        "priority": "Core",
+    },
+    {
+        "area": "Dataset Versions (preprocess, augment)",
+        "use_for": "Freeze a reproducible snapshot; apply Auto-Orient + Resize 640",
+        "thesis_link": "Reproducibility",
+        "priority": "Core, with caution",
+    },
+    {
+        "area": "Download a Dataset",
+        "use_for": "Export in YOLOv8 format, then run ingest-export locally to remap class IDs",
+        "thesis_link": "Feeds local GTX 1080 FP32 training",
+        "priority": "Core",
+    },
+    {
+        "area": "Train / Models",
+        "use_for": "View cloud training baseline only; train on local GTX 1080 FP32 for main E1 runs",
+        "thesis_link": "Cloud baseline comparison",
+        "priority": "Optional",
+    },
+)
+
+THREE_CAUTIONS: tuple[dict[str, str], ...] = (
+    {
+        "title": "Splits (Session-Batch Isolation)",
+        "detail": "Exported versions can apply random train/valid/test splits. Always group by recording session/batch and keep web_* strictly in train.",
+    },
+    {
+        "title": "Class Order (COCO-Aligned Campus6)",
+        "detail": "Check exported data.yaml and remap alphabetized IDs to {0: person, 1: bicycle, 2: car, 3: motorcycle, 4: bus, 5: truck}.",
+    },
+    {
+        "title": "Reproducibility Registry",
+        "detail": "Record the frozen project name, version number, and preprocessing settings in data/README.md.",
+    },
+)
+
+
+def strip_roboflow_hash(filename: str) -> str:
+    """Normalize `<stem>_jpg.rf.<hex>.jpg` or `<stem>.rf.<hex>.jpg` back to `<stem>.jpg`."""
+    raw_name = Path(filename).name
+    if not raw_name or ".." in raw_name or "/" in filename.replace("\\", "/").split("/")[-1:]:
+        pass
+    p = Path(raw_name)
+    ext = p.suffix.lower()
+    cleaned_stem = _RF_HASH_PATTERN.sub("", p.stem)
+    if not cleaned_stem or ".." in cleaned_stem:
+        raise ValueError(f"Unsafe or empty filename stem: {filename!r}")
+    return f"{cleaned_stem}{ext}"
+
+
+def _fast_stem(rel_or_name: str) -> str:
+    """Extract filename stem via C-level string rsplit without pathlib object allocation."""
+    slash_idx = max(rel_or_name.rfind("/"), rel_or_name.rfind("\\"))
+    fname = rel_or_name[slash_idx + 1 :] if slash_idx >= 0 else rel_or_name
+    dot_idx = fname.rfind(".")
+    return fname[:dot_idx] if dot_idx > 0 else fname
+
+
+def _read_utf8_file(path_str: str) -> str:
+    with open(path_str, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def extract_session_group(image_path: str) -> str:
+    """Extract leakage-free session/clip group key from a relative path or filename."""
+    raw_stem = _fast_stem(image_path)
+    stem = _RF_HASH_PATTERN.sub("", raw_stem) if ".rf." in raw_stem.lower() else raw_stem
+    if stem.startswith("web_"):
+        return "web"
+    match = _CLIP_GROUP_RE.match(stem)
+    if match:
+        return match.group("prefix")
+    parts = stem.split("_f")
+    return parts[0] if len(parts) > 1 else stem
+
+
+def infer_condition_tag(stem_or_group: str) -> str:
+    """Infer environmental tag (`day`, `night`, `crowded`, etc.) from filename/batch tokens."""
+    lowered = stem_or_group.lower()
+    found = [tok for tok in _CONDITION_TOKENS if f"_{tok}" in lowered or lowered.endswith(tok)]
+    return "+".join(found) if found else "unspecified"
+
+
+def build_class_id_remap(names_spec: Sequence[str] | dict[Any, str]) -> dict[int, int]:
+    """Map source `data.yaml` class IDs to canonical COCO-aligned Campus6 IDs (`0..5`)."""
+    if isinstance(names_spec, dict):
+        pairs = [(int(k), str(v).strip().lower()) for k, v in names_spec.items()]
+    elif isinstance(names_spec, Sequence) and not isinstance(names_spec, (str, bytes)):
+        pairs = [(idx, str(v).strip().lower()) for idx, v in enumerate(names_spec)]
+    else:
+        raise ValueError(f"Unsupported data.yaml names structure: {type(names_spec)!r}")
+
+    if not pairs:
+        raise ValueError("Exported data.yaml defines no class names.")
+
+    remap: dict[int, int] = {}
+    for src_id, raw_name in pairs:
+        if raw_name not in _NAME_TO_CAMPUS_ID:
+            raise ValueError(
+                f"Unknown class {raw_name!r} in exported data.yaml; "
+                f"expected Campus6 classes {list(EXPECTED_CAMPUS_CLASSES.values())}."
+            )
+        remap[src_id] = _NAME_TO_CAMPUS_ID[raw_name]
+    return remap
+
+
+def assign_leakage_free_splits(
+    rel_image_paths: Sequence[str],
+    ratios: tuple[float, float, float] = (0.64, 0.20, 0.16),
+) -> dict[str, list[str]]:
+    """Partition images by session/batch group (`web_*` -> `train` only, zero clip crossover)."""
+    train_ratio, val_ratio, _ = ratios
+    groups: dict[str, list[str]] = defaultdict(list)
+    web_imgs: list[str] = []
+
+    for rel_p in sorted(set(rel_image_paths)):
+        grp = extract_session_group(rel_p)
+        if grp == "web":
+            web_imgs.append(rel_p)
+        else:
+            groups[grp].append(rel_p)
+
+    sorted_keys = sorted(groups.keys())
+    n_groups = len(sorted_keys)
+    splits: dict[str, list[str]] = {"train": list(web_imgs), "val": [], "test": []}
+    if n_groups == 0:
+        return splits
+    if n_groups == 1:
+        splits["train"].extend(groups[sorted_keys[0]])
+        return splits
+    if n_groups == 2:
+        splits["train"].extend(groups[sorted_keys[0]])
+        splits["val"].extend(groups[sorted_keys[1]])
+        return splits
+
+    n_test = max(1, round(n_groups * (1.0 - train_ratio - val_ratio)))
+    n_val = max(1, round(n_groups * val_ratio))
+    n_train = max(1, n_groups - n_val - n_test)
+    while n_train + n_val + n_test > n_groups:
+        if n_train > 1:
+            n_train -= 1
+        elif n_val > 1:
+            n_val -= 1
+        else:
+            n_test -= 1
+
+    for idx, key in enumerate(sorted_keys):
+        if idx < n_train:
+            splits["train"].extend(groups[key])
+        elif idx < n_train + n_val:
+            splits["val"].extend(groups[key])
+        else:
+            splits["test"].extend(groups[key])
+    return splits
+
+
+def _remap_label_text(raw_text: str, id_remap: dict[int, int]) -> tuple[str, int]:
+    out_lines: list[str] = []
+    box_count = 0
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        src_cls = int(float(parts[0]))
+        if src_cls not in id_remap:
+            raise ValueError(f"Label references unmapped source class_id={src_cls}")
+        dst_cls = id_remap[src_cls]
+        out_lines.append(" ".join([str(dst_cls), *parts[1:]]))
+        box_count += 1
+    return ("\n".join(out_lines) + ("\n" if out_lines else "")), box_count
+
+
+def ingest_yolo_export(
+    export_dir: Path,
+    dataset_dir: Path,
+    *,
+    repo_root: Path | None = None,
+    project_name: str | None = None,
+    dataset_version: str | None = None,
+    preprocess_note: str = "Auto-Orient + Resize 640x640",
+    readme_path: Path | None = None,
+) -> dict[str, Any]:
+    """Ingest a Roboflow/YOLOv8 export, remap classes to Campus6 `0..5`, and rebuild splits."""
+    exp_root = Path(export_dir).resolve()
+    dst_root = Path(dataset_dir).resolve()
+    root = (Path(repo_root) if repo_root is not None else dst_root.parents[2]).resolve()
+
+    yaml_path = exp_root / "data.yaml"
+    if not yaml_path.is_file():
+        raise FileNotFoundError(f"Exported data.yaml not found in {exp_root}")
+
+    raw_yaml = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+    id_remap = build_class_id_remap(raw_yaml.get("names") or {})
+
+    dst_images = dst_root / "images"
+    dst_labels = dst_root / "labels"
+    dst_splits = dst_root / "splits"
+    dst_images.mkdir(parents=True, exist_ok=True)
+    dst_labels.mkdir(parents=True, exist_ok=True)
+    dst_splits.mkdir(parents=True, exist_ok=True)
+
+    candidate_pairs: list[tuple[Path, Path | None]] = []
+    split_subdirs = [exp_root / s for s in ("train", "valid", "val", "test") if (exp_root / s).is_dir()]
+    if split_subdirs:
+        for sdir in split_subdirs:
+            img_dir = sdir / "images" if (sdir / "images").is_dir() else sdir
+            lbl_dir = sdir / "labels"
+            for img_p in sorted(img_dir.iterdir()):
+                if img_p.is_file() and img_p.suffix.lower() in _IMAGE_EXTS:
+                    lbl_p = lbl_dir / f"{img_p.stem}.txt"
+                    candidate_pairs.append((img_p, lbl_p if lbl_p.is_file() else None))
+    elif (exp_root / "images").is_dir():
+        lbl_dir = exp_root / "labels"
+        for img_p in sorted((exp_root / "images").iterdir()):
+            if img_p.is_file() and img_p.suffix.lower() in _IMAGE_EXTS:
+                lbl_p = lbl_dir / f"{img_p.stem}.txt"
+                candidate_pairs.append((img_p, lbl_p if lbl_p.is_file() else None))
+
+    ingested_rel_paths: list[str] = []
+    total_boxes = 0
+
+    for src_img, src_lbl in candidate_pairs:
+        clean_img_name = strip_roboflow_hash(src_img.name)
+        clean_stem = Path(clean_img_name).stem
+        dst_img = dst_images / clean_img_name
+        dst_lbl = dst_labels / f"{clean_stem}.txt"
+
+        shutil.copy2(src_img, dst_img)
+        raw_lbl = src_lbl.read_text(encoding="utf-8") if src_lbl is not None else ""
+        remapped_lbl, n_boxes = _remap_label_text(raw_lbl, id_remap)
+        dst_lbl.write_text(remapped_lbl, encoding="utf-8")
+        total_boxes += n_boxes
+        ingested_rel_paths.append(dst_img.relative_to(root).as_posix())
+
+    splits = assign_leakage_free_splits(ingested_rel_paths)
+    for sp_name in ("train", "val", "test"):
+        rows = splits[sp_name]
+        (dst_splits / f"{sp_name}.txt").write_text(
+            "\n".join(rows) + ("\n" if rows else ""),
+            encoding="utf-8",
+        )
+
+    rel_ds_path = dst_root.relative_to(root).as_posix()
+    canonical_yaml_text = (
+        f"path: {rel_ds_path}\n"
+        "train: splits/train.txt\n"
+        "val: splits/val.txt\n"
+        "test: splits/test.txt\n"
+        "names: {0: person, 1: bicycle, 2: car, 3: motorcycle, 4: bus, 5: truck}\n"
+    )
+    (dst_root / "data.yaml").write_text(canonical_yaml_text, encoding="utf-8")
+
+    if project_name and dataset_version:
+        target_readme = readme_path or (root / "data" / "README.md")
+        if target_readme.is_file():
+            record_version_in_readme(
+                target_readme,
+                project_name=project_name,
+                version=dataset_version,
+                preprocess=preprocess_note,
+                total_images=len(ingested_rel_paths),
+                total_boxes=total_boxes,
+            )
+
+    return {
+        "ingested_images": len(ingested_rel_paths),
+        "total_boxes": total_boxes,
+        "class_id_remap": id_remap,
+        "splits": {k: len(v) for k, v in splits.items()},
+    }
+
+
+def compute_dhash64(image_path: Path) -> int | None:
+    """Compute a 64-bit horizontal difference hash (`9x8` grayscale) in O(1) frame heap."""
+    if not image_path.is_file():
+        return None
+    gray = cv2.imread(str(image_path), cv2.IMREAD_REDUCED_GRAYSCALE_8)
+    if gray is None or gray.shape[0] < 8 or gray.shape[1] < 9:
+        gray = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
+    if gray is None:
+        return None
+    resized = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+    diff_bits = (resized[:, 1:] > resized[:, :-1]).reshape(64)
+    packed = np.packbits(diff_bits.astype(np.uint8))
+    return int.from_bytes(packed.tobytes(), byteorder="big", signed=False)
+
+
+def find_cross_split_dhash_duplicates(
+    hashes_by_split: dict[str, list[tuple[str, int]]],
+    *,
+    max_hamming: int = 4,
+    max_pairs: int = 100,
+) -> list[dict[str, Any]]:
+    """Vectorized chunked `uint64` XOR + byte-LUT popcount across (`train`,`val`,`test`)."""
+    split_pairs = (("train", "val"), ("train", "test"), ("val", "test"))
+    found: list[dict[str, Any]] = []
+
+    for sp_a, sp_b in split_pairs:
+        items_a = hashes_by_split.get(sp_a) or []
+        items_b = hashes_by_split.get(sp_b) or []
+        if not items_a or not items_b:
+            continue
+
+        paths_a = [p for p, _ in items_a]
+        paths_b = [p for p, _ in items_b]
+        arr_a = np.array([h for _, h in items_a], dtype=np.uint64)
+        arr_b = np.array([h for _, h in items_b], dtype=np.uint64)
+
+        chunk_size = 256
+        for start in range(0, len(arr_a), chunk_size):
+            sub_a = arr_a[start : start + chunk_size, None]
+            xor_mat = np.bitwise_xor(sub_a, arr_b[None, :])
+            byte_view = xor_mat.view(np.uint8).reshape(xor_mat.shape[0], xor_mat.shape[1], 8)
+            dists = _POPCOUNT_LUT[byte_view].sum(axis=-1)
+            rows_idx, cols_idx = np.where(dists <= max_hamming)
+            for r_i, c_i in zip(rows_idx.tolist(), cols_idx.tolist()):
+                found.append(
+                    {
+                        "split_a": sp_a,
+                        "image_a": paths_a[start + r_i],
+                        "split_b": sp_b,
+                        "image_b": paths_b[c_i],
+                        "hamming_distance": int(dists[r_i, c_i]),
+                    }
+                )
+                if len(found) >= max_pairs:
+                    return found
+    return found
+
+
+def profile_dataset(
+    dataset_dir: Path,
+    *,
+    repo_root: Path | None = None,
+    compute_image_hashes: bool = True,
+    max_hamming: int = 4,
+) -> dict[str, Any]:
+    """Execute the single-pass 6-Point Dataset Health Check (`[REQ-CVA-13]`, `[REQ-PERF-01]`)."""
+    ds_root = Path(dataset_dir).resolve()
+    root = (Path(repo_root) if repo_root is not None else ds_root.parents[2]).resolve()
+    labels_dir = ds_root / "labels"
+    splits_dir = ds_root / "splits"
+
+    split_entries: dict[str, list[str]] = {"train": [], "val": [], "test": []}
+    for sp_name in ("train", "val", "test"):
+        sp_file = splits_dir / f"{sp_name}.txt"
+        if sp_file.is_file():
+            split_entries[sp_name] = [
+                ln.strip() for ln in sp_file.read_text(encoding="utf-8").splitlines() if ln.strip()
+            ]
+
+    if not any(split_entries.values()) and (ds_root / "images").is_dir():
+        discovered = [
+            p.relative_to(root).as_posix()
+            for p in sorted((ds_root / "images").iterdir())
+            if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
+        ]
+        split_entries = assign_leakage_free_splits(discovered)
+
+    class_counts = {cname: 0 for cname in EXPECTED_CAMPUS_CLASSES.values()}
+    class_by_split = {
+        sp: {cname: 0 for cname in EXPECTED_CAMPUS_CLASSES.values()}
+        for sp in ("train", "val", "test")
+    }
+    empty_by_split = {"train": 0, "val": 0, "test": 0}
+    box_sizes = {"small": 0, "medium": 0, "large": 0}
+    box_sizes_by_class = {
+        cname: {"small": 0, "medium": 0, "large": 0}
+        for cname in EXPECTED_CAMPUS_CLASSES.values()
+    }
+    session_stats: dict[str, dict[str, Any]] = {}
+    group_splits_seen: dict[str, set[str]] = defaultdict(set)
+    hashes_by_split: dict[str, list[tuple[str, int]]] = {"train": [], "val": [], "test": []}
+    issues: list[dict[str, Any]] = []
+    issue_counts: dict[str, int] = defaultdict(int)
+
+    total_images = 0
+    total_boxes = 0
+
+    existing_labels: set[str] = (
+        {entry.name for entry in os.scandir(labels_dir) if entry.is_file()}
+        if labels_dir.is_dir()
+        else set()
+    )
+    labels_dir_str = str(labels_dir)
+    root_str = str(root)
+    io_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+    io_chunk = 512
+
+    for sp_name in ("train", "val", "test"):
+        entries = split_entries[sp_name]
+        for chunk_start in range(0, len(entries), io_chunk):
+            batch_entries = entries[chunk_start : chunk_start + io_chunk]
+            batch_stems = [_fast_stem(rel_img) for rel_img in batch_entries]
+            lbl_paths_to_read: list[tuple[int, str]] = []
+            for b_idx, st in enumerate(batch_stems):
+                lbl_fname = f"{st}.txt"
+                if lbl_fname in existing_labels:
+                    lbl_paths_to_read.append((b_idx, os.path.join(labels_dir_str, lbl_fname)))
+
+            lbl_contents: dict[int, str] = {}
+            if len(lbl_paths_to_read) >= 32:
+                with ThreadPoolExecutor(max_workers=io_workers) as pool:
+                    texts = list(pool.map(_read_utf8_file, [p for _, p in lbl_paths_to_read]))
+                for (b_idx, _), txt in zip(lbl_paths_to_read, texts):
+                    lbl_contents[b_idx] = txt
+            else:
+                for b_idx, p_str in lbl_paths_to_read:
+                    lbl_contents[b_idx] = _read_utf8_file(p_str)
+
+            if compute_image_hashes:
+                img_candidates = [
+                    (rel_img, Path(os.path.join(root_str, rel_img)))
+                    for rel_img in batch_entries
+                ]
+                if len(img_candidates) >= 32:
+                    with ThreadPoolExecutor(max_workers=min(8, io_workers)) as pool:
+                        dhashes = list(pool.map(compute_dhash64, [p for _, p in img_candidates]))
+                else:
+                    dhashes = [compute_dhash64(p) for _, p in img_candidates]
+                for (rel_img, _), dh in zip(img_candidates, dhashes):
+                    if dh is not None:
+                        hashes_by_split[sp_name].append((rel_img, dh))
+
+            for b_idx, rel_img in enumerate(batch_entries):
+                total_images += 1
+                stem = batch_stems[b_idx]
+
+                grp = extract_session_group(rel_img)
+                if grp != "web":
+                    group_splits_seen[grp].add(sp_name)
+                sess_entry = session_stats.get(grp)
+                if sess_entry is None:
+                    sess_entry = {
+                        "session_key": grp,
+                        "condition": infer_condition_tag(grp),
+                        "splits": set(),
+                        "images": 0,
+                        "boxes": 0,
+                    }
+                    session_stats[grp] = sess_entry
+                sess_entry["splits"].add(sp_name)
+                sess_entry["images"] += 1
+
+                raw_text = lbl_contents.get(b_idx)
+                if not raw_text:
+                    empty_by_split[sp_name] += 1
+                    continue
+
+                raw_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+                if not raw_lines:
+                    empty_by_split[sp_name] += 1
+                    continue
+
+                for line_no, raw_ln in enumerate(raw_lines, start=1):
+                    parts = raw_ln.split()
+                    if len(parts) != 5:
+                        issue_counts["malformed_row"] += 1
+                        if len(issues) < 200:
+                            issues.append(
+                                {
+                                    "label_file": f"{stem}.txt",
+                                    "line": line_no,
+                                    "issue": "malformed_row",
+                                    "detail": f"Expected 5 columns, got {len(parts)}",
+                                }
+                            )
+                        continue
+
+                    try:
+                        cid = int(parts[0])
+                        xc, yc, bw, bh = (
+                            float(parts[1]),
+                            float(parts[2]),
+                            float(parts[3]),
+                            float(parts[4]),
+                        )
+                    except ValueError:
+                        issue_counts["malformed_row"] += 1
+                        continue
+
+                    if cid not in EXPECTED_CAMPUS_CLASSES:
+                        issue_counts["invalid_class_id"] += 1
+                        if len(issues) < 200:
+                            issues.append(
+                                {
+                                    "label_file": f"{stem}.txt",
+                                    "line": line_no,
+                                    "issue": "invalid_class_id",
+                                    "detail": f"class_id={cid} outside 0..5",
+                                }
+                            )
+                        continue
+
+                    cname = EXPECTED_CAMPUS_CLASSES[cid]
+                    total_boxes += 1
+                    sess_entry["boxes"] += 1
+                    class_counts[cname] += 1
+                    class_by_split[sp_name][cname] += 1
+
+                    x1, x2 = xc - bw * 0.5, xc + bw * 0.5
+                    y1, y2 = yc - bh * 0.5, yc + bh * 0.5
+                    if (
+                        bw <= 0.0
+                        or bh <= 0.0
+                        or x1 < -_BOUND_EPS
+                        or x2 > 1.0 + _BOUND_EPS
+                        or y1 < -_BOUND_EPS
+                        or y2 > 1.0 + _BOUND_EPS
+                    ):
+                        issue_counts["out_of_bounds"] += 1
+                        if len(issues) < 200:
+                            issues.append(
+                                {
+                                    "label_file": f"{stem}.txt",
+                                    "line": line_no,
+                                    "issue": "out_of_bounds",
+                                    "detail": f"bbox edges ({x1:.3f},{y1:.3f})-({x2:.3f},{y2:.3f}) outside [0,1]",
+                                }
+                            )
+
+                    w_px, h_px = bw * 640.0, bh * 640.0
+                    if 0.0 < w_px < _MIN_BOX_PX_AT_640 or 0.0 < h_px < _MIN_BOX_PX_AT_640:
+                        issue_counts["tiny_box"] += 1
+                        if len(issues) < 200:
+                            issues.append(
+                                {
+                                    "label_file": f"{stem}.txt",
+                                    "line": line_no,
+                                    "issue": "tiny_box",
+                                    "detail": f"{w_px:.1f}x{h_px:.1f}px at 640 (< {_MIN_BOX_PX_AT_640}px)",
+                                }
+                            )
+
+                    area_640 = w_px * h_px
+                    bucket = (
+                        "small"
+                        if area_640 < 1024.0
+                        else ("medium" if area_640 < 9216.0 else "large")
+                    )
+                    box_sizes[bucket] += 1
+                    box_sizes_by_class[cname][bucket] += 1
+
+    shares_pct = {
+        cname: round((cnt / total_boxes) * 100.0, 2) if total_boxes > 0 else 0.0
+        for cname, cnt in class_counts.items()
+    }
+    nonzero_vals = [cnt for cnt in class_counts.values() if cnt > 0]
+    max_cnt = max(class_counts.values()) if class_counts else 0
+    min_cnt = min(class_counts.values()) if class_counts else 0
+    imbalance_ratio = (
+        round(max_cnt / max(1, min(nonzero_vals)), 2) if nonzero_vals else 0.0
+    )
+    rare_classes = [
+        cname
+        for cname, cnt in class_counts.items()
+        if (cnt == 0 or (total_boxes > 0 and shares_pct[cname] < 5.0))
+    ]
+
+    empty_total = sum(empty_by_split.values())
+    session_overlaps = [
+        {"session_key": grp, "splits": sorted(sps)}
+        for grp, sps in sorted(group_splits_seen.items())
+        if len(sps) > 1
+    ]
+    cross_split_dups = (
+        find_cross_split_dhash_duplicates(hashes_by_split, max_hamming=max_hamming)
+        if compute_image_hashes
+        else []
+    )
+
+    per_session_list = [
+        {
+            "session_key": item["session_key"],
+            "condition": item["condition"],
+            "splits": sorted(item["splits"]),
+            "images": item["images"],
+            "boxes": item["boxes"],
+        }
+        for _, item in sorted(session_stats.items())
+    ]
+
+    return {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "total_images": total_images,
+        "total_boxes": total_boxes,
+        "splits": {sp: len(rows) for sp, rows in split_entries.items()},
+        "class_distribution": {
+            "counts": class_counts,
+            "shares_pct": shares_pct,
+            "by_split": class_by_split,
+            "max_count": max_cnt,
+            "min_count": min_cnt,
+            "imbalance_ratio": imbalance_ratio,
+            "rare_classes": rare_classes,
+        },
+        "empty_label_images": {
+            "total": empty_total,
+            "pct": round((empty_total / total_images) * 100.0, 2) if total_images > 0 else 0.0,
+            "by_split": empty_by_split,
+        },
+        "box_size_distribution": {
+            **box_sizes,
+            "by_class": box_sizes_by_class,
+        },
+        "per_session_counts": per_session_list,
+        "near_duplicates": {
+            "max_hamming": max_hamming,
+            "session_split_overlaps": session_overlaps,
+            "cross_split_pairs": cross_split_dups,
+        },
+        "annotation_issues": {
+            "total": int(sum(issue_counts.values())),
+            "counts_by_type": dict(issue_counts),
+            "items": issues,
+        },
+    }
+
+
+def render_profile_markdown(report: dict[str, Any]) -> str:
+    """Format the 6-Point Dataset Health Check report as clean thesis Markdown tables."""
+    cls_dist = report["class_distribution"]
+    empty = report["empty_label_images"]
+    sizes = report["box_size_distribution"]
+    dups = report["near_duplicates"]
+    issues = report["annotation_issues"]
+
+    lines = [
+        "# UCSY Campus6 — 6-Point Dataset Health Profile",
+        "",
+        f"- **Generated (UTC):** `{report['generated_at_utc']}`",
+        f"- **Images:** `{report['total_images']}` (`train={report['splits']['train']}`, `val={report['splits']['val']}`, `test={report['splits']['test']}`)",
+        f"- **Total Annotations:** `{report['total_boxes']}`",
+        "",
+        "## 1. Class Counts & Imbalance",
+        "",
+        "| Class ID | Class Name | Total Boxes | Share (%) | Train | Val | Test | Status |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
+    ]
+    for cid, cname in EXPECTED_CAMPUS_CLASSES.items():
+        cnt = cls_dist["counts"][cname]
+        pct = cls_dist["shares_pct"][cname]
+        tr_c = cls_dist["by_split"]["train"][cname]
+        va_c = cls_dist["by_split"]["val"][cname]
+        te_c = cls_dist["by_split"]["test"][cname]
+        flag = "Rare (<5%)" if cname in cls_dist["rare_classes"] else "Balanced"
+        lines.append(
+            f"| `{cid}` | `{cname}` | {cnt} | {pct:.2f}% | {tr_c} | {va_c} | {te_c} | {flag} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            f"- **Max/Min Non-Zero Imbalance Ratio:** `{cls_dist['imbalance_ratio']}x`",
+            f"- **Rare Classes Flagged:** `{', '.join(cls_dist['rare_classes']) or 'None'}`",
+            "",
+            "## 2. Empty-Label (Background) Images",
+            "",
+            f"- **Empty Frames:** `{empty['total']} / {report['total_images']}` (`{empty['pct']:.2f}%`) — "
+            f"`train={empty['by_split']['train']}`, `val={empty['by_split']['val']}`, `test={empty['by_split']['test']}`",
+            "",
+            "## 3. Box Size Distribution (Scaled to 640×640)",
+            "",
+            f"- **Small (`< 32² px²`):** `{sizes['small']}`",
+            f"- **Medium (`32²–96² px²`):** `{sizes['medium']}`",
+            f"- **Large (`>= 96² px²`):** `{sizes['large']}`",
+            "",
+            "## 4. Per-Session / Batch Contributions",
+            "",
+            "| Session / Batch Key | Condition Tag | Assigned Split(s) | Images | Boxes |",
+            "| :--- | :--- | :--- | ---: | ---: |",
+        ]
+    )
+    for s in report["per_session_counts"]:
+        lines.append(
+            f"| `{s['session_key']}` | `{s['condition']}` | `{', '.join(s['splits'])}` | {s['images']} | {s['boxes']} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 5. Near-Duplicate & Split Leakage Check",
+            "",
+            f"- **Session Group Overlaps Across Splits:** `{len(dups['session_split_overlaps'])}`",
+            f"- **Cross-Split Perceptual `dHash` Pairs (`Hamming <= {dups['max_hamming']}`):** `{len(dups['cross_split_pairs'])}`",
+            "",
+            "## 6. Out-of-Bounds & Tiny Box Audit",
+            "",
+            f"- **Total Annotation Warnings:** `{issues['total']}` (`{issues['counts_by_type'] or 'clean'}`)",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def record_version_in_readme(
+    readme_path: Path,
+    *,
+    project_name: str,
+    version: str,
+    preprocess: str = "Auto-Orient + Resize 640x640",
+    total_images: int = 0,
+    total_boxes: int = 0,
+) -> None:
+    """Idempotently insert or update a row in `data/README.md`'s Frozen Dataset Version Registry."""
+    text = readme_path.read_text(encoding="utf-8")
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    row_prefix = f"| `{project_name}` | `{version}` |"
+    new_row = (
+        f"| `{project_name}` | `{version}` | {preprocess} | "
+        f"{total_images} | {total_boxes} | `{today_utc}` |"
+    )
+
+    lines = text.splitlines()
+    replaced = False
+    out_lines: list[str] = []
+    for ln in lines:
+        if ln.strip().startswith(row_prefix):
+            out_lines.append(new_row)
+            replaced = True
+        else:
+            out_lines.append(ln)
+
+    if not replaced:
+        inserted = False
+        final_lines: list[str] = []
+        for idx, ln in enumerate(out_lines):
+            final_lines.append(ln)
+            if (
+                not inserted
+                and ln.strip().startswith("| :---")
+                and idx > 0
+                and "Project Name" in out_lines[idx - 1]
+            ):
+                final_lines.append(new_row)
+                inserted = True
+        if not inserted:
+            final_lines.extend(
+                [
+                    "",
+                    "## Frozen Dataset Version Registry",
+                    "",
+                    "| Project Name | Version | Preprocess / Resize | Images | Boxes | Exported (UTC) |",
+                    "| :--- | :--- | :--- | ---: | ---: | :--- |",
+                    new_row,
+                ]
+            )
+        out_lines = final_lines
+
+    readme_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")

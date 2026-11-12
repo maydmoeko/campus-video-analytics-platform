@@ -15,11 +15,16 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import json
 from pathlib import Path
 import re
+import sys
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 CLIP_OR_SESSION_PATTERN = re.compile(r"^(?P<prefix>[A-Za-z0-9]+_[0-9]{8}_[A-Za-z0-9]+)")
 _VLC_FILENAME_PATTERN = re.compile(
     r"vlc-record-(?P<yyyy>\d{4})-(?P<mm>\d{2})-(?P<dd>\d{2})-(?P<time>\d{2}h\d{2}m\d{2}s)"
@@ -315,6 +320,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_extract.add_argument("--fps", type=float, default=2.0, help="Target sampling FPS (default: 2.0).")
     p_extract.add_argument("--camera", default="gateA", help="Camera short tag (default: gateA).")
     p_extract.add_argument("--clip-tag", default=None, help="Optional clip tag override (single --video).")
+    p_extract.add_argument(
+        "--condition",
+        choices=["day", "night", "crowded", "morning", "evening"],
+        default=None,
+        help="Optional environmental condition token appended to clip provenance.",
+    )
     p_extract.add_argument("--max-frames", type=int, default=None, help="Optional cap per clip.")
     p_extract.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root for relative paths.")
 
@@ -333,17 +344,57 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_split.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root for relative paths.")
 
+    p_ingest = sub.add_parser(
+        "ingest-export",
+        help="Ingest a YOLOv8 export, remap classes to COCO-aligned Campus6 0..5, and rebuild session splits.",
+    )
+    p_ingest.add_argument("--export-dir", type=Path, required=True, help="Extracted YOLOv8 export directory.")
+    p_ingest.add_argument(
+        "--dataset-dir",
+        type=Path,
+        default=REPO_ROOT / "data" / "datasets" / "campus6",
+        help="Target canonical dataset directory (default: data/datasets/campus6).",
+    )
+    p_ingest.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root for relative paths.")
+    p_ingest.add_argument("--project-name", default=None, help="Frozen annotation project name for data/README.md.")
+    p_ingest.add_argument("--dataset-version", default=None, help="Frozen dataset version (e.g. v1) for data/README.md.")
+    p_ingest.add_argument(
+        "--preprocess",
+        default="Auto-Orient + Resize 640x640",
+        help="Preprocessing note recorded in Frozen Dataset Version Registry.",
+    )
+    p_ingest.add_argument("--readme-path", type=Path, default=None, help="Optional override path to data/README.md.")
+
+    p_profile = sub.add_parser(
+        "profile",
+        help="Run the single-pass 6-Point Dataset Health Check and emit JSON + thesis Markdown reports.",
+    )
+    p_profile.add_argument(
+        "--dataset-dir",
+        type=Path,
+        default=REPO_ROOT / "data" / "datasets" / "campus6",
+        help="Dataset directory to profile (default: data/datasets/campus6).",
+    )
+    p_profile.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root for relative paths.")
+    p_profile.add_argument("--report-json", type=Path, default=None, help="Output JSON report path.")
+    p_profile.add_argument("--report-md", type=Path, default=None, help="Output Markdown report path.")
+    p_profile.add_argument("--no-dhash", action="store_true", help="Skip image decoding for 64-bit dHash check.")
+    p_profile.add_argument("--max-hamming", type=int, default=4, help="Max dHash Hamming distance for duplicates.")
+
     args = parser.parse_args(argv)
     root = Path(args.repo_root).resolve()
 
     if args.command == "extract":
         if args.video is not None:
+            effective_tag = args.clip_tag
+            if args.condition:
+                effective_tag = f"{effective_tag or args.video.stem}{args.condition.capitalize()}"
             saved = extract_frames_from_video(
                 args.video,
                 args.output_dir,
                 sample_fps=args.fps,
                 camera=args.camera,
-                clip_tag=args.clip_tag,
+                clip_tag=effective_tag,
                 repo_root=root,
                 max_frames=args.max_frames,
             )
@@ -357,6 +408,46 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_frames_per_clip=args.max_frames,
             )
         print(f"Extracted {len(saved)} frames into {Path(args.output_dir).resolve().relative_to(root).as_posix()}.")
+        return 0
+
+    if args.command == "ingest-export":
+        from video_analytics.dataset.curation import ingest_yolo_export
+
+        summary = ingest_yolo_export(
+            args.export_dir,
+            args.dataset_dir,
+            repo_root=root,
+            project_name=args.project_name,
+            dataset_version=args.dataset_version,
+            preprocess_note=args.preprocess,
+            readme_path=args.readme_path,
+        )
+        print(
+            f"Ingested {summary['ingested_images']} images ({summary['total_boxes']} boxes): "
+            f"train={summary['splits']['train']}, val={summary['splits']['val']}, test={summary['splits']['test']}."
+        )
+        return 0
+
+    if args.command == "profile":
+        from video_analytics.dataset.curation import profile_dataset, render_profile_markdown
+
+        ds_dir = Path(args.dataset_dir).resolve()
+        out_json = Path(args.report_json) if args.report_json is not None else (ds_dir / "profile_report.json")
+        out_md = Path(args.report_md) if args.report_md is not None else (ds_dir / "profile_report.md")
+        report = profile_dataset(
+            ds_dir,
+            repo_root=root,
+            compute_image_hashes=not args.no_dhash,
+            max_hamming=args.max_hamming,
+        )
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_md.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        out_md.write_text(render_profile_markdown(report), encoding="utf-8")
+        print(
+            f"Profiled {report['total_images']} images ({report['total_boxes']} boxes) -> "
+            f"{out_json.name}, {out_md.name}."
+        )
         return 0
 
     images_dir = (Path(args.images_dir) if args.images_dir is not None else (Path(args.dataset_dir) / "images")).resolve()
