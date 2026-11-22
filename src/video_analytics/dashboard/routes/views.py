@@ -10,6 +10,7 @@ from flask import (
     current_app,
     flash,
     g,
+    make_response,
     redirect,
     render_template,
     request,
@@ -19,7 +20,8 @@ from flask import (
 
 from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES
 from video_analytics.dashboard.auth import (
-    authenticate_credentials,
+    authenticate_login_attempt,
+    get_or_create_csrf_token,
     login_required,
     roles_required,
     verify_csrf,
@@ -58,17 +60,29 @@ def login() -> Response | str:
         runtime = current_app.extensions["dashboard_runtime"]
 
         with session_scope(runtime.session_factory) as db_session:
-            auth_user = authenticate_credentials(
+            auth_user, retry_after = authenticate_login_attempt(
                 db_session,
                 username=username,
                 password_plaintext=password,
             )
 
+        if retry_after is not None:
+            resp = make_response(
+                render_template(
+                    "login.html",
+                    error=f"Account temporarily locked due to repeated failed attempts. Retry in {retry_after}s.",
+                    next_url=next_target,
+                ),
+                429,
+            )
+            resp.headers["Retry-After"] = str(retry_after)
+            return resp
         if auth_user is None:
             error_msg = "Invalid username or password."
         else:
             flask_session.clear()
             flask_session["user_id"] = auth_user.user_id
+            get_or_create_csrf_token()
             return redirect(_safe_next_url(next_target))
 
     return render_template("login.html", error=error_msg, next_url=next_target)
@@ -98,6 +112,55 @@ def live_dashboard() -> str:
         available_clips=clips,
         selected_clip=selected_clip,
         campus_classes=EXPECTED_CAMPUS_CLASSES,
+    )
+
+
+@views_bp.get("/monitor/live")
+@views_bp.get("/live")
+@login_required
+def monitor_live_view() -> str:
+    """Focused Live Gate stream & instantaneous class counters (`Viewer`/`Operator`/`Admin`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    stats = runtime.build_stats_payload()
+    clips = runtime.list_available_clips()
+    selected_clip = (request.args.get("clip") or "").strip()
+    return render_template(
+        "live.html",
+        active_nav="monitor_live",
+        stats=stats,
+        available_clips=clips,
+        selected_clip=selected_clip,
+        campus_classes=EXPECTED_CAMPUS_CLASSES,
+    )
+
+
+@views_bp.get("/monitor/events")
+@views_bp.get("/events")
+@login_required
+def monitor_events_view() -> str:
+    """Crossing events audit stream (`Viewer`/`Operator`/`Admin`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    stats = runtime.build_stats_payload()
+    return render_template(
+        "monitor_events.html",
+        active_nav="monitor_events",
+        stats=stats,
+        campus_classes=EXPECTED_CAMPUS_CLASSES,
+    )
+
+
+@views_bp.get("/data/sessions")
+@views_bp.get("/data/videos")
+@roles_required("Admin")
+def data_sessions_view() -> str:
+    """Admin-only Recording Sessions & Clip Inventory (`/data/sessions`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return render_template(
+        "sessions.html",
+        active_nav="sessions",
+        sessions=runtime.list_video_sessions_and_clips(),
+        available_clips=runtime.list_available_clips(),
+        routing_ctx=runtime.get_model_routing_context(),
     )
 
 
@@ -132,9 +195,10 @@ def reports_view() -> str:
 
 
 @views_bp.get("/annotate")
+@views_bp.get("/data/annotation")
 @roles_required("Admin")
 def annotate_studio_view() -> str:
-    """Admin-only COCO Pre-Annotation & CCTV Frame Extraction Studio (`/annotate`)."""
+    """Admin-only CVAT Task Manager, Pre-Label Bridge & Read-Only QA Frame Preview (`/annotate`)."""
     runtime = current_app.extensions["dashboard_runtime"]
     selected_clip = (request.args.get("clip") or "").strip()
     return render_template(
@@ -143,6 +207,10 @@ def annotate_studio_view() -> str:
         available_clips=runtime.list_available_clips(),
         selected_clip=selected_clip,
         frames=runtime.annotator.list_frames(),
+        tasks=runtime.list_annotation_tasks(),
+        sessions=runtime.list_video_sessions_and_clips(),
+        datasets=runtime.list_datasets(),
+        cvat_cfg=runtime.lifecycle_config.annotation_cvat,
         routing_ctx=runtime.get_model_routing_context(),
         conditions=VALID_ANNOTATION_CONDITIONS,
         campus_classes=EXPECTED_CAMPUS_CLASSES,
@@ -150,9 +218,10 @@ def annotate_studio_view() -> str:
 
 
 @views_bp.get("/dataset")
-@login_required
+@views_bp.get("/data/datasets")
+@roles_required("Admin")
 def dataset_studio_view() -> str:
-    """Dataset Studio view: 8-Menu Thesis Workflow, Three Cautions, and 6-Point Health Check."""
+    """Admin-only Dataset Studio: Versions, Leakage Checks, Freeze & Health Check (`/dataset`)."""
     runtime = current_app.extensions["dashboard_runtime"]
     studio = runtime.load_dataset_studio_context()
     stats = runtime.build_stats_payload()
@@ -160,15 +229,18 @@ def dataset_studio_view() -> str:
         "dataset.html",
         active_nav="dataset",
         studio=studio,
+        datasets=runtime.list_datasets(),
+        sessions=runtime.list_video_sessions_and_clips(),
         stats=stats,
         campus_classes=EXPECTED_CAMPUS_CLASSES,
     )
 
 
 @views_bp.get("/training")
-@login_required
+@views_bp.get("/models/training")
+@roles_required("Admin")
 def training_view() -> str:
-    """Dataset & Thesis E1-E4 Benchmark Leaderboard + Admin FP32 Training view."""
+    """Admin-only Isolated FP32 Training Jobs & Curves view (`/training`)."""
     runtime = current_app.extensions["dashboard_runtime"]
     bench = runtime.load_benchmark_context()
     stats = runtime.build_stats_payload()
@@ -176,20 +248,135 @@ def training_view() -> str:
         "training.html",
         active_nav="training",
         bench=bench,
+        datasets=runtime.list_datasets(),
+        jobs=runtime.list_training_jobs(),
         training_state=stats["training"],
         campus_classes=EXPECTED_CAMPUS_CLASSES,
     )
 
 
+@views_bp.get("/models/evaluation")
+@roles_required("Admin")
+def models_evaluation_view() -> str:
+    """Admin-only Quantitative Evaluation & 4-Gate Certification view."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return render_template(
+        "models_evaluation.html",
+        active_nav="evaluation",
+        bench=runtime.load_benchmark_context(),
+        experiments=runtime.list_experiments_summary(),
+    )
+
+
+@views_bp.get("/models/registry")
+@roles_required("Admin")
+def models_registry_view() -> str:
+    """Admin-only Model Registry & 4-Slot YOLOv8 Live Promotion view."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return render_template(
+        "models_registry.html",
+        active_nav="registry",
+        models=runtime.list_model_versions(),
+        routing_ctx=runtime.get_model_routing_context(),
+    )
+
+
+@views_bp.get("/pipeline/runs")
+@roles_required("Admin", "Operator")
+def pipeline_runs_view() -> str:
+    """Operator/Admin Pipeline Runs & Stream Control view."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return render_template(
+        "pipeline.html",
+        active_nav="pipeline_runs",
+        subtab="runs",
+        runs=runtime.list_pipeline_runs(),
+        available_clips=runtime.list_available_clips(),
+        cfg=runtime.load_settings_context(),
+    )
+
+
+@views_bp.get("/pipeline/lines")
+@roles_required("Admin", "Operator")
+def pipeline_lines_view() -> str:
+    """Operator/Admin Virtual Counting Lines Calibration view."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return render_template(
+        "pipeline.html",
+        active_nav="pipeline_lines",
+        subtab="lines",
+        runs=runtime.list_pipeline_runs(),
+        available_clips=runtime.list_available_clips(),
+        cfg=runtime.load_settings_context(),
+    )
+
+
+@views_bp.get("/pipeline/sources")
+@roles_required("Admin", "Operator")
+def pipeline_sources_view() -> str:
+    """Operator/Admin Camera & Stream Sources view."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return render_template(
+        "pipeline.html",
+        active_nav="pipeline_sources",
+        subtab="sources",
+        runs=runtime.list_pipeline_runs(),
+        available_clips=runtime.list_available_clips(),
+        cfg=runtime.load_settings_context(),
+    )
+
+
+@views_bp.get("/experiments")
+@roles_required("Admin", "Operator")
+def experiments_view() -> str:
+    """E1-E4 Thesis Experiment Comparison Table + CSV / LaTeX Export (read-only for Operator)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    exp_filter = (request.args.get("experiment") or "").strip() or None
+    rows = runtime.list_experiments_summary(experiment_code=exp_filter)
+    return render_template(
+        "experiments.html",
+        active_nav="experiments",
+        experiments=rows,
+        exp_filter=exp_filter or "",
+    )
+
+
+@views_bp.get("/admin/users")
+@roles_required("Admin")
+def admin_users_view() -> str:
+    """Admin-only Users, Roles & HTTP 429 Account Lockout Management."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    data = runtime.list_users_and_roles()
+    return render_template(
+        "admin_users.html",
+        active_nav="admin_users",
+        roles=data["roles"],
+        users=data["users"],
+    )
+
+
 @views_bp.get("/settings")
-@login_required
+@views_bp.get("/admin/settings")
+@roles_required("Admin")
 def settings_view() -> str:
-    """Camera, FP32 Detector Thresholds, and Virtual Counting Line Configuration view."""
+    """Admin-only Camera, FP32 Detector Thresholds, and 4-Slot Routing Settings view."""
     runtime = current_app.extensions["dashboard_runtime"]
     cfg_ctx = runtime.load_settings_context()
     return render_template(
         "settings.html",
         active_nav="settings",
         cfg=cfg_ctx,
+    )
+
+
+@views_bp.get("/admin/health")
+@roles_required("Admin")
+def admin_health_view() -> str:
+    """Admin-only GTX 1080 FP32, DB Dialect, CVAT & Disk Health view."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return render_template(
+        "admin_health.html",
+        active_nav="admin_health",
+        health=runtime.get_system_health(),
     )
 

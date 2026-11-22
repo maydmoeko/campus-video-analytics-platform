@@ -367,21 +367,138 @@
       trainForm.addEventListener("submit", async function (ev) {
         ev.preventDefault();
         const profEl = document.getElementById("trainProfileSelect");
+        const dsEl = document.getElementById("trainDatasetSelect");
+        const imgszEl = document.getElementById("trainImgszInput");
+        const seedEl = document.getElementById("trainSeedInput");
+        const rectEl = document.getElementById("trainRectCheck");
         const payload = {
           scale: document.getElementById("trainScaleSelect").value,
           profile: profEl ? profEl.value : "campus_lighting",
           epochs: parseInt(document.getElementById("trainEpochsInput").value, 10),
           batch: parseInt(document.getElementById("trainBatchInput").value, 10),
+          imgsz: imgszEl ? parseInt(imgszEl.value, 10) : 640,
+          seed: seedEl ? parseInt(seedEl.value, 10) : 42,
+          rect: rectEl ? rectEl.checked : true,
           dry_run: document.getElementById("trainDryRunCheck").checked,
         };
+        if (dsEl && dsEl.value) {
+          payload.dataset_id = parseInt(dsEl.value, 10);
+        }
         const res = await postJson("/api/train", payload);
         if (trainMsg) {
           trainMsg.textContent = res.ok
-            ? "Training job (" + res.data.status + "): " + payload.scale + " · " + payload.profile + " FP32"
+            ? "Job #" + (res.data.job_id || "—") + " (" + res.data.status + "): " + payload.scale + " · FP32"
             : "Error (" + res.status + "): " + (res.data.error || "Busy");
         }
       });
     }
+
+    const createDsForm = document.getElementById("createDatasetForm");
+    const dsFeedback = document.getElementById("datasetActionFeedback");
+    if (createDsForm) {
+      createDsForm.addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        const res = await postJson("/api/datasets", {
+          name: document.getElementById("dsNameInput").value.trim(),
+          version: document.getElementById("dsVersionInput").value.trim(),
+          data_yaml_path: "data/datasets/campus6/data.yaml",
+        });
+        if (dsFeedback) {
+          dsFeedback.textContent = res.ok
+            ? "Draft Dataset #" + res.data.dataset_id + " created."
+            : "Error: " + (res.data.error || res.status);
+        }
+        if (res.ok) setTimeout(() => window.location.reload(), 400);
+      });
+    }
+
+    document.querySelectorAll(".js-freeze-dataset").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const dsId = btn.getAttribute("data-dataset-id");
+        const res = await postJson("/api/datasets/" + dsId + "/freeze", {});
+        if (dsFeedback) {
+          dsFeedback.textContent = res.ok
+            ? "Frozen #" + dsId + " SHA-256=" + (res.data.manifest_sha256 || "").slice(0, 12)
+            : "Freeze blocked: " + (res.data.error || res.status);
+        }
+        if (res.ok) setTimeout(() => window.location.reload(), 500);
+      });
+    });
+
+    const regSessForm = document.getElementById("registerSessionForm");
+    const sessFeedback = document.getElementById("sessionFeedback");
+    if (regSessForm) {
+      regSessForm.addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        const res = await postJson("/api/data/sessions", {
+          session_code: document.getElementById("sessionCodeInput").value.trim(),
+          clip_path: document.getElementById("sessionClipInput").value.trim() || null,
+          time_block: document.getElementById("sessionBlockInput").value.trim() || null,
+          condition_tag: document.getElementById("sessionCondInput").value.trim() || null,
+        });
+        if (sessFeedback) {
+          sessFeedback.textContent = res.ok
+            ? "Registered Session #" + res.data.session_id
+            : "Error: " + (res.data.error || res.status);
+        }
+        if (res.ok) setTimeout(() => window.location.reload(), 400);
+      });
+    }
+
+    const plForm = document.getElementById("pipelineLinesForm");
+    if (plForm) {
+      plForm.addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        const res = await postJson("/api/pipeline/lines", {
+          in_direction: document.getElementById("plInDirSelect").value,
+          line_coordinates: [
+            { x: parseFloat(document.getElementById("plX1").value), y: parseFloat(document.getElementById("plY1").value) },
+            { x: parseFloat(document.getElementById("plX2").value), y: parseFloat(document.getElementById("plY2").value) },
+          ],
+        });
+        if (res.ok) window.location.reload();
+      });
+    }
+
+    let curvesChart = null;
+    document.querySelectorAll(".js-load-curves").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const jobId = btn.getAttribute("data-job-id");
+        const sumEl = document.getElementById("trainingCurvesSummary");
+        const canvas = document.getElementById("trainingCurvesCanvas");
+        try {
+          const resp = await fetch("/api/training/jobs/" + jobId + "/curves");
+          const data = await resp.json();
+          if (!resp.ok) {
+            if (sumEl) sumEl.textContent = "Curves error: " + (data.error || resp.status);
+            return;
+          }
+          const lastIdx = (data.epochs || []).length - 1;
+          if (sumEl) {
+            sumEl.textContent =
+              lastIdx >= 0
+                ? "Job #" + jobId + " · Epoch " + data.epochs[lastIdx] + " · mAP50=" + (data.map50[lastIdx] ?? "—") + " · box_loss=" + (data.box_loss[lastIdx] ?? "—")
+                : "Job #" + jobId + " · No epochs logged yet.";
+          }
+          if (canvas && typeof Chart !== "undefined" && (data.epochs || []).length) {
+            if (curvesChart) curvesChart.destroy();
+            curvesChart = new Chart(canvas, {
+              type: "line",
+              data: {
+                labels: data.epochs,
+                datasets: [
+                  { label: "mAP@50", data: data.map50, borderColor: "#0284c7", tension: 0.2 },
+                  { label: "box_loss", data: data.box_loss, borderColor: "#ea580c", tension: 0.2 },
+                ],
+              },
+              options: { responsive: true, plugins: { legend: { position: "bottom" } } },
+            });
+          }
+        } catch (err) {
+          if (sumEl) sumEl.textContent = "Curves error: " + String(err);
+        }
+      });
+    });
 
     const routingForm = document.getElementById("modelRoutingForm");
     const routingMsg = document.getElementById("routingFeedback");
@@ -456,10 +573,14 @@
             ok
               ? '<span class="cva-soft-badge cva-icon-mint">PASS</span>'
               : '<span class="cva-soft-badge cva-icon-peach">FAIL</span>';
-          const t1 = g.T1_dataset_hygiene || {};
-          const t2 = g.T2_detection_and_illumination || {};
-          const t3 = g.T3_tracking_and_fps_stress || {};
-          const t4 = g.T4_counting_and_latency || {};
+          const t1 = d.gate_t1 || g.T1_dataset_hygiene || {};
+          const t2 = d.gate_t2 || g.T2_detection_and_illumination || {};
+          const t3 = d.gate_t3 || g.T3_tracking_and_fps_stress || {};
+          const t4 = d.gate_t4 || g.T4_counting_and_latency || {};
+          const map50Val = (t2.overall || {}).map_50 ?? (t2.overall || {}).map50 ?? 0;
+          const hardNegFp = t2.hard_negative_false_positives ?? (t2.hard_negative_audit || {}).false_positive_boxes ?? 0;
+          const countAcc = t4.counting_accuracy_pct ?? t4.overall_counting_accuracy_pct ?? 0;
+          const fpsVal = t3.avg_fps ?? t4.avg_fps ?? 0;
           gateResBox.innerHTML =
             '<div class="cva-gate-row"><span><strong>T1</strong> · Dataset Hygiene &amp; Split Leakage (' +
             (t1.session_split_overlaps || 0) +
@@ -467,9 +588,9 @@
             badge(t1.passed) +
             "</div>" +
             '<div class="cva-gate-row"><span><strong>T2</strong> · Stratified mAP@0.5 (' +
-            Number((t2.overall || {}).map50 || 0).toFixed(3) +
+            Number(map50Val).toFixed(3) +
             ") · Hard-Neg FP (" +
-            ((t2.hard_negative_audit || {}).false_positive_boxes || 0) +
+            hardNegFp +
             ")</span>" +
             badge(t2.passed) +
             "</div>" +
@@ -481,9 +602,9 @@
             badge(t3.passed) +
             "</div>" +
             '<div class="cva-gate-row"><span><strong>T4</strong> · Gate Count Acc (' +
-            Number(t4.overall_counting_accuracy_pct || 0).toFixed(1) +
+            Number(countAcc).toFixed(1) +
             "%) · " +
-            Number(t4.avg_fps || 0).toFixed(1) +
+            Number(fpsVal).toFixed(1) +
             " FPS</span>" +
             badge(t4.passed) +
             "</div>" +
@@ -511,6 +632,39 @@
         }
       });
     }
+
+    const userForm = document.getElementById("createRbacUserForm");
+    const userMsg = document.getElementById("adminUsersFeedback");
+    if (userForm) {
+      userForm.addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        const res = await postJson("/api/admin/users", {
+          username: document.getElementById("newUsernameInput").value.trim(),
+          email: document.getElementById("newEmailInput").value.trim(),
+          role_name: document.getElementById("newRoleSelect").value,
+          password: document.getElementById("newPasswordInput").value,
+        });
+        if (userMsg) {
+          userMsg.textContent = res.ok
+            ? "Saved RBAC user #" + res.data.user_id + " (" + res.data.role_name + ")."
+            : "Error: " + (res.data.error || res.status);
+        }
+        if (res.ok) setTimeout(() => window.location.reload(), 400);
+      });
+    }
+
+    document.querySelectorAll(".js-unlock-user").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const uid = btn.getAttribute("data-user-id");
+        const res = await postJson("/api/admin/users/" + uid + "/unlock", {});
+        if (userMsg) {
+          userMsg.textContent = res.ok
+            ? "Unlocked account #" + uid + "."
+            : "Error: " + (res.data.error || res.status);
+        }
+        if (res.ok) setTimeout(() => window.location.reload(), 400);
+      });
+    });
   }
 
   function bindWorkspaceTabs() {

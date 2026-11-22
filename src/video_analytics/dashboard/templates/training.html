@@ -27,7 +27,8 @@
   <div class="col-lg-8">
     <div class="cva-card mb-4">
       <div class="cva-card-header d-flex justify-content-between align-items-center">
-        <span class="d-inline-flex align-items-center gap-2">{{ icon('chart', 15) }} <span>Benchmarks (E1–E4)</span></span>
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('chart', 15) }} <span>Benchmarks
+            (E1–E4)</span></span>
         <span class="cva-soft-badge cva-icon-sky">GTX 1080 · FP32</span>
       </div>
       <div class="table-responsive px-3 py-2">
@@ -66,6 +67,57 @@
       </div>
     </div>
 
+    <div class="cva-card mb-4">
+      <div class="cva-card-header d-flex justify-content-between align-items-center">
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('cpu', 15) }} <span>Training Jobs &amp;
+            Curves</span></span>
+        <span class="cva-soft-badge cva-icon-mint">{{ jobs|length }} jobs</span>
+      </div>
+      <div class="table-responsive px-3 py-2">
+        <table class="table table-sm align-middle mb-0">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Scale</th>
+              <th>DS</th>
+              <th>Epochs</th>
+              <th>imgsz</th>
+              <th>Seed</th>
+              <th>Status</th>
+              <th class="text-end">Curves</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for j in jobs %}
+            <tr>
+              <td>#{{ j.job_id }}</td>
+              <td><code>{{ j.yolo_scale }}</code></td>
+              <td>#{{ j.dataset_id }}</td>
+              <td>{{ j.epochs }}</td>
+              <td>{{ j.imgsz }}</td>
+              <td>{{ j.seed }}</td>
+              <td><span
+                  class="cva-soft-badge {% if j.status == 'completed' %}cva-icon-sky{% elif j.status == 'failed' %}cva-icon-peach{% else %}cva-icon-mint{% endif %}">{{
+                  j.status }}</span></td>
+              <td class="text-end">
+                <button type="button" class="cva-btn-ghost py-0 px-2 js-load-curves" data-job-id="{{ j.job_id }}">{{
+                  icon('chart', 12) }} <span>Plot</span></button>
+              </td>
+            </tr>
+            {% else %}
+            <tr>
+              <td colspan="8" class="text-center cva-muted py-3">—</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="px-3 pb-3">
+        <canvas id="trainingCurvesCanvas" height="110"></canvas>
+        <div id="trainingCurvesSummary" class="small cva-muted mt-1"></div>
+      </div>
+    </div>
+
     <div class="cva-card">
       <div class="cva-card-header d-flex align-items-center gap-2">
         {{ icon('check', 15) }} <span>Count Accuracy</span>
@@ -90,7 +142,8 @@
               <td>{{ v.direction }}</td>
               <td class="text-end">{{ v.manual_ground_truth_count }}</td>
               <td class="text-end">{{ v.system_output_count }}</td>
-              <td class="text-end fw-semibold">{{ "%.1f%%"|format(v.accuracy_pct) if v.accuracy_pct is not none else "—" }}</td>
+              <td class="text-end fw-semibold">{{ "%.1f%%"|format(v.accuracy_pct) if v.accuracy_pct is not none else "—"
+                }}</td>
             </tr>
             {% else %}
             <tr>
@@ -118,9 +171,22 @@
           <div class="mb-2">
             <label for="trainScaleSelect" class="form-label small fw-semibold mb-1">Scale</label>
             <select id="trainScaleSelect" class="form-select form-select-sm">
-              <option value="yolov8n" {% if rctx.routing.training_base_scale == 'yolov8n' %}selected{% endif %}>yolov8n · Speed</option>
-              <option value="yolov8s" {% if rctx.routing.training_base_scale == 'yolov8s' %}selected{% endif %}>yolov8s · Balanced</option>
-              <option value="yolov8m" {% if rctx.routing.training_base_scale == 'yolov8m' %}selected{% endif %}>yolov8m · Accuracy</option>
+              <option value="yolov8n" {% if rctx.routing.training_base_scale=='yolov8n' %}selected{% endif %}>yolov8n ·
+                Speed</option>
+              <option value="yolov8s" {% if rctx.routing.training_base_scale=='yolov8s' %}selected{% endif %}>yolov8s ·
+                Balanced</option>
+              <option value="yolov8m" {% if rctx.routing.training_base_scale=='yolov8m' %}selected{% endif %}>yolov8m ·
+                Accuracy</option>
+            </select>
+          </div>
+          <div class="mb-2">
+            <label for="trainDatasetSelect" class="form-label small fw-semibold mb-1">Dataset</label>
+            <select id="trainDatasetSelect" class="form-select form-select-sm">
+              {% for ds in datasets %}
+              <option value="{{ ds.dataset_id }}" {% if ds.status=='frozen' %}selected{% endif %}>
+                #{{ ds.dataset_id }} · {{ ds.name }} ({{ ds.version }}) [{{ ds.status }}]
+              </option>
+              {% endfor %}
             </select>
           </div>
           <div class="mb-2">
@@ -133,18 +199,37 @@
           <div class="row g-2 mb-2">
             <div class="col-6">
               <label for="trainEpochsInput" class="form-label small fw-semibold mb-1">Epochs</label>
-              <input id="trainEpochsInput" type="number" min="1" max="300" value="50" class="form-control form-control-sm">
+              <input id="trainEpochsInput" type="number" min="1" max="300" value="50"
+                class="form-control form-control-sm">
             </div>
             <div class="col-6">
               <label for="trainBatchInput" class="form-label small fw-semibold mb-1">Batch</label>
               <input id="trainBatchInput" type="number" min="1" max="64" value="8" class="form-control form-control-sm">
             </div>
           </div>
-          <div class="form-check mb-3">
-            <input id="trainDryRunCheck" class="form-check-input" type="checkbox" checked>
-            <label class="form-check-label small" for="trainDryRunCheck">Dry-Run</label>
+          <div class="row g-2 mb-2">
+            <div class="col-6">
+              <label for="trainImgszInput" class="form-label small fw-semibold mb-1">imgsz</label>
+              <input id="trainImgszInput" type="number" min="320" max="1280" step="32" value="640"
+                class="form-control form-control-sm">
+            </div>
+            <div class="col-6">
+              <label for="trainSeedInput" class="form-label small fw-semibold mb-1">Seed</label>
+              <input id="trainSeedInput" type="number" min="0" value="42" class="form-control form-control-sm">
+            </div>
           </div>
-          <button type="submit" class="cva-btn-charcoal w-100 justify-content-center" title="Start GTX 1080 FP32 Training">
+          <div class="d-flex gap-3 mb-3">
+            <div class="form-check">
+              <input id="trainDryRunCheck" class="form-check-input" type="checkbox" checked>
+              <label class="form-check-label small" for="trainDryRunCheck">Dry-Run</label>
+            </div>
+            <div class="form-check">
+              <input id="trainRectCheck" class="form-check-input" type="checkbox" checked>
+              <label class="form-check-label small" for="trainRectCheck">rect</label>
+            </div>
+          </div>
+          <button type="submit" class="cva-btn-charcoal w-100 justify-content-center"
+            title="Start GTX 1080 FP32 Training">
             {{ icon('play', 14) }} <span>Train FP32</span>
           </button>
         </form>
@@ -170,9 +255,10 @@
             <label for="evalCandidateSelect" class="form-label small fw-semibold mb-1">Model</label>
             <select id="evalCandidateSelect" class="form-select form-select-sm">
               {% for dm in rctx.detector_models %}
-                <option value="{{ dm.model_id }}" {% if dm.model_id == (rctx.routing.evaluation_candidate_model_id or rctx.routing.active_live_detector_model_id) %}selected{% endif %}>
-                  #{{ dm.model_id }} · {{ dm.name }} ({{ dm.version }}) {% if dm.gate_certified %}✓{% endif %}
-                </option>
+              <option value="{{ dm.model_id }}" {% if dm.model_id==(rctx.routing.evaluation_candidate_model_id or
+                rctx.routing.active_live_detector_model_id) %}selected{% endif %}>
+                #{{ dm.model_id }} · {{ dm.name }} ({{ dm.version }}) {% if dm.gate_certified %}✓{% endif %}
+              </option>
               {% endfor %}
             </select>
           </div>
@@ -180,21 +266,21 @@
             <div class="col-8">
               <label for="evalClipInput" class="form-label small fw-semibold mb-1">Clip</label>
               <input id="evalClipInput" list="evalClipSuggestions" class="form-control form-control-sm"
-                     placeholder="data/raw/..."
-                     value="{{ bench.available_clips[0] if bench.available_clips else '' }}">
+                placeholder="data/raw/..." value="{{ bench.available_clips[0] if bench.available_clips else '' }}">
               <datalist id="evalClipSuggestions">
                 {% for clip in bench.available_clips %}
-                  <option value="{{ clip }}"></option>
+                <option value="{{ clip }}"></option>
                 {% endfor %}
               </datalist>
             </div>
             <div class="col-4">
               <label for="evalNativeFpsInput" class="form-label small fw-semibold mb-1">FPS</label>
               <input id="evalNativeFpsInput" type="number" step="0.5" min="1" max="120"
-                     value="{{ rctx.fps_profile.native_fps }}" class="form-control form-control-sm">
+                value="{{ rctx.fps_profile.native_fps }}" class="form-control form-control-sm">
             </div>
           </div>
-          <button type="submit" class="cva-btn-charcoal w-100 justify-content-center" title="Run T1 Hygiene, T2 Stratified mAP, T3 MOTA, T4 Count Gates">
+          <button type="submit" class="cva-btn-charcoal w-100 justify-content-center"
+            title="Run T1 Hygiene, T2 Stratified mAP, T3 MOTA, T4 Count Gates">
             {{ icon('shield', 14) }} <span>Run T1–T4</span>
           </button>
         </form>
@@ -225,4 +311,8 @@
     </div>
   </div>
 </div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 {% endblock %}

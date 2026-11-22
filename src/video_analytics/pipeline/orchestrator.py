@@ -29,7 +29,12 @@ from video_analytics.detection.photometric import (
     PhotometricPreconditioner,
     filter_detections_by_roi_and_geometry,
 )
-from video_analytics.detection.yolo_detector import Detection, DetectorProtocol, YOLODetector
+from video_analytics.detection.yolo_detector import (
+    Detection,
+    DetectorProtocol,
+    YOLODetector,
+    invoke_detector,
+)
 from video_analytics.storage.models import CountingLine, utcnow
 from video_analytics.storage.repository import AnalyticsRepository
 from video_analytics.storage.session import session_scope
@@ -464,7 +469,14 @@ class PipelineOrchestrator:
         )
         with self._detector_lock:
             active_det = self.detector
-        raw_detections = active_det.detect(det_input)
+        det_cfg = getattr(active_det, "config", None)
+        base_conf = float(getattr(det_cfg, "conf_threshold", 0.25))
+        low_thresh = float(getattr(self.tracker.config, "track_low_thresh", base_conf))
+        raw_detections = invoke_detector(
+            active_det,
+            det_input,
+            conf_threshold=min(base_conf, low_thresh),
+        )
         if (
             self.roi_polygon_norm
             or self.min_box_area_px > 0.0

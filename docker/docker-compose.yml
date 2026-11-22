@@ -1,0 +1,80 @@
+# CPU-only Local CVAT Stack + Platform Server Compose (`SPEC-005`, `ADR-0003`)
+# Keeps CVAT 100% on CPU (zero GPU / zero Nuclio runtime) so the NVIDIA GTX 1080
+# remains exclusively reserved for Ultralytics YOLOv8 FP32 training & E1..E4 evaluation.
+
+services:
+  cvat_db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: root
+      POSTGRES_DB: cvat
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - cvat_db_data:/var/lib/postgresql/data
+
+  cvat_redis_inmem:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+
+  cvat_redis_ondisk:
+    image: kvrocks/kvrocks:2.8.0
+    restart: unless-stopped
+    volumes:
+      - cvat_cache_data:/var/lib/kvrocks
+
+  cvat_server:
+    image: cvat/server:v2.16.1
+    restart: unless-stopped
+    depends_on:
+      - cvat_db
+      - cvat_redis_inmem
+      - cvat_redis_ondisk
+    environment:
+      DJANGO_MODWSGI_EXTRA_ARGS: ""
+      CVAT_POSTGRES_HOST: cvat_db
+      CVAT_REDIS_INMEM_HOST: cvat_redis_inmem
+      CVAT_REDIS_ONDISK_HOST: cvat_redis_ondisk
+      CUDA_VISIBLE_DEVICES: ""
+      CVAT_SHARE_URL: "Mounted from campus-video-analytics-platform/data/interim/cvat_share"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - cvat_media_data:/home/django/data
+      - ../data/interim/cvat_share:/home/django/share:rw
+
+  cvat_worker_import:
+    image: cvat/server:v2.16.1
+    restart: unless-stopped
+    depends_on:
+      - cvat_server
+    command: run worker.import
+    environment:
+      CVAT_POSTGRES_HOST: cvat_db
+      CVAT_REDIS_INMEM_HOST: cvat_redis_inmem
+      CVAT_REDIS_ONDISK_HOST: cvat_redis_ondisk
+      CUDA_VISIBLE_DEVICES: ""
+    volumes:
+      - cvat_media_data:/home/django/data
+      - ../data/interim/cvat_share:/home/django/share:ro
+
+  cvat_worker_export:
+    image: cvat/server:v2.16.1
+    restart: unless-stopped
+    depends_on:
+      - cvat_server
+    command: run worker.export
+    environment:
+      CVAT_POSTGRES_HOST: cvat_db
+      CVAT_REDIS_INMEM_HOST: cvat_redis_inmem
+      CVAT_REDIS_ONDISK_HOST: cvat_redis_ondisk
+      CUDA_VISIBLE_DEVICES: ""
+    volumes:
+      - cvat_media_data:/home/django/data
+      - ../data/interim/cvat_share:/home/django/share:rw
+
+volumes:
+  cvat_db_data:
+  cvat_cache_data:
+  cvat_media_data:
+

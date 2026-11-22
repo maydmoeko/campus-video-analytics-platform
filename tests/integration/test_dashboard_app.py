@@ -193,12 +193,15 @@ class TestDashboardRBACAndStreaming:
             viewer_client, "viewer_test", "SyntheticViewerPass!01"
         )
 
-        for page in ("/", "/reports", "/training", "/settings"):
+        # Viewer accesses Monitor routes (200) and receives 403 on Admin routes ([REQ-RCA-06])
+        for page in ("/", "/monitor/live", "/monitor/events", "/reports"):
             r_page = viewer_client.get(page)
             assert r_page.status_code == 200
             html = r_page.get_data(as_text=True)
             assert 'id="themeToggleBtn"' in html
             assert "data-bs-theme" in html
+        for admin_only_page in ("/training", "/settings", "/dataset"):
+            assert viewer_client.get(admin_only_page).status_code == 403
 
         css_resp = viewer_client.get("/static/css/theme.css")
         assert css_resp.status_code == 200
@@ -252,21 +255,36 @@ class TestDashboardRBACAndStreaming:
         )
 
         # ------------------------------------------------------------------
-        # 2. OPERATOR: Settings allowed (200), Training forbidden (403)
+        # 2. OPERATOR: Pipeline operational control allowed (200), Admin Settings & Training forbidden (403)
         # ------------------------------------------------------------------
         op_client = app.test_client()
         op_csrf = _login(
             op_client, "operator_test", "SyntheticOperatorPass!02"
         )
 
-        op_set_resp = op_client.post(
-            "/api/settings",
-            json={"conf_threshold": 0.35, "iou_threshold": 0.50, "half": False},
+        op_line_resp = op_client.post(
+            "/api/pipeline/lines",
+            json={
+                "lines": [
+                    {
+                        "name": "main_gate_line",
+                        "in_direction": "negative",
+                        "coordinates": [{"x": 150, "y": 420}, {"x": 1130, "y": 420}],
+                    }
+                ]
+            },
             headers={"X-CSRF-Token": op_csrf},
         )
-        assert op_set_resp.status_code == 200
-        assert op_set_resp.get_json()["conf_threshold"] == pytest.approx(0.35)
+        assert op_line_resp.status_code == 200
 
+        assert (
+            op_client.post(
+                "/api/settings",
+                json={"conf_threshold": 0.35, "iou_threshold": 0.50, "half": False},
+                headers={"X-CSRF-Token": op_csrf},
+            ).status_code
+            == 403
+        )
         assert (
             op_client.post(
                 "/api/train",
@@ -343,14 +361,21 @@ class TestDashboardRBACAndStreaming:
         assert "overflow: hidden" in shell_css
         assert "overflow-y: auto" in shell_css
 
-        ds_resp = viewer_client.get("/dataset")
+        # Viewer receives 403 on Admin-only Dataset Studio ([REQ-RCA-06])
+        assert viewer_client.get("/dataset").status_code == 403
+        assert viewer_client.get("/api/dataset/profile").status_code == 403
+
+        # 3. Authenticated Admin inspects Dataset Studio & Version Freeze Gate
+        admin_client = app.test_client()
+        _login(admin_client, "admin_test", "SyntheticAdminPass!03")
+        ds_resp = admin_client.get("/dataset")
         assert ds_resp.status_code == 200
         ds_html = ds_resp.get_data(as_text=True)
         assert "Dataset Studio" in ds_html
         assert "Three Cautions" in ds_html
         assert "Health Check" in ds_html
 
-        prof_resp = viewer_client.get("/api/dataset/profile")
+        prof_resp = admin_client.get("/api/dataset/profile")
         assert prof_resp.status_code == 200
         prof_json = prof_resp.get_json()
         assert "splits" in prof_json

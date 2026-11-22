@@ -44,3 +44,11 @@ lifecycle:
     min_counting_accuracy_pct: 85.0
     min_live_fps: 5.0
 
+  # 8. CPU-Only CVAT Annotation Bridge & Anti-Leakage Controls (`[REQ-MLC-02]`, `[REQ-MLC-03]`)
+  annotation_cvat:
+    test_skip_prelabel: true
+    sahi_tile_size: 640
+    sahi_overlap: 0.2
+    dhash_threshold: 4
+    cvat_url: "http://127.0.0.1:8080"
+

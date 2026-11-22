@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Pipeline · UCSY Campus Video Analytics{% endblock %}
+
+{% block content %}
+<div class="cva-page-header align-items-center">
+  <div class="d-flex align-items-center gap-2">
+    <span class="cva-pastel-icon cva-icon-mint">{{ icon('play', 18) }}</span>
+    <h1 class="cva-page-title m-0">Pipeline Control</h1>
+  </div>
+  <div class="d-flex gap-2">
+    <a href="{{ url_for('views.pipeline_runs_view') }}" class="cva-btn-ghost {% if subtab == 'runs' %}fw-bold{% endif %}">Runs</a>
+    <a href="{{ url_for('views.pipeline_lines_view') }}" class="cva-btn-ghost {% if subtab == 'lines' %}fw-bold{% endif %}">Counting lines</a>
+    <a href="{{ url_for('views.pipeline_sources_view') }}" class="cva-btn-ghost {% if subtab == 'sources' %}fw-bold{% endif %}">Sources</a>
+  </div>
+</div>
+
+{% if subtab == 'lines' %}
+{% set line0 = cfg.lines[0] if cfg.lines else {'name': 'main_gate_line', 'in_direction': 'negative', 'coordinates': [{'x': 150, 'y': 420}, {'x': 1130, 'y': 420}]} %}
+<div class="cva-card">
+  <div class="cva-card-header d-flex align-items-center gap-2">
+    {{ icon('split', 15) }} <span>Virtual Counting Line ({{ line0.name }})</span>
+  </div>
+  <div class="p-3">
+    <form id="pipelineLinesForm" class="row g-2 align-items-end">
+      <div class="col-md-3">
+        <label class="form-label small fw-semibold mb-1" for="plInDirSelect">IN Direction</label>
+        <select id="plInDirSelect" class="form-select form-select-sm">
+          <option value="negative" {% if line0.in_direction == 'negative' %}selected{% endif %}>negative (↑ A → B)</option>
+          <option value="positive" {% if line0.in_direction == 'positive' %}selected{% endif %}>positive (↓ A → B)</option>
+        </select>
+      </div>
+      <div class="col-md-2"><label class="form-label small mb-1">A.x</label><input id="plX1" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[0].x }}"></div>
+      <div class="col-md-2"><label class="form-label small mb-1">A.y</label><input id="plY1" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[0].y }}"></div>
+      <div class="col-md-2"><label class="form-label small mb-1">B.x</label><input id="plX2" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[1].x }}"></div>
+      <div class="col-md-2"><label class="form-label small mb-1">B.y</label><input id="plY2" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[1].y }}"></div>
+      <div class="col-md-1 d-grid"><button type="submit" class="cva-btn-charcoal justify-content-center">{{ icon('save', 14) }}</button></div>
+    </form>
+  </div>
+</div>
+{% elif subtab == 'sources' %}
+<div class="cva-card">
+  <div class="cva-card-header d-flex align-items-center gap-2">
+    {{ icon('webcam', 15) }} <span>Camera &amp; Video Sources</span>
+  </div>
+  <div class="p-3">
+    <div class="cva-resource-item mb-3">
+      <span class="cva-pastel-icon cva-icon-sky">{{ icon('cctv', 16) }}</span>
+      <div>
+        <div class="fw-semibold small">{{ cfg.camera.name }} ({{ cfg.camera.source_type }})</div>
+        <div class="cva-muted small">{{ cfg.camera.location or "Main Gate" }}</div>
+      </div>
+    </div>
+    <h6 class="small fw-semibold">Indexed Clips</h6>
+    <ul class="list-group list-group-flush small">
+      {% for c in available_clips[:20] %}
+      <li class="list-group-item px-0 py-1 d-flex justify-content-between">
+        <code>{{ c }}</code>
+        <a href="{{ url_for('views.live_dashboard', clip=c) }}" class="cva-btn-ghost py-0 px-2">Load →</a>
+      </li>
+      {% else %}
+      <li class="list-group-item px-0 cva-muted">—</li>
+      {% endfor %}
+    </ul>
+  </div>
+</div>
+{% else %}
+<div class="cva-card">
+  <div class="cva-card-header d-flex justify-content-between align-items-center">
+    <span class="d-inline-flex align-items-center gap-2">{{ icon('play', 15) }} <span>Recent Pipeline Runs</span></span>
+    <span class="cva-soft-badge cva-icon-sky">{{ runs|length }}</span>
+  </div>
+  <div class="table-responsive px-3 py-2">
+    <table class="table table-sm align-middle mb-0">
+      <thead><tr><th>#</th><th>Camera</th><th>Status</th><th>Frames</th><th>FPS</th><th>Source</th></tr></thead>
+      <tbody>
+        {% for r in runs %}
+        <tr>
+          <td>#{{ r.run_id }}</td>
+          <td>{{ r.camera_name }}</td>
+          <td><span class="cva-soft-badge cva-icon-mint">{{ r.status }}</span></td>
+          <td>{{ r.frames_processed or 0 }}</td>
+          <td>{{ "%.1f"|format(r.avg_fps) if r.avg_fps is not none else "—" }}</td>
+          <td><code class="small">{{ r.source_uri }}</code></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="text-center cva-muted py-3">—</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
+

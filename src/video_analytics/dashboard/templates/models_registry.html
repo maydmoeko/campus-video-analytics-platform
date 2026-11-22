@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Model Registry · UCSY Campus Video Analytics{% endblock %}
+
+{% block content %}
+<div class="cva-page-header align-items-center">
+  <div class="d-flex align-items-center gap-2">
+    <span class="cva-pastel-icon cva-icon-lavender">{{ icon('layers', 18) }}</span>
+    <h1 class="cva-page-title m-0">Model Registry</h1>
+  </div>
+  <div class="d-flex gap-2">
+    <a href="{{ url_for('views.training_view') }}" class="cva-btn-ghost">{{ icon('cpu', 15) }} <span>Training</span></a>
+    <a href="{{ url_for('views.settings_view') }}" class="cva-btn-charcoal">{{ icon('sliders', 15) }} <span>Routing</span></a>
+  </div>
+</div>
+
+<div class="cva-card">
+  <div class="cva-card-header d-flex justify-content-between align-items-center">
+    <span class="d-inline-flex align-items-center gap-2">{{ icon('layers', 15) }} <span>Checkpoints &amp; Provenance</span></span>
+    <span class="cva-soft-badge cva-icon-sky">{{ models|length }}</span>
+  </div>
+  <div class="table-responsive px-3 py-2">
+    <table class="table table-sm align-middle mb-0">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Model</th>
+          <th>Kind</th>
+          <th>Status</th>
+          <th>Job / Dataset</th>
+          <th>SHA-256</th>
+          <th>Weights Path</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for m in models %}
+        <tr>
+          <td>#{{ m.model_id }}</td>
+          <td class="fw-semibold">{{ m.name }} <span class="cva-muted small">({{ m.version }})</span></td>
+          <td><span class="cva-soft-badge cva-icon-sky">{{ m.kind }}</span></td>
+          <td>
+            {% if m.is_active_live %}
+              <span class="cva-soft-badge cva-icon-mint">ACTIVE LIVE</span>
+            {% elif m.gate_certified %}
+              <span class="cva-soft-badge cva-icon-mint">CERTIFIED</span>
+            {% else %}
+              <span class="cva-soft-badge cva-icon-lavender">{{ m.status|upper }}</span>
+            {% endif %}
+          </td>
+          <td class="cva-muted small">job={{ m.training_job_id or "—" }} · ds={{ m.dataset_id or "—" }}</td>
+          <td><code class="small">{{ (m.weights_sha256 or "—")[:12] }}</code></td>
+          <td class="cva-muted small">{{ m.weights_path or "—" }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="text-center cva-muted py-3">—</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+

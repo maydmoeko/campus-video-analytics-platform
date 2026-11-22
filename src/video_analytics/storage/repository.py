@@ -16,13 +16,20 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from video_analytics.storage.models import (
+    AnnotationTask,
     Camera,
     CountingLine,
+    Dataset,
     DetectionEvent,
+    EvaluationRun,
+    HardwareConfig,
     ModelVersion,
     ObjectClass,
     PipelineRun,
     Track,
+    TrainingJob,
+    VideoClip,
+    VideoSession,
     utcnow,
 )
 
@@ -36,6 +43,25 @@ DEFAULT_CLASS_ORDER: tuple[tuple[int, str], ...] = (
 )
 
 _TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "stopped"})
+_VALID_SPLIT_PURPOSES = frozenset({"train", "val", "test", "audit"})
+_VALID_TASK_STATUSES = frozenset(
+    {"pending_extract", "prelabeled", "in_cvat", "imported", "verified", "rejected"}
+)
+_VALID_TRAINING_SCALES = frozenset({"n", "s", "m"})
+_VALID_TRAINING_STATUSES = frozenset(
+    {"queued", "running", "completed", "failed", "cancelled"}
+)
+_VALID_EXPERIMENT_CODES = frozenset({"E1", "E2", "E3", "E4"})
+_VALID_EVAL_SPLITS = frozenset({"val", "test", "clip"})
+_HARDWARE_SPEC_FIELDS = (
+    "gpu",
+    "cpu",
+    "ram_gb",
+    "os",
+    "cuda_version",
+    "pytorch_version",
+    "opencv_version",
+)
 
 
 def _ensure_utc(value: datetime, field_name: str) -> datetime:
@@ -492,4 +518,506 @@ class AnalyticsRepository:
             }
             for row in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Domain 2: Video Sessions, Clips, Datasets & Annotation Tasks
+    # ------------------------------------------------------------------
+    def _require_active_session(self, session_id: int) -> VideoSession:
+        vs = self.session.scalar(
+            select(VideoSession).where(
+                VideoSession.session_id == session_id,
+                VideoSession.not_deleted(),
+            )
+        )
+        if vs is None:
+            raise ValueError(f"session_id={session_id} not found or deleted")
+        return vs
+
+    def _require_detector_model(self, model_id: int, field_name: str) -> ModelVersion:
+        model = self.session.get(ModelVersion, model_id)
+        if model is None or model.kind != "detector":
+            raise ValueError(
+                f"{field_name}={model_id} must reference a detector ModelVersion"
+            )
+        return model
+
+    def register_video_session(
+        self,
+        *,
+        session_code: str,
+        source_dir: str,
+        start_time: datetime,
+        end_time: datetime | None = None,
+        camera_id: int | None = None,
+        fps: float | None = None,
+        resolution_width: int | None = None,
+        resolution_height: int | None = None,
+        weather_conditions: str | None = None,
+        time_block: str | None = None,
+        condition_tag: str | None = None,
+        video_codec: str | None = None,
+        notes: str | None = None,
+    ) -> VideoSession:
+        """Create a Domain 2 VideoSession with normalized UTC bounds."""
+        if camera_id is not None and self.get_active_camera(camera_id) is None:
+            raise ValueError(f"camera_id={camera_id} not found or deleted")
+
+        vs = VideoSession(
+            camera_id=camera_id,
+            session_code=session_code,
+            source_dir=source_dir,
+            start_time=_ensure_utc(start_time, "start_time"),
+            end_time=(
+                _ensure_utc(end_time, "end_time") if end_time is not None else None
+            ),
+            fps=fps,
+            resolution_width=resolution_width,
+            resolution_height=resolution_height,
+            weather_conditions=weather_conditions,
+            time_block=time_block,
+            condition_tag=condition_tag,
+            video_codec=video_codec,
+            notes=notes,
+        )
+        self.session.add(vs)
+        self.session.flush()
+        return vs
+
+    def register_video_clip(
+        self,
+        *,
+        session_id: int,
+        file_path: str,
+        sha256: str,
+        fps: float,
+        duration_s: float,
+        width: int,
+        height: int,
+        frame_count: int,
+    ) -> VideoClip:
+        """Register an immutable recorded VideoClip belonging to a VideoSession."""
+        self._require_active_session(session_id)
+        if fps <= 0:
+            raise ValueError(f"fps must be > 0, got {fps}")
+        if duration_s < 0:
+            raise ValueError(f"duration_s must be >= 0, got {duration_s}")
+        if width <= 0 or height <= 0:
+            raise ValueError(f"resolution must be positive, got {width}x{height}")
+        if frame_count < 0:
+            raise ValueError(f"frame_count must be >= 0, got {frame_count}")
+
+        clip = VideoClip(
+            session_id=session_id,
+            file_path=file_path,
+            sha256=sha256,
+            fps=float(fps),
+            duration_s=float(duration_s),
+            width=int(width),
+            height=int(height),
+            frame_count=int(frame_count),
+        )
+        self.session.add(clip)
+        self.session.flush()
+        return clip
+
+    def create_dataset(
+        self,
+        *,
+        name: str,
+        version: str,
+        data_yaml_path: str,
+        created_by: int | None = None,
+        parent_dataset_id: int | None = None,
+        split_seed: int | None = None,
+        notes: str | None = None,
+    ) -> Dataset:
+        """Create a mutable draft Dataset record prior to anti-leakage freeze."""
+        ds = Dataset(
+            name=name,
+            version=version,
+            data_yaml_path=data_yaml_path,
+            created_by=created_by,
+            parent_dataset_id=parent_dataset_id,
+            split_seed=split_seed,
+            notes=notes,
+            status="draft",
+        )
+        self.session.add(ds)
+        self.session.flush()
+        return ds
+
+    def freeze_dataset(
+        self,
+        dataset_id: int,
+        *,
+        manifest_sha256: str,
+        frozen_at: datetime | None = None,
+    ) -> Dataset:
+        """Transition a Dataset to immutable frozen status with manifest SHA-256."""
+        if not manifest_sha256:
+            raise ValueError("manifest_sha256 is required to freeze a dataset")
+        ds = self.session.scalar(
+            select(Dataset).where(
+                Dataset.dataset_id == dataset_id, Dataset.not_deleted()
+            )
+        )
+        if ds is None:
+            raise ValueError(f"dataset_id={dataset_id} not found or deleted")
+        if ds.status == "frozen" and ds.manifest_sha256 != manifest_sha256:
+            raise ValueError(
+                f"dataset_id={dataset_id} is already frozen with a different manifest"
+            )
+        ds.status = "frozen"
+        ds.manifest_sha256 = manifest_sha256
+        ds.frozen_at = (
+            _ensure_utc(frozen_at, "frozen_at") if frozen_at is not None else utcnow()
+        )
+        self.session.flush()
+        return ds
+
+    def create_annotation_task(
+        self,
+        *,
+        session_id: int,
+        clip_id: int,
+        split_purpose: str,
+        dataset_id: int | None = None,
+        cvat_task_id: int | None = None,
+        cvat_project_name: str | None = None,
+        prelabel_model_id: int | None = None,
+        prelabel_used_sahi: bool = False,
+        prelabel_snapshot_dir: str | None = None,
+        status: str | None = None,
+    ) -> AnnotationTask:
+        """Register a CVAT annotation task while enforcing zero pre-labeling on `test`."""
+        if split_purpose not in _VALID_SPLIT_PURPOSES:
+            raise ValueError(
+                f"split_purpose must be one of {sorted(_VALID_SPLIT_PURPOSES)}"
+            )
+        if split_purpose == "test" and (
+            prelabel_model_id is not None or prelabel_used_sahi
+        ):
+            raise ValueError(
+                "split_purpose='test' must remain uncontaminated (no prelabel_model_id or SAHI)"
+            )
+        self._require_active_session(session_id)
+        clip = self.session.get(VideoClip, clip_id)
+        if clip is None:
+            raise ValueError(f"clip_id={clip_id} not found")
+        if prelabel_model_id is not None:
+            self._require_detector_model(prelabel_model_id, "prelabel_model_id")
+
+        effective_status = status or (
+            "prelabeled" if prelabel_model_id is not None else "pending_extract"
+        )
+        if effective_status not in _VALID_TASK_STATUSES:
+            raise ValueError(f"Invalid annotation task status {effective_status!r}")
+
+        task = AnnotationTask(
+            session_id=session_id,
+            clip_id=clip_id,
+            dataset_id=dataset_id,
+            split_purpose=split_purpose,
+            status=effective_status,
+            cvat_task_id=cvat_task_id,
+            cvat_project_name=cvat_project_name,
+            prelabel_model_id=prelabel_model_id,
+            prelabel_used_sahi=bool(prelabel_used_sahi),
+            prelabel_snapshot_dir=prelabel_snapshot_dir,
+        )
+        self.session.add(task)
+        self.session.flush()
+        return task
+
+    def update_annotation_task_qa(
+        self,
+        task_id: int,
+        *,
+        status: str | None = None,
+        cvat_task_id: int | None = None,
+        cvat_export_zip_path: str | None = None,
+        frame_count: int | None = None,
+        labeled_frames: int | None = None,
+        box_count: int | None = None,
+        precision_prelabel: float | None = None,
+        recall_prelabel: float | None = None,
+        edit_rate_union: float | None = None,
+        fn_added_rate: float | None = None,
+        fp_deleted_rate: float | None = None,
+        iaa_f1_50: float | None = None,
+        iaa_cohen_kappa: float | None = None,
+    ) -> AnnotationTask:
+        """Persist imported CVAT counts, pre-label edit rates, and IAA telemetry."""
+        task = self.session.get(AnnotationTask, task_id)
+        if task is None:
+            raise ValueError(f"task_id={task_id} not found")
+        if status is not None:
+            if status not in _VALID_TASK_STATUSES:
+                raise ValueError(f"Invalid annotation task status {status!r}")
+            task.status = status
+
+        updates = {
+            "cvat_task_id": cvat_task_id,
+            "cvat_export_zip_path": cvat_export_zip_path,
+            "frame_count": frame_count,
+            "labeled_frames": labeled_frames,
+            "box_count": box_count,
+            "precision_prelabel": precision_prelabel,
+            "recall_prelabel": recall_prelabel,
+            "edit_rate_union": edit_rate_union,
+            "fn_added_rate": fn_added_rate,
+            "fp_deleted_rate": fp_deleted_rate,
+            "iaa_f1_50": iaa_f1_50,
+            "iaa_cohen_kappa": iaa_cohen_kappa,
+        }
+        for field, value in updates.items():
+            if value is not None:
+                setattr(task, field, value)
+        self.session.flush()
+        return task
+
+    # ------------------------------------------------------------------
+    # Domain 3: Training Jobs, Hardware Configs & Experiment Benchmarks
+    # ------------------------------------------------------------------
+    def _ensure_no_active_training_job(self, *, exclude_job_id: int | None = None) -> None:
+        stmt = select(TrainingJob.job_id).where(TrainingJob.status == "running")
+        if exclude_job_id is not None:
+            stmt = stmt.where(TrainingJob.job_id != exclude_job_id)
+        active_id = self.session.scalar(stmt)
+        if active_id is not None:
+            raise ValueError(
+                f"Training job {active_id} is already running; single-GPU GTX 1080 allows only one active job"
+            )
+
+    def create_training_job(
+        self,
+        *,
+        dataset_id: int,
+        scale: str,
+        epochs: int,
+        imgsz: int,
+        batch: int,
+        seed: int,
+        run_dir: str,
+        git_commit: str,
+        config_hash: str,
+        base_model_id: int | None = None,
+        created_by: int | None = None,
+        rect: bool = True,
+        amp: bool = False,
+        half: bool = False,
+        status: str = "queued",
+        pid: int | None = None,
+    ) -> TrainingJob:
+        """Queue or start a strictly FP32 Ultralytics training job."""
+        if scale not in _VALID_TRAINING_SCALES:
+            raise ValueError(f"scale must be one of {sorted(_VALID_TRAINING_SCALES)}")
+        if epochs <= 0 or imgsz < 320 or batch <= 0:
+            raise ValueError("Training requires epochs > 0, imgsz >= 320, batch > 0")
+        if amp or half:
+            raise ValueError("GTX 1080 Pascal requires FP32 (amp=False, half=False)")
+        if status not in _VALID_TRAINING_STATUSES:
+            raise ValueError(f"Invalid training job status {status!r}")
+        ds = self.session.get(Dataset, dataset_id)
+        if ds is None or ds.deleted_at is not None:
+            raise ValueError(f"dataset_id={dataset_id} not found")
+        if ds.status != "frozen":
+            raise ValueError(
+                f"dataset_id={dataset_id} must have status='frozen' before training, got {ds.status!r}"
+            )
+        if base_model_id is not None:
+            self._require_detector_model(base_model_id, "base_model_id")
+        if status == "running":
+            self._ensure_no_active_training_job()
+
+        job = TrainingJob(
+            dataset_id=dataset_id,
+            base_model_id=base_model_id,
+            created_by=created_by,
+            scale=scale,
+            epochs=int(epochs),
+            imgsz=int(imgsz),
+            batch=int(batch),
+            seed=int(seed),
+            rect=bool(rect),
+            amp=False,
+            half=False,
+            status=status,
+            pid=pid,
+            run_dir=run_dir,
+            git_commit=git_commit,
+            config_hash=config_hash,
+            started_at=utcnow() if status == "running" else None,
+        )
+        self.session.add(job)
+        self.session.flush()
+        return job
+
+    def transition_training_job(
+        self,
+        job_id: int,
+        *,
+        status: str,
+        pid: int | None = None,
+        results_csv_path: str | None = None,
+        error_message: str | None = None,
+    ) -> TrainingJob:
+        """Transition a TrainingJob status while preserving single-active GPU locking."""
+        if status not in _VALID_TRAINING_STATUSES:
+            raise ValueError(f"Invalid training job status {status!r}")
+        job = self.session.get(TrainingJob, job_id)
+        if job is None:
+            raise ValueError(f"job_id={job_id} not found")
+        if status == "running":
+            self._ensure_no_active_training_job(exclude_job_id=job_id)
+            if job.started_at is None:
+                job.started_at = utcnow()
+        elif status in {"completed", "failed", "cancelled"}:
+            job.finished_at = utcnow()
+
+        job.status = status
+        if pid is not None:
+            job.pid = pid
+        if results_csv_path is not None:
+            job.results_csv_path = results_csv_path
+        if error_message is not None:
+            job.error_message = error_message
+        self.session.flush()
+        return job
+
+    def get_or_create_hardware_config(
+        self,
+        *,
+        gpu: str | None = None,
+        cpu: str | None = None,
+        ram_gb: int | None = None,
+        os: str | None = None,
+        cuda_version: str | None = None,
+        pytorch_version: str | None = None,
+        opencv_version: str | None = None,
+    ) -> HardwareConfig:
+        """Return existing HardwareConfig matching all fingerprint fields or create one."""
+        spec = {
+            "gpu": gpu,
+            "cpu": cpu,
+            "ram_gb": ram_gb,
+            "os": os,
+            "cuda_version": cuda_version,
+            "pytorch_version": pytorch_version,
+            "opencv_version": opencv_version,
+        }
+        stmt = select(HardwareConfig)
+        for field in _HARDWARE_SPEC_FIELDS:
+            col = getattr(HardwareConfig, field)
+            val = spec[field]
+            stmt = stmt.where(col.is_(None) if val is None else (col == val))
+
+        existing = self.session.scalar(stmt)
+        if existing is not None:
+            return existing
+
+        hw = HardwareConfig(**spec)
+        self.session.add(hw)
+        self.session.flush()
+        return hw
+
+    def record_evaluation_run(
+        self,
+        *,
+        experiment_code: str,
+        detector_model_id: int,
+        dataset_id: int | None = None,
+        session_id: int | None = None,
+        clip_id: int | None = None,
+        training_job_id: int | None = None,
+        split_name: str | None = None,
+        clip_ref: str | None = None,
+        tracker_model_id: int | None = None,
+        config_id: int | None = None,
+        executed_by: int | None = None,
+        precision: float | None = None,
+        recall: float | None = None,
+        f1_score: float | None = None,
+        map_50: float | None = None,
+        map_50_95: float | None = None,
+        mota: float | None = None,
+        idf1: float | None = None,
+        id_switches: int | None = None,
+        gt_tracks: int | None = None,
+        id_switch_rate: float | None = None,
+        avg_fps: float | None = None,
+        latency_ms: float | None = None,
+        latency_p50_ms: float | None = None,
+        latency_p95_ms: float | None = None,
+        latency_p99_ms: float | None = None,
+        eval_params_json: dict | None = None,
+        size_bucket_metrics_json: dict | None = None,
+        per_condition_metrics_json: dict | None = None,
+        confusion_matrix_json: dict | list | None = None,
+        config_hash: str | None = None,
+    ) -> EvaluationRun:
+        """Persist an append-only E1..E4 evaluation benchmark record."""
+        if experiment_code not in _VALID_EXPERIMENT_CODES:
+            raise ValueError(
+                f"experiment_code must be one of {sorted(_VALID_EXPERIMENT_CODES)}"
+            )
+        if split_name is not None and split_name not in _VALID_EVAL_SPLITS:
+            raise ValueError(
+                f"split_name must be one of {sorted(_VALID_EVAL_SPLITS)}"
+            )
+        if dataset_id is None and clip_ref is None and clip_id is None:
+            raise ValueError("EvaluationRun requires dataset_id, clip_ref, or clip_id")
+        self._require_detector_model(detector_model_id, "detector_model_id")
+
+        ev = EvaluationRun(
+            experiment_code=experiment_code,
+            dataset_id=dataset_id,
+            session_id=session_id,
+            clip_id=clip_id,
+            training_job_id=training_job_id,
+            split_name=split_name,
+            clip_ref=clip_ref,
+            detector_model_id=detector_model_id,
+            tracker_model_id=tracker_model_id,
+            config_id=config_id,
+            executed_by=executed_by,
+            precision=precision,
+            recall=recall,
+            f1_score=f1_score,
+            map_50=map_50,
+            map_50_95=map_50_95,
+            mota=mota,
+            idf1=idf1,
+            id_switches=id_switches,
+            gt_tracks=gt_tracks,
+            id_switch_rate=id_switch_rate,
+            avg_fps=avg_fps,
+            latency_ms=latency_ms,
+            latency_p50_ms=latency_p50_ms,
+            latency_p95_ms=latency_p95_ms,
+            latency_p99_ms=latency_p99_ms,
+            eval_params_json=eval_params_json,
+            size_bucket_metrics_json=size_bucket_metrics_json,
+            per_condition_metrics_json=per_condition_metrics_json,
+            confusion_matrix_json=confusion_matrix_json,
+            config_hash=config_hash,
+        )
+        self.session.add(ev)
+        self.session.flush()
+        return ev
+
+    def list_experiment_runs(
+        self,
+        *,
+        experiment_code: str | None = None,
+        dataset_id: int | None = None,
+    ) -> list[EvaluationRun]:
+        """List stored EvaluationRun benchmarks sorted newest-first."""
+        stmt = select(EvaluationRun)
+        if experiment_code is not None:
+            stmt = stmt.where(EvaluationRun.experiment_code == experiment_code)
+        if dataset_id is not None:
+            stmt = stmt.where(EvaluationRun.dataset_id == dataset_id)
+        stmt = stmt.order_by(EvaluationRun.run_at.desc(), EvaluationRun.run_id.desc())
+        return list(self.session.scalars(stmt).all())
 

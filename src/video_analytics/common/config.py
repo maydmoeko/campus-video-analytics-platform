@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +140,20 @@ class PromotionGateConfig:
     min_map50: float = 0.50
     min_counting_accuracy_pct: float = 85.0
     min_live_fps: float = 5.0
+    min_mota: float = 50.0
+    min_idf1: float = 70.0
+    max_id_switch_rate: float = 10.0
+
+
+@dataclass(frozen=True)
+class AnnotationCvatConfig:
+    """CPU-only CVAT bridge & anti-leakage parameters (`[REQ-MLC-02]`, `[REQ-MLC-03]`)."""
+
+    test_skip_prelabel: bool = True
+    sahi_tile_size: int = 640
+    sahi_overlap: float = 0.2
+    dhash_threshold: int = 4
+    cvat_url: str = "http://127.0.0.1:8080"
 
 
 @dataclass(frozen=True)
@@ -150,6 +164,7 @@ class LifecycleConfig:
     fps_profile: FPSProfileConfig
     photometric: PhotometricConfig
     promotion_gates: PromotionGateConfig
+    annotation_cvat: AnnotationCvatConfig = field(default_factory=AnnotationCvatConfig)
 
 
 def _repo_root() -> Path:
@@ -451,6 +466,7 @@ def load_lifecycle_config(path: str | Path | None = None) -> LifecycleConfig:
             poly_pts.append((float(pt[0]), float(pt[1])))
 
     pg_raw = raw_lc.get("promotion_gates") or {}
+    cv_raw = raw_lc.get("annotation_cvat") or {}
     return LifecycleConfig(
         model_routing=ModelRoutingConfig(
             pre_annotation_model=pre_ann,
@@ -478,6 +494,16 @@ def load_lifecycle_config(path: str | Path | None = None) -> LifecycleConfig:
             min_map50=float(pg_raw.get("min_map50", 0.50)),
             min_counting_accuracy_pct=float(pg_raw.get("min_counting_accuracy_pct", 85.0)),
             min_live_fps=float(pg_raw.get("min_live_fps", 5.0)),
+            min_mota=float(pg_raw.get("min_mota", 50.0)),
+            min_idf1=float(pg_raw.get("min_idf1", 70.0)),
+            max_id_switch_rate=float(pg_raw.get("max_id_switch_rate", 10.0)),
+        ),
+        annotation_cvat=AnnotationCvatConfig(
+            test_skip_prelabel=bool(cv_raw.get("test_skip_prelabel", True)),
+            sahi_tile_size=max(320, int(cv_raw.get("sahi_tile_size", 640))),
+            sahi_overlap=float(cv_raw.get("sahi_overlap", 0.2)),
+            dhash_threshold=max(0, int(cv_raw.get("dhash_threshold", 4))),
+            cvat_url=str(cv_raw.get("cvat_url", "http://127.0.0.1:8080")),
         ),
     )
 
@@ -534,6 +560,16 @@ def save_lifecycle_config(cfg: LifecycleConfig, path: str | Path | None = None) 
                     cfg.promotion_gates.min_counting_accuracy_pct
                 ),
                 "min_live_fps": float(cfg.promotion_gates.min_live_fps),
+                "min_mota": float(cfg.promotion_gates.min_mota),
+                "min_idf1": float(cfg.promotion_gates.min_idf1),
+                "max_id_switch_rate": float(cfg.promotion_gates.max_id_switch_rate),
+            },
+            "annotation_cvat": {
+                "test_skip_prelabel": bool(cfg.annotation_cvat.test_skip_prelabel),
+                "sahi_tile_size": int(cfg.annotation_cvat.sahi_tile_size),
+                "sahi_overlap": float(cfg.annotation_cvat.sahi_overlap),
+                "dhash_threshold": int(cfg.annotation_cvat.dhash_threshold),
+                "cvat_url": str(cfg.annotation_cvat.cvat_url),
             },
         }
     }

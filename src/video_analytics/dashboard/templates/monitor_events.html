@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Events · UCSY Campus Video Analytics{% endblock %}
+
+{% block content %}
+<div class="cva-page-header align-items-center">
+  <div class="d-flex align-items-center gap-2">
+    <span class="cva-pastel-icon cva-icon-sky">{{ icon('eye', 18) }}</span>
+    <h1 class="cva-page-title m-0">Crossing Events</h1>
+    <span class="cva-soft-badge cva-icon-mint">{{ stats.camera_name }}</span>
+  </div>
+  <div class="d-flex gap-2">
+    <a href="{{ url_for('api.api_export_csv') }}" class="cva-btn-charcoal" title="Export Events CSV">
+      {{ icon('download', 15) }} <span>CSV</span>
+    </a>
+  </div>
+</div>
+
+<div class="cva-card">
+  <div class="cva-card-header d-flex justify-content-between align-items-center">
+    <span class="d-inline-flex align-items-center gap-2">{{ icon('layers', 15) }} <span>Recent Gate Crossings</span></span>
+    <span class="cva-soft-badge cva-icon-lavender">{{ stats.recent_events|length }}</span>
+  </div>
+  <div class="table-responsive px-3 py-2">
+    <table class="table table-sm align-middle mb-0">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Time (UTC)</th>
+          <th>Camera</th>
+          <th>Class</th>
+          <th>Direction</th>
+          <th>Line</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ev in stats.recent_events %}
+        <tr>
+          <td>#{{ ev.event_id }}</td>
+          <td class="cva-muted small">{{ ev.event_timestamp }}</td>
+          <td>{{ ev.camera_name }}</td>
+          <td class="text-capitalize fw-semibold">{{ ev.class_name }}</td>
+          <td>
+            {% if ev.direction == 'IN' %}
+              <span class="cva-soft-badge cva-icon-mint">↓ IN</span>
+            {% else %}
+              <span class="cva-soft-badge cva-icon-peach">↑ OUT</span>
+            {% endif %}
+          </td>
+          <td class="cva-muted">{{ ev.line_name }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="text-center cva-muted py-3">—</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+

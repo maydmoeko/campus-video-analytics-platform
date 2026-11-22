@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Videos &amp; Frames · UCSY Campus Video Analytics{% endblock %}
+
+{% block content %}
+<div class="cva-page-header align-items-center">
+  <div class="d-flex align-items-center gap-2">
+    <span class="cva-pastel-icon cva-icon-sky">{{ icon('video', 18) }}</span>
+    <h1 class="cva-page-title m-0">Videos &amp; Frames</h1>
+  </div>
+  <div class="d-flex flex-wrap gap-2">
+    <a href="{{ url_for('views.vault_view') }}" class="cva-btn-ghost">{{ icon('vault', 15) }} <span>Vault</span></a>
+    <a href="{{ url_for('views.annotate_studio_view') }}" class="cva-btn-charcoal">{{ icon('annotate', 15) }} <span>Annotate</span></a>
+  </div>
+</div>
+
+<div class="row g-4">
+  <div class="col-lg-4">
+    <div class="cva-card">
+      <div class="cva-card-header d-flex align-items-center gap-2">
+        {{ icon('upload', 15) }} <span>Register Session</span>
+      </div>
+      <div class="p-3">
+        <form id="registerSessionForm">
+          <div class="mb-2">
+            <label for="sessionCodeInput" class="form-label small fw-semibold mb-1">Session Code</label>
+            <input id="sessionCodeInput" class="form-control form-control-sm" placeholder="2026-11-15_am" required>
+          </div>
+          <div class="mb-2">
+            <label for="sessionClipInput" class="form-label small fw-semibold mb-1">Clip Path</label>
+            <input id="sessionClipInput" list="sessionClipList" class="form-control form-control-sm"
+                   value="{{ available_clips[0] if available_clips else '' }}" placeholder="data/raw/...">
+            <datalist id="sessionClipList">
+              {% for clip in available_clips %}<option value="{{ clip }}"></option>{% endfor %}
+            </datalist>
+          </div>
+          <div class="row g-2 mb-3">
+            <div class="col-6">
+              <label for="sessionBlockInput" class="form-label small fw-semibold mb-1">Time Block</label>
+              <input id="sessionBlockInput" class="form-control form-control-sm" placeholder="morning">
+            </div>
+            <div class="col-6">
+              <label for="sessionCondInput" class="form-label small fw-semibold mb-1">Condition</label>
+              <input id="sessionCondInput" class="form-control form-control-sm" value="day">
+            </div>
+          </div>
+          <button type="submit" class="cva-btn-charcoal w-100 justify-content-center">{{ icon('save', 14) }} <span>Register</span></button>
+        </form>
+        <div id="sessionFeedback" class="small cva-muted mt-2"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-8">
+    <div class="cva-card">
+      <div class="cva-card-header d-flex justify-content-between align-items-center">
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('video', 15) }} <span>Recording Sessions</span></span>
+        <span class="cva-soft-badge cva-icon-lavender">{{ sessions|length }}</span>
+      </div>
+      <div class="table-responsive px-3 py-2">
+        <table class="table table-sm align-middle mb-0">
+          <thead>
+            <tr><th>#</th><th>Session</th><th>Time Block</th><th>Cond</th><th>Clips</th><th>FPS</th></tr>
+          </thead>
+          <tbody>
+            {% for s in sessions %}
+            <tr>
+              <td>#{{ s.session_id }}</td>
+              <td class="fw-semibold"><code>{{ s.session_code }}</code></td>
+              <td>{{ s.time_block or "—" }}</td>
+              <td><span class="cva-soft-badge cva-icon-sky">{{ s.condition_tag or "—" }}</span></td>
+              <td>{{ s.clips|length }}</td>
+              <td>{{ s.fps or "—" }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="6" class="text-center cva-muted py-3">—</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
