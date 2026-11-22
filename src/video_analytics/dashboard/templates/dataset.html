@@ -266,6 +266,60 @@
   </div>
 </div>
 
+<div class="cva-card mb-4" id="db-datasets-card">
+  <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <span class="d-inline-flex align-items-center gap-2">{{ icon('split', 15) }} <span>Dataset Versions &amp; Freeze Gate</span></span>
+    <form id="createDatasetForm" class="d-flex flex-wrap align-items-center gap-2">
+      <input id="dsNameInput" class="form-control form-control-sm" style="width: 110px;" value="campus6" required title="Dataset name">
+      <input id="dsVersionInput" class="form-control form-control-sm" style="width: 110px;" placeholder="v1.1" required title="Dataset version">
+      <button type="submit" class="cva-btn-charcoal py-1 px-2" title="Create mutable draft Dataset">+ Draft</button>
+    </form>
+  </div>
+  <div class="px-3 pt-2"><div id="datasetActionFeedback" class="small cva-muted"></div></div>
+  <div class="table-responsive px-3 py-2">
+    <table class="table table-sm align-middle mb-0">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Dataset</th>
+          <th>Status</th>
+          <th>Splits (T / V / E)</th>
+          <th>Manifest SHA-256</th>
+          <th class="text-end">Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for d in datasets %}
+        <tr>
+          <td>#{{ d.dataset_id }}</td>
+          <td class="fw-semibold"><code>{{ d.name }}:{{ d.version }}</code></td>
+          <td>
+            <span class="cva-soft-badge {% if d.status == 'frozen' %}cva-icon-sky{% else %}cva-icon-mint{% endif %}">
+              {{ d.status }}
+            </span>
+          </td>
+          <td>{{ d.split_counts.train }} / {{ d.split_counts.val }} / {{ d.split_counts.test }}</td>
+          <td class="cva-muted small"><code>{{ d.manifest_sha256[:12] if d.manifest_sha256 else "—" }}</code></td>
+          <td class="text-end">
+            {% if d.status != 'frozen' %}
+            <button type="button" class="cva-btn-charcoal py-0 px-2 js-freeze-dataset" data-dataset-id="{{ d.dataset_id }}">
+              {{ icon('shield', 12) }} <span>Freeze</span>
+            </button>
+            {% else %}
+            <span class="cva-muted small">Locked</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="6" class="text-center cva-muted py-3">—</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
 <div class="cva-card" id="version-registry">
   <div class="cva-card-header d-flex justify-content-between align-items-center">
     <span class="d-inline-flex align-items-center gap-2">{{ icon('vault', 15) }} <span>Versions</span></span>

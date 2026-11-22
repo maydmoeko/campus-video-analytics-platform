@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from flask import Blueprint, Response, current_app, jsonify, request, send_file
+from flask import Blueprint, Response, current_app, g, jsonify, request, send_file
 
 from video_analytics.common.config import ConfigValidationError
 from video_analytics.dashboard.auth import login_required, roles_required
+from video_analytics.evaluation.thesis_export import (
+    export_experiments_csv,
+    export_experiments_latex,
+)
 from video_analytics.storage.repository import AnalyticsRepository
 from video_analytics.storage.session import session_scope
 
@@ -61,9 +65,9 @@ def api_events() -> Response:
 
 
 @api_bp.get("/api/dataset/profile")
-@login_required
+@roles_required("Admin")
 def api_dataset_profile() -> Response:
-    """Return Dataset Studio 6-Point Health Check + 8-Menu Reference JSON (`[REQ-CVA-15]`)."""
+    """Return Dataset Studio 6-Point Health Check + 8-Menu Reference JSON (`Admin` only)."""
     runtime = current_app.extensions["dashboard_runtime"]
     return jsonify(runtime.load_dataset_studio_context())
 
@@ -114,9 +118,9 @@ def api_pipeline_stop() -> Response:
 
 
 @api_bp.post("/api/settings")
-@roles_required("Admin", "Operator")
+@roles_required("Admin")
 def api_update_settings() -> tuple[Response, int] | Response:
-    """Update FP32 detector thresholds and virtual counting line configuration (`Operator` / `Admin`)."""
+    """Update FP32 detector thresholds and virtual counting line configuration (`Admin` only)."""
     runtime = current_app.extensions["dashboard_runtime"]
     payload = request.get_json(silent=True) or {}
     try:
@@ -127,6 +131,7 @@ def api_update_settings() -> tuple[Response, int] | Response:
 
 
 @api_bp.post("/api/train")
+@api_bp.post("/api/training/jobs")
 @roles_required("Admin")
 def api_trigger_train() -> tuple[Response, int]:
     """Trigger GTX 1080 FP32 (`amp=False`) model training (`Admin` only; `409` if GPU busy)."""
@@ -135,8 +140,22 @@ def api_trigger_train() -> tuple[Response, int]:
 
     scale = str(payload.get("scale", "yolov8s")).strip()
     epochs = int(payload.get("epochs", 50))
+    imgsz = int(payload.get("imgsz", 640))
     batch = int(payload.get("batch", 8))
+    seed = int(payload.get("seed", 42))
+    rect = bool(payload.get("rect", True))
     profile = str(payload.get("profile", "campus_lighting")).strip()
+    dataset_id = (
+        int(payload["dataset_id"])
+        if payload.get("dataset_id") not in (None, "")
+        else None
+    )
+    base_model_id = (
+        int(payload["base_model_id"])
+        if payload.get("base_model_id") not in (None, "")
+        else None
+    )
+    created_by = int(g.current_user.user_id) if getattr(g, "current_user", None) else None
     dry_run = bool(payload.get("dry_run", False))
     synchronous = bool(payload.get("synchronous", False))
 
@@ -144,8 +163,14 @@ def api_trigger_train() -> tuple[Response, int]:
         acquired, info = runtime.trigger_training(
             scale=scale,
             epochs=epochs,
+            imgsz=imgsz,
             batch=batch,
+            seed=seed,
+            rect=rect,
             profile=profile,
+            dataset_id=dataset_id,
+            base_model_id=base_model_id,
+            created_by=created_by,
             dry_run=dry_run,
             synchronous=synchronous,
         )
@@ -153,7 +178,8 @@ def api_trigger_train() -> tuple[Response, int]:
         return jsonify({"error": str(exc)}), 400
 
     if not acquired:
-        return jsonify(info), 409
+        code = 409 if info.get("status") == "busy" else 400
+        return jsonify(info), code
     return jsonify(info), (200 if synchronous else 202)
 
 
@@ -240,24 +266,21 @@ def api_annotate_auto_label() -> tuple[Response, int] | Response:
 
 @api_bp.post("/api/annotate/save")
 @roles_required("Admin")
-def api_annotate_save() -> tuple[Response, int] | Response:
-    """Save normalized YOLO `.txt` boxes, lighting/glare tags, or hard-negative status (`Admin` only)."""
-    runtime = current_app.extensions["dashboard_runtime"]
-    payload = request.get_json(silent=True) or {}
-    boxes = payload.get("boxes")
-    if not isinstance(boxes, list):
-        return jsonify({"error": "'boxes' must be a list."}), 400
-    try:
-        res = runtime.annotator.save_frame_annotations(
-            str(payload.get("image_name") or ""),
-            boxes=boxes,
-            condition=str(payload.get("condition") or "day"),
-            is_hard_negative=bool(payload.get("is_hard_negative", False)),
-        )
-    except (ConfigValidationError, FileNotFoundError, ValueError, KeyError, TypeError) as exc:
-        return jsonify({"error": str(exc)}), 400
-    runtime.vault.invalidate_cache()
-    return jsonify(res), 200
+def api_annotate_save() -> tuple[Response, int]:
+    """Interactive browser box-drawing save is retired per ADR-0003 (`410 Gone`; use CVAT ZIP import)."""
+    return (
+        jsonify(
+            {
+                "error": (
+                    "Interactive in-app box-drawing editor retired per ADR-0003. "
+                    "Export task bundle to local CVAT and upload reviewed YOLO .zip via "
+                    "/api/annotation-tasks/<task_id>/import-cvat."
+                ),
+                "cvat_required": True,
+            }
+        ),
+        410,
+    )
 
 
 @api_bp.post("/api/annotate/finalize")
@@ -373,6 +396,7 @@ def api_post_model_routing() -> tuple[Response, int] | Response:
 
 
 @api_bp.post("/api/evaluate/run")
+@api_bp.post("/api/evaluations/run")
 @roles_required("Admin")
 def api_run_testing_gates() -> tuple[Response, int] | Response:
     """Execute the 4-Gate Testing Suite (`T1..T4`) for a candidate detector (`Admin` only)."""
@@ -395,4 +419,302 @@ def api_run_testing_gates() -> tuple[Response, int] | Response:
     finally:
         runtime.training_lock.release()
     return jsonify(report), 200
+
+
+# ------------------------------------------------------------------
+# SPEC-005 Domain 2: Sessions, Datasets & CVAT Bridge APIs (Admin only)
+# ------------------------------------------------------------------
+@api_bp.get("/api/data/sessions")
+@roles_required("Admin")
+def api_list_data_sessions() -> Response:
+    """List Domain 2 `VideoSession` + `VideoClip` inventory (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return jsonify({"sessions": runtime.list_video_sessions_and_clips()})
+
+
+@api_bp.post("/api/data/sessions")
+@roles_required("Admin")
+def api_register_data_session() -> tuple[Response, int]:
+    """Register a `VideoSession` and optional OpenCV-probed `VideoClip` (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    payload = request.get_json(silent=True) or {}
+    try:
+        res = runtime.register_video_session_and_clip(payload)
+    except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res), 201
+
+
+@api_bp.get("/api/datasets")
+@roles_required("Admin")
+def api_list_datasets() -> Response:
+    """List all Domain 2 `Dataset` versions (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return jsonify({"datasets": runtime.list_datasets()})
+
+
+@api_bp.post("/api/datasets")
+@roles_required("Admin")
+def api_create_dataset() -> tuple[Response, int]:
+    """Create a mutable `draft` `Dataset` version (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    payload = request.get_json(silent=True) or {}
+    created_by = int(g.current_user.user_id) if getattr(g, "current_user", None) else None
+    try:
+        res = runtime.create_dataset_version(payload, created_by=created_by)
+    except (ConfigValidationError, ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res), 201
+
+
+@api_bp.post("/api/datasets/<int:dataset_id>/split")
+@roles_required("Admin")
+def api_split_dataset(dataset_id: int) -> tuple[Response, int]:
+    """Assign leakage-free session splits (`train`/`val`/`test`) to a draft Dataset (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    payload = request.get_json(silent=True) or {}
+    try:
+        res = runtime.assign_dataset_splits(dataset_id, payload)
+    except (ConfigValidationError, ValueError, KeyError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res), 200
+
+
+@api_bp.post("/api/datasets/<int:dataset_id>/freeze")
+@roles_required("Admin")
+def api_freeze_dataset(dataset_id: int) -> tuple[Response, int]:
+    """Validate anti-leakage + dHash <= 4 and freeze Dataset into immutable snapshot (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    payload = request.get_json(silent=True) or {}
+    try:
+        res = runtime.freeze_dataset_record(dataset_id, payload)
+    except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res), 200
+
+
+@api_bp.get("/api/annotation-tasks")
+@roles_required("Admin")
+def api_list_annotation_tasks() -> Response:
+    """List Domain 2 CVAT `AnnotationTask` records and QA telemetry (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return jsonify(
+        {
+            "tasks": runtime.list_annotation_tasks(),
+            "cvat_base_url": runtime.lifecycle_config.annotation_cvat.cvat_url,
+            "cvat_enabled": bool(runtime.lifecycle_config.annotation_cvat.cvat_url),
+        }
+    )
+
+
+@api_bp.post("/api/annotation-tasks")
+@roles_required("Admin")
+def api_create_annotation_task() -> tuple[Response, int]:
+    """Create a Domain 2 `AnnotationTask` (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    payload = request.get_json(silent=True) or {}
+    try:
+        res = runtime.create_annotation_task_record(payload)
+    except (ConfigValidationError, ValueError, KeyError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res), 201
+
+
+@api_bp.post("/api/annotation-tasks/<int:task_id>/prelabel")
+@roles_required("Admin")
+def api_prelabel_annotation_task(task_id: int) -> tuple[Response, int]:
+    """Run offline COCO/SAHI pre-labeling on `task_id` (`test` blocked, `Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    payload = request.get_json(silent=True) or {}
+    try:
+        res = runtime.prelabel_annotation_task(task_id, payload)
+    except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res), 200
+
+
+@api_bp.get("/api/annotation-tasks/<int:task_id>/export-cvat")
+@roles_required("Admin")
+def api_export_annotation_task_cvat(task_id: int) -> tuple[Response, int] | Response:
+    """Download Ultralytics YOLO 1.0 ZIP bundle for local CVAT upload (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    images_param = (request.args.get("images") or "").strip()
+    images = [s.strip() for s in images_param.split(",") if s.strip()] if images_param else None
+    try:
+        zip_path = runtime.export_annotation_task_cvat_zip(task_id, images=images)
+    except (ConfigValidationError, FileNotFoundError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return send_file(zip_path, as_attachment=True, download_name=zip_path.name)
+
+
+@api_bp.post("/api/annotation-tasks/<int:task_id>/import-cvat")
+@roles_required("Admin")
+def api_import_annotation_task_cvat(task_id: int) -> tuple[Response, int]:
+    """Import reviewed CVAT YOLO ZIP through 4 validation gates + Hungarian QA (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    up_file = request.files.get("file") or request.files.get("zip")
+    zip_bytes = up_file.read() if up_file is not None else None
+    payload = request.get_json(silent=True) or {}
+    zip_rel = str(payload.get("zip_path") or "").strip() or None
+    try:
+        res = runtime.import_annotation_task_cvat_zip(
+            task_id, zip_bytes=zip_bytes, zip_rel_path=zip_rel
+        )
+    except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res), 200
+
+
+# ------------------------------------------------------------------
+# SPEC-005 Domain 3: Training Jobs & Model Registry APIs (Admin only)
+# ------------------------------------------------------------------
+@api_bp.get("/api/training/jobs")
+@roles_required("Admin")
+def api_list_training_jobs() -> Response:
+    """List isolated Domain 3 `TrainingJob` records (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return jsonify({"jobs": runtime.list_training_jobs()})
+
+
+@api_bp.get("/api/training/jobs/<int:job_id>/curves")
+@roles_required("Admin")
+def api_training_job_curves(job_id: int) -> tuple[Response, int]:
+    """Return Ultralytics `results.csv` loss & mAP curves for `job_id` (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    try:
+        curves = runtime.get_training_curves(job_id)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return jsonify(curves), 200
+
+
+@api_bp.get("/api/models/versions")
+@roles_required("Admin")
+def api_list_model_versions() -> Response:
+    """List registered `ModelVersion` checkpoints with SHA-256 & dataset provenance (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return jsonify({"models": runtime.list_model_versions()})
+
+
+# ------------------------------------------------------------------
+# SPEC-005 Group 4 & 5: Pipeline (`Operator`/`Admin`) & Experiments (`Operator` read / `Admin`)
+# ------------------------------------------------------------------
+@api_bp.get("/api/pipeline/runs")
+@roles_required("Admin", "Operator")
+def api_list_pipeline_runs() -> Response:
+    """List recent live/offline `PipelineRun` records (`Operator` / `Admin`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return jsonify({"runs": runtime.list_pipeline_runs()})
+
+
+@api_bp.route("/api/pipeline/lines", methods=["POST", "PUT"])
+@roles_required("Admin", "Operator")
+def api_update_pipeline_lines() -> tuple[Response, int]:
+    """Update virtual gate counting line coordinates & IN direction (`Operator` / `Admin`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    payload = request.get_json(silent=True) or {}
+    try:
+        res = runtime.update_counting_lines(payload)
+    except (ConfigValidationError, ValueError, KeyError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res), 200
+
+
+@api_bp.get("/api/experiments")
+@api_bp.get("/api/experiments/summary")
+@roles_required("Admin", "Operator")
+def api_list_experiments() -> Response:
+    """Return DB-backed E1-E4 experiment benchmarks (`Operator` read-only / `Admin`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    exp_code = (request.args.get("experiment") or "").strip() or None
+    rows = runtime.list_experiments_summary(experiment_code=exp_code)
+    return jsonify({"experiments": rows})
+
+
+@api_bp.get("/api/experiments/export.csv")
+@roles_required("Admin", "Operator")
+def api_experiments_export_csv() -> Response:
+    """Export E1-E4 experiment benchmarks as RFC 4180 CSV (`Operator` / `Admin`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    exp_code = (request.args.get("experiment") or "").strip() or None
+    rows = runtime.list_experiments_summary(experiment_code=exp_code)
+    return Response(
+        export_experiments_csv(rows),
+        mimetype="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="thesis_experiments_e1_e4.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@api_bp.get("/api/experiments/export.tex")
+@roles_required("Admin", "Operator")
+def api_experiments_export_latex() -> Response:
+    """Export E1-E4 experiment benchmarks as booktabs LaTeX table (`Operator` / `Admin`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    exp_code = (request.args.get("experiment") or "").strip() or None
+    rows = runtime.list_experiments_summary(experiment_code=exp_code)
+    return Response(
+        export_experiments_latex(rows),
+        mimetype="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="thesis_experiments_e1_e4.tex"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@api_bp.get("/api/experiments/export")
+@roles_required("Admin", "Operator")
+def api_experiments_export_dispatch() -> Response:
+    """Export E1-E4 experiment benchmarks via `?format=csv|tex` (`Operator` / `Admin`)."""
+    fmt = (request.args.get("format") or "csv").strip().lower()
+    if fmt in {"tex", "latex"}:
+        return api_experiments_export_latex()
+    return api_experiments_export_csv()
+
+
+# ------------------------------------------------------------------
+# SPEC-005 Group 6: Admin Users & System Health (`Admin` only)
+# ------------------------------------------------------------------
+@api_bp.get("/api/admin/users")
+@roles_required("Admin")
+def api_admin_list_users() -> Response:
+    """List RBAC users, lockouts, and login telemetry (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return jsonify(runtime.list_users_and_roles())
+
+
+@api_bp.post("/api/admin/users")
+@roles_required("Admin")
+def api_admin_create_user() -> tuple[Response, int]:
+    """Create or update an RBAC user account (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    payload = request.get_json(silent=True) or {}
+    try:
+        res = runtime.create_rbac_user(payload)
+    except (ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res), 201
+
+
+@api_bp.post("/api/admin/users/<int:user_id>/unlock")
+@roles_required("Admin")
+def api_admin_unlock_user(user_id: int) -> tuple[Response, int]:
+    """Clear HTTP 429 lockout on `user_id` (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    try:
+        res = runtime.unlock_user_account(user_id)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return jsonify(res), 200
+
+
+@api_bp.get("/api/admin/health")
+@roles_required("Admin")
+def api_admin_health() -> Response:
+    """Return GPU, DB, CVAT, and disk health telemetry (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return jsonify(runtime.get_system_health())
 

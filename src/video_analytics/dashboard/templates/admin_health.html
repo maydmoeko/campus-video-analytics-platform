@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}System Health · UCSY Campus Video Analytics{% endblock %}
+
+{% block content %}
+<div class="cva-page-header align-items-center">
+  <div class="d-flex align-items-center gap-2">
+    <span class="cva-pastel-icon cva-icon-mint">{{ icon('check', 18) }}</span>
+    <h1 class="cva-page-title m-0">System Health</h1>
+  </div>
+</div>
+
+<div class="row g-3">
+  <div class="col-md-4">
+    <div class="cva-card p-3">
+      <div class="small cva-muted">GPU / Precision</div>
+      <div class="fw-semibold">{{ health.gpu_target }}</div>
+      <span class="cva-soft-badge cva-icon-sky mt-1">{{ health.precision_mode }}</span>
+    </div>
+  </div>
+  <div class="col-md-4">
+    <div class="cva-card p-3">
+      <div class="small cva-muted">Database &amp; Storage</div>
+      <div class="fw-semibold">{{ health.db_dialect|upper }} · {{ health.disk_free_gb }} / {{ health.disk_total_gb }} GB free</div>
+    </div>
+  </div>
+  <div class="col-md-4">
+    <div class="cva-card p-3">
+      <div class="small cva-muted">CVAT Sidecar</div>
+      <div class="fw-semibold">{{ health.cvat.base_url }}</div>
+      <span class="cva-soft-badge cva-icon-mint mt-1">{{ "ENABLED" if health.cvat.enabled else "DISABLED" }}</span>
+    </div>
+  </div>
+  <div class="col-md-6">
+    <div class="cva-card p-3">
+      <div class="small cva-muted">Active Training Job</div>
+      {% if health.active_training_job %}
+      <div class="fw-semibold">Job #{{ health.active_training_job.job_id }} · PID {{ health.active_training_job.pid or "—" }}</div>
+      <div class="small cva-muted">{{ health.active_training_job.run_dir }}</div>
+      {% else %}
+      <div class="fw-semibold">Idle</div>
+      <div class="small cva-muted">No active GPU training subprocess running</div>
+      {% endif %}
+    </div>
+  </div>
+  <div class="col-md-6">
+    <div class="cva-card p-3">
+      <div class="small cva-muted">Pipeline Stream Worker</div>
+      <div class="fw-semibold">{{ "RUNNING" if health.stream_running else "IDLE" }}</div>
+      <div class="small cva-muted">SAHI Offline: {{ "ENABLED" if health.cvat.use_sahi else "DISABLED" }} · Test Pre-Label Skip: {{ "ON" if health.cvat.test_skip_prelabel else "OFF" }}</div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+

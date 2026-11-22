@@ -72,6 +72,14 @@ def __getattr__(name: str):
         from video_analytics.evaluation.gate_runner import GateEvaluationRunner
 
         return GateEvaluationRunner
+    if name in {
+        "export_experiments_csv",
+        "export_experiments_latex",
+        "summarize_experiment_runs",
+    }:
+        from video_analytics.evaluation import thesis_export
+
+        return getattr(thesis_export, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -82,4 +90,7 @@ __all__ = [
     "compute_id_switch_rate",
     "compute_idf1",
     "compute_mota",
+    "export_experiments_csv",
+    "export_experiments_latex",
+    "summarize_experiment_runs",
 ]

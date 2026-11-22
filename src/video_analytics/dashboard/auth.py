@@ -14,6 +14,7 @@ import os
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 from flask import (
@@ -155,16 +156,22 @@ def bootstrap_users_from_env(db_session: Session) -> int:
     return created_or_updated
 
 
-def authenticate_credentials(
+MAX_FAILED_LOGIN_ATTEMPTS = 5
+LOCKOUT_DURATION_SECONDS = 900
+
+
+def authenticate_login_attempt(
     db_session: Session,
     *,
     username: str,
     password_plaintext: str,
-) -> AuthenticatedUser | None:
-    """Verify credentials against active `users` rows and record `last_login_at`."""
+    max_attempts: int = MAX_FAILED_LOGIN_ATTEMPTS,
+    lockout_seconds: int = LOCKOUT_DURATION_SECONDS,
+) -> tuple[AuthenticatedUser | None, int | None]:
+    """Verify credentials with persistent brute-force lockout and `last_login_at` audit."""
     clean_user = username.strip()
     if not clean_user or not password_plaintext:
-        return None
+        return None, None
 
     stmt = (
         select(User, Role.role_name)
@@ -177,20 +184,55 @@ def authenticate_credentials(
     )
     row = db_session.execute(stmt).first()
     if row is None:
-        return None
+        return None, None
 
     user_obj, role_name = row
-    if not check_password_hash(user_obj.password_hash, password_plaintext):
-        return None
+    now = utcnow()
+    if user_obj.locked_until is not None:
+        remaining = int((user_obj.locked_until - now).total_seconds())
+        if remaining > 0:
+            return None, max(1, remaining)
+        user_obj.failed_login_attempts = 0
+        user_obj.locked_until = None
 
-    user_obj.last_login_at = utcnow()
+    if not check_password_hash(user_obj.password_hash, password_plaintext):
+        attempts = int(user_obj.failed_login_attempts or 0) + 1
+        user_obj.failed_login_attempts = attempts
+        retry_after: int | None = None
+        if attempts >= max_attempts:
+            user_obj.locked_until = now + timedelta(seconds=lockout_seconds)
+            retry_after = int(lockout_seconds)
+        db_session.flush()
+        return None, retry_after
+
+    user_obj.last_login_at = now
+    user_obj.failed_login_attempts = 0
+    user_obj.locked_until = None
     db_session.flush()
-    return AuthenticatedUser(
-        user_id=int(user_obj.user_id),
-        username=user_obj.username,
-        email=user_obj.email,
-        role_name=str(role_name),
+    return (
+        AuthenticatedUser(
+            user_id=int(user_obj.user_id),
+            username=user_obj.username,
+            email=user_obj.email,
+            role_name=str(role_name),
+        ),
+        None,
     )
+
+
+def authenticate_credentials(
+    db_session: Session,
+    *,
+    username: str,
+    password_plaintext: str,
+) -> AuthenticatedUser | None:
+    """Verify credentials against active `users` rows and record `last_login_at`."""
+    auth_user, _retry_after = authenticate_login_attempt(
+        db_session,
+        username=username,
+        password_plaintext=password_plaintext,
+    )
+    return auth_user
 
 
 def get_or_create_csrf_token() -> str:

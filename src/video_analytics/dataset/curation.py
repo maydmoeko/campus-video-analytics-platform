@@ -13,11 +13,13 @@ from __future__ import annotations
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import cv2
 import numpy as np
@@ -142,8 +144,20 @@ def _read_utf8_file(path_str: str) -> str:
         return fh.read()
 
 
-def extract_session_group(image_path: str) -> str:
-    """Extract leakage-free session/clip group key from a relative path or filename."""
+def extract_session_group(
+    image_path: str,
+    *,
+    time_block_map: Mapping[str, str] | None = None,
+) -> str:
+    """Extract leakage-free session/time-block group key from a path or filename."""
+    if time_block_map:
+        norm_rel = str(image_path).replace("\\", "/")
+        raw_stem = _fast_stem(image_path)
+        for key in (norm_rel, Path(norm_rel).name, raw_stem):
+            tb = time_block_map.get(key)
+            if tb:
+                return f"tb:{tb}"
+
     raw_stem = _fast_stem(image_path)
     stem = _RF_HASH_PATTERN.sub("", raw_stem) if ".rf." in raw_stem.lower() else raw_stem
     if stem.startswith("web_"):
@@ -151,6 +165,9 @@ def extract_session_group(image_path: str) -> str:
     match = _CLIP_GROUP_RE.match(stem)
     if match:
         return match.group("prefix")
+    c_match = re.match(r"^(c\d+)_f\d+$", stem)
+    if c_match:
+        return c_match.group(1)
     parts = stem.split("_f")
     return parts[0] if len(parts) > 1 else stem
 
@@ -188,14 +205,16 @@ def build_class_id_remap(names_spec: Sequence[str] | dict[Any, str]) -> dict[int
 def assign_leakage_free_splits(
     rel_image_paths: Sequence[str],
     ratios: tuple[float, float, float] = (0.64, 0.20, 0.16),
+    *,
+    time_block_map: Mapping[str, str] | None = None,
 ) -> dict[str, list[str]]:
-    """Partition images by session/batch group (`web_*` -> `train` only, zero clip crossover)."""
+    """Partition images by session/time_block (`web_*` -> `train` only, zero block crossover)."""
     train_ratio, val_ratio, _ = ratios
     groups: dict[str, list[str]] = defaultdict(list)
     web_imgs: list[str] = []
 
     for rel_p in sorted(set(rel_image_paths)):
-        grp = extract_session_group(rel_p)
+        grp = extract_session_group(rel_p, time_block_map=time_block_map)
         if grp == "web":
             web_imgs.append(rel_p)
         else:
@@ -830,3 +849,163 @@ def record_version_in_readme(
         out_lines = final_lines
 
     readme_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 256)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def validate_split_anti_leakage(
+    splits: Mapping[str, Sequence[str]],
+    *,
+    time_block_map: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
+    max_hamming: int = 4,
+    expected_resolution: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """Verify zero session/time_block crossover, `web_*` train-only, resolution match, and `dHash <= 4`."""
+    group_splits: dict[str, set[str]] = defaultdict(set)
+    hashes_by_split: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    mismatched_resolutions: list[dict[str, Any]] = []
+
+    for split_name in ("train", "val", "test"):
+        for raw_path in splits.get(split_name) or ():
+            rel = str(raw_path).replace("\\", "/").strip()
+            if not rel:
+                continue
+            grp = extract_session_group(rel, time_block_map=time_block_map)
+            if grp == "web" and split_name != "train":
+                raise ValueError(
+                    f"web_* supplement frame {rel!r} must reside strictly in 'train', found in {split_name!r}"
+                )
+            group_splits[grp].add(split_name)
+            if repo_root is not None:
+                abs_img = (Path(repo_root).resolve() / rel).resolve()
+                if abs_img.is_file():
+                    if expected_resolution is not None:
+                        img = cv2.imread(str(abs_img))
+                        if img is not None:
+                            h, w = img.shape[:2]
+                            if (w, h) != tuple(expected_resolution):
+                                mismatched_resolutions.append(
+                                    {"path": rel, "width": w, "height": h}
+                                )
+                    hv = compute_dhash64(abs_img)
+                    if hv is not None:
+                        hashes_by_split[split_name].append((rel, hv))
+
+    leaked_groups = {
+        grp: sorted(sp_set)
+        for grp, sp_set in group_splits.items()
+        if grp != "web" and len(sp_set) > 1
+    }
+    if leaked_groups:
+        raise ValueError(
+            f"Anti-leakage violation: session/time_block groups span multiple splits: {leaked_groups}"
+        )
+
+    if mismatched_resolutions:
+        raise ValueError(
+            f"Resolution consistency check failed against {expected_resolution}: "
+            f"{mismatched_resolutions[:5]}"
+        )
+
+    dup_pairs = (
+        find_cross_split_dhash_duplicates(hashes_by_split, max_hamming=max_hamming)
+        if hashes_by_split
+        else []
+    )
+    if dup_pairs:
+        raise ValueError(
+            f"Cross-split dHash near-duplicate leakage detected ({len(dup_pairs)} pairs <= {max_hamming} bits)"
+        )
+
+    return {
+        "leaked_groups": {},
+        "cross_split_dhash_pairs": [],
+        "mismatched_resolutions": [],
+    }
+
+
+def freeze_dataset_version(
+    dataset_dir: Path,
+    *,
+    repo_root: Path | None = None,
+    max_hamming: int = 4,
+    time_block_map: Mapping[str, str] | None = None,
+    expected_resolution: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """Validate anti-leakage (`time_block` + `dHash <= 4`) and freeze a deterministic `manifest_sha256`."""
+    ds_root = Path(dataset_dir).resolve()
+    root = (Path(repo_root) if repo_root is not None else ds_root.parents[2]).resolve()
+    splits_dir = ds_root / "splits"
+    labels_dir = ds_root / "labels"
+
+    split_entries: dict[str, list[str]] = {"train": [], "val": [], "test": []}
+    for sp_name in ("train", "val", "test"):
+        sp_file = splits_dir / f"{sp_name}.txt"
+        if sp_file.is_file():
+            split_entries[sp_name] = sorted(
+                ln.strip().replace("\\", "/")
+                for ln in sp_file.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            )
+
+    if not any(split_entries.values()):
+        raise ValueError(f"No split entries found under {splits_dir}")
+
+    validate_split_anti_leakage(
+        split_entries,
+        time_block_map=time_block_map,
+        repo_root=root,
+        max_hamming=max_hamming,
+        expected_resolution=expected_resolution,
+    )
+
+    data_yaml = ds_root / "data.yaml"
+    yaml_sha = _sha256_file(data_yaml) if data_yaml.is_file() else ""
+    manifest_rows: list[dict[str, Any]] = []
+    hasher = hashlib.sha256()
+    hasher.update(f"data.yaml:{yaml_sha}\n".encode("utf-8"))
+
+    for sp_name in ("train", "val", "test"):
+        for img_rel in split_entries[sp_name]:
+            img_abs = (root / img_rel).resolve()
+            if not img_abs.is_file():
+                raise FileNotFoundError(f"Split entry image missing: {img_rel}")
+            lbl_abs = labels_dir / f"{img_abs.stem}.txt"
+            lbl_rel = lbl_abs.relative_to(root).as_posix()
+            img_sha = _sha256_file(img_abs)
+            lbl_sha = _sha256_file(lbl_abs) if lbl_abs.is_file() else ""
+            manifest_rows.append(
+                {
+                    "split": sp_name,
+                    "image_path": img_rel,
+                    "label_path": lbl_rel,
+                    "image_sha256": img_sha,
+                    "label_sha256": lbl_sha,
+                }
+            )
+            hasher.update(
+                f"{sp_name}|{img_rel}|{img_sha}|{lbl_sha}\n".encode("utf-8")
+            )
+
+    manifest_sha256 = hasher.hexdigest()
+    payload = {
+        "manifest_sha256": manifest_sha256,
+        "dataset_dir": ds_root.relative_to(root).as_posix(),
+        "total_images": len(manifest_rows),
+        "splits": {k: len(v) for k, v in split_entries.items()},
+        "entries": manifest_rows,
+    }
+    (ds_root / "freeze_manifest.json").write_text(
+        json.dumps(payload, indent=2), encoding="utf-8"
+    )
+    return payload

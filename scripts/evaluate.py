@@ -22,6 +22,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from typing import Any
+
 import cv2
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -38,6 +40,9 @@ from video_analytics.evaluation import (  # noqa: E402
     compute_id_switch_rate,
     compute_idf1,
     compute_mota,
+    export_experiments_csv,
+    export_experiments_latex,
+    summarize_experiment_runs,
 )
 from video_analytics.storage.models import (  # noqa: E402
     CountValidation,
@@ -47,6 +52,7 @@ from video_analytics.storage.models import (  # noqa: E402
     HardwareConfig,
     ModelVersion,
 )
+from video_analytics.storage.repository import AnalyticsRepository  # noqa: E402
 from video_analytics.storage.session import (  # noqa: E402
     build_engine,
     build_session_factory,
@@ -136,13 +142,19 @@ def record_evaluation_run(
     detector_model_id: int,
     tracker_model_id: int | None = None,
     clip_ref: str | None = None,
+    clip_id: int | None = None,
     dataset_id: int | None = None,
+    split_name: str | None = None,
+    training_job_id: int | None = None,
     gpu_name: str = "NVIDIA GeForce GTX 1080 (8 GB, Pascal GP104)",
     precision: float | None = None,
     recall: float | None = None,
     f1_score: float | None = None,
     map_50: float | None = None,
     map_50_95: float | None = None,
+    ap_small: float | None = None,
+    ap_medium: float | None = None,
+    ap_large: float | None = None,
     mota: float | None = None,
     mota_fp: int | None = None,
     mota_fn: int | None = None,
@@ -154,14 +166,23 @@ def record_evaluation_run(
     idfn: int | None = None,
     avg_fps: float | None = None,
     latency_ms: float | None = None,
+    latency_p50_ms: float | None = None,
+    latency_p95_ms: float | None = None,
+    latency_p99_ms: float | None = None,
+    size_bucket_metrics_json: dict[str, Any] | None = None,
+    eval_params_json: dict[str, Any] | None = None,
+    per_condition_metrics_json: dict[str, Any] | None = None,
+    confusion_matrix_json: dict[str, Any] | None = None,
+    runtime_backend: str = "pytorch",
+    config_hash: str | None = None,
     class_metrics: Sequence[ClassMetricInput] = (),
     count_checks: Sequence[CountCheckInput] = (),
 ) -> EvaluationRun:
     """Compute derived Slide 31 metrics and insert Domain 3 evaluation rows."""
     if experiment_code not in VALID_EXPERIMENTS:
         raise ValueError(f"experiment_code must be in {sorted(VALID_EXPERIMENTS)}")
-    if dataset_id is None and not clip_ref:
-        raise ValueError("Provide at least one of dataset_id or relative clip_ref.")
+    if dataset_id is None and clip_id is None and not clip_ref:
+        raise ValueError("Provide at least one of dataset_id, clip_id, or relative clip_ref.")
 
     resolved_mota = mota
     if (
@@ -189,27 +210,32 @@ def record_evaluation_run(
         resolved_idf1 = compute_idf1(idtp, idfp, idfn)
 
     os_label = f"{platform.system()} {platform.release()}".strip()
-    hw = session.scalar(
-        select(HardwareConfig).where(
-            HardwareConfig.gpu == gpu_name,
-            HardwareConfig.opencv_version == cv2.__version__,
-        )
+    hw = AnalyticsRepository(session).get_or_create_hardware_config(
+        gpu=gpu_name,
+        os=os_label,
+        opencv_version=cv2.__version__,
     )
-    if hw is None:
-        hw = HardwareConfig(
-            gpu=gpu_name,
-            os=os_label,
-            opencv_version=cv2.__version__,
-        )
-        session.add(hw)
-        session.flush()
+
+    merged_size_buckets: dict[str, Any] = dict(size_bucket_metrics_json or {})
+    if ap_small is not None:
+        merged_size_buckets["ap_small"] = ap_small
+    if ap_medium is not None:
+        merged_size_buckets["ap_medium"] = ap_medium
+    if ap_large is not None:
+        merged_size_buckets["ap_large"] = ap_large
+
+    merged_eval_params: dict[str, Any] = dict(eval_params_json or {})
+    merged_eval_params.setdefault("runtime_backend", runtime_backend)
 
     ev_run = EvaluationRun(
         experiment_code=experiment_code,
         dataset_id=dataset_id,
+        split_name=split_name,
+        clip_id=clip_id,
         clip_ref=clip_ref,
         detector_model_id=detector_model_id,
         tracker_model_id=tracker_model_id,
+        training_job_id=training_job_id,
         config_id=hw.config_id,
         precision=precision,
         recall=recall,
@@ -223,6 +249,14 @@ def record_evaluation_run(
         id_switch_rate=resolved_idsw_rate,
         avg_fps=avg_fps,
         latency_ms=latency_ms,
+        latency_p50_ms=latency_p50_ms,
+        latency_p95_ms=latency_p95_ms,
+        latency_p99_ms=latency_p99_ms,
+        size_bucket_metrics_json=merged_size_buckets or None,
+        eval_params_json=merged_eval_params,
+        per_condition_metrics_json=per_condition_metrics_json,
+        confusion_matrix_json=confusion_matrix_json,
+        config_hash=config_hash,
     )
     session.add(ev_run)
     session.flush()
@@ -287,9 +321,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional relative dataset YAML path (e.g. data/datasets/campus6/data.yaml).",
     )
+    parser.add_argument("--detector-model-id", type=int, default=None)
     parser.add_argument("--detector-name", default="yolov8s")
     parser.add_argument("--detector-version", default=None)
+    parser.add_argument("--tracker-model-id", type=int, default=None)
     parser.add_argument("--tracker-name", default="bytetrack")
+    parser.add_argument("--split-name", default=None)
+    parser.add_argument("--clip-id", type=int, default=None)
+    parser.add_argument("--training-job-id", type=int, default=None)
+    parser.add_argument("--runtime-backend", default="pytorch")
+    parser.add_argument("--config-hash", default=None)
     parser.add_argument(
         "--gpu",
         default="NVIDIA GeForce GTX 1080 (8 GB, Pascal GP104)",
@@ -299,6 +340,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--f1", type=float, default=None)
     parser.add_argument("--map50", type=float, default=None)
     parser.add_argument("--map50-95", type=float, default=None)
+    parser.add_argument("--ap-small", type=float, default=None)
+    parser.add_argument("--ap-medium", type=float, default=None)
+    parser.add_argument("--ap-large", type=float, default=None)
     parser.add_argument("--mota", type=float, default=None)
     parser.add_argument("--mota-fp", type=int, default=None)
     parser.add_argument("--mota-fn", type=int, default=None)
@@ -310,6 +354,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--idfn", type=int, default=None)
     parser.add_argument("--fps", type=float, default=None)
     parser.add_argument("--latency-ms", type=float, default=None)
+    parser.add_argument("--p50-ms", type=float, default=None)
+    parser.add_argument("--p95-ms", type=float, default=None)
+    parser.add_argument("--p99-ms", type=float, default=None)
+    parser.add_argument("--export-csv", default=None)
+    parser.add_argument("--export-latex", default=None)
     parser.add_argument(
         "--class-metric",
         action="append",
@@ -343,26 +392,44 @@ def main(argv: Sequence[str] | None = None) -> int:
     factory = build_session_factory(engine)
     try:
         with session_scope(factory) as session:
-            det_stmt = select(ModelVersion).where(
-                ModelVersion.kind == "detector",
-                ModelVersion.name == args.detector_name,
-            )
-            if args.detector_version:
-                det_stmt = det_stmt.where(ModelVersion.version == args.detector_version)
-            det_row = session.scalar(det_stmt.order_by(ModelVersion.model_id.desc()))
-            if det_row is None:
-                raise ValueError(
-                    f"Detector ModelVersion {args.detector_name!r} not found in database."
+            if args.detector_model_id is not None:
+                det_row = session.scalar(
+                    select(ModelVersion).where(
+                        ModelVersion.model_id == args.detector_model_id
+                    )
                 )
+                if det_row is None:
+                    raise ValueError(
+                        f"Detector ModelVersion model_id={args.detector_model_id} not found in database."
+                    )
+            else:
+                det_stmt = select(ModelVersion).where(
+                    ModelVersion.kind == "detector",
+                    ModelVersion.name == args.detector_name,
+                )
+                if args.detector_version:
+                    det_stmt = det_stmt.where(ModelVersion.version == args.detector_version)
+                det_row = session.scalar(det_stmt.order_by(ModelVersion.model_id.desc()))
+                if det_row is None:
+                    raise ValueError(
+                        f"Detector ModelVersion {args.detector_name!r} not found in database."
+                    )
 
-            trk_row = session.scalar(
-                select(ModelVersion)
-                .where(
-                    ModelVersion.kind == "tracker",
-                    ModelVersion.name == args.tracker_name,
+            if args.tracker_model_id is not None:
+                trk_row = session.scalar(
+                    select(ModelVersion).where(
+                        ModelVersion.model_id == args.tracker_model_id
+                    )
                 )
-                .order_by(ModelVersion.model_id.desc())
-            )
+            else:
+                trk_row = session.scalar(
+                    select(ModelVersion)
+                    .where(
+                        ModelVersion.kind == "tracker",
+                        ModelVersion.name == args.tracker_name,
+                    )
+                    .order_by(ModelVersion.model_id.desc())
+                )
             det_id = int(det_row.model_id)
             trk_id = int(trk_row.model_id) if trk_row is not None else None
             det_weights = det_row.weights_path or f"models/weights/{det_row.name}.pt"
@@ -444,13 +511,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 detector_model_id=det_id,
                 tracker_model_id=trk_id,
                 clip_ref=args.clip_ref,
+                clip_id=args.clip_id,
                 dataset_id=dataset_id,
+                split_name=args.split_name,
+                training_job_id=args.training_job_id,
                 gpu_name=args.gpu,
                 precision=args.precision,
                 recall=args.recall,
                 f1_score=args.f1,
                 map_50=args.map50,
                 map_50_95=args.map50_95,
+                ap_small=args.ap_small,
+                ap_medium=args.ap_medium,
+                ap_large=args.ap_large,
                 mota=args.mota,
                 mota_fp=args.mota_fp,
                 mota_fn=args.mota_fn,
@@ -462,6 +535,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 idfn=args.idfn,
                 avg_fps=args.fps,
                 latency_ms=args.latency_ms,
+                latency_p50_ms=args.p50_ms,
+                latency_p95_ms=args.p95_ms,
+                latency_p99_ms=args.p99_ms,
+                runtime_backend=args.runtime_backend,
+                config_hash=args.config_hash,
                 class_metrics=class_metrics,
                 count_checks=count_checks,
             )
@@ -474,6 +552,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ev_run.id_switch_rate,
                 ev_run.avg_fps,
             )
+
+        if args.export_csv or args.export_latex:
+            with session_scope(factory) as session:
+                summary_rows = summarize_experiment_runs(session)
+            if args.export_csv:
+                csv_path = Path(args.export_csv)
+                csv_path.parent.mkdir(parents=True, exist_ok=True)
+                csv_path.write_text(export_experiments_csv(summary_rows), encoding="utf-8")
+            if args.export_latex:
+                tex_path = Path(args.export_latex)
+                tex_path.parent.mkdir(parents=True, exist_ok=True)
+                tex_path.write_text(export_experiments_latex(summary_rows), encoding="utf-8")
         return 0
     finally:
         engine.dispose()

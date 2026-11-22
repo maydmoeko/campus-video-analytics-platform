@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -57,7 +58,35 @@ VALID_ANNOTATION_CONDITIONS: tuple[str, ...] = (
 )
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _DATE_RE = re.compile(r"(20\d{2})[-_]?(\d{2})[-_]?(\d{2})")
+_VLC_REC_RE = re.compile(
+    r"vlc-record-(?P<yyyy>\d{4})-(?P<mm>\d{2})-(?P<dd>\d{2})-(?P<time>\d{2}h\d{2}m\d{2}s)"
+)
 _ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+def _derive_date_and_clip_token(
+    rel_posix: str,
+    video_file: Path,
+    *,
+    clip_id: int | None = None,
+) -> tuple[str, str]:
+    """Build collision-free alphanumeric `(YYYYMMDD, clip_tok)` compatible with `_CLIP_GROUP_RE`."""
+    vlc_match = _VLC_REC_RE.search(video_file.stem)
+    if vlc_match:
+        date_tok = f"{vlc_match.group('yyyy')}{vlc_match.group('mm')}{vlc_match.group('dd')}"
+        base_tok = vlc_match.group("time")
+    else:
+        date_match = _DATE_RE.search(rel_posix)
+        if date_match:
+            date_tok = "".join(date_match.groups())
+        else:
+            date_tok = datetime.now(timezone.utc).strftime("%Y%m%d")
+        base_tok = _ALNUM_RE.sub("", video_file.stem)[:14] or "clip"
+
+    digest = hashlib.sha1(rel_posix.encode("utf-8")).hexdigest()[:4]
+    prefix = f"c{int(clip_id)}" if clip_id is not None else ""
+    clip_tok = _ALNUM_RE.sub("", f"{prefix}{base_tok}{digest}")[:24] or f"clip{digest}"
+    return date_tok, clip_tok
 
 
 def _sanitize_image_name(image_name: str) -> str:
@@ -152,6 +181,7 @@ class AnnotationStudioService:
         condition: str = "day",
         jpeg_quality: int = 95,
         max_extracted: int = 250,
+        clip_id: int | None = None,
     ) -> dict[str, Any]:
         """Sample frames from a CCTV `.mp4` clip at `stride = max(1, round(native_fps / sample_fps))`."""
         video_file, rel_posix = self._resolve_repo_video(video_rel_path)
@@ -160,12 +190,11 @@ class AnnotationStudioService:
             raise ConfigValidationError(f"sample_fps must be > 0, got {sample_fps}")
 
         safe_cam = _ALNUM_RE.sub("", camera_prefix.strip()) or "gateA"
-        date_match = _DATE_RE.search(rel_posix)
-        if date_match:
-            date_tok = "".join(date_match.groups())
-        else:
-            date_tok = datetime.now(timezone.utc).strftime("%Y%m%d")
-        clip_tok = _ALNUM_RE.sub("", video_file.stem)[:20] or "clip01"
+        date_tok, clip_tok = _derive_date_and_clip_token(
+            rel_posix,
+            video_file,
+            clip_id=clip_id,
+        )
 
         cap = cv2.VideoCapture(str(video_file))
         if not cap.isOpened():
@@ -205,9 +234,8 @@ class AnnotationStudioService:
                         frame,
                         [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)],
                     )
-                    lbl_file = self.labels_dir / f"{Path(fname).stem}.txt"
-                    if not lbl_file.is_file():
-                        lbl_file.write_text("", encoding="utf-8")
+                    # Do NOT create premature 0-byte .txt files (`[REQ-RCA-03]`):
+                    # blank .txt files are reserved for verified Hard-Negative saves only.
 
                     existing = frames_meta.get(fname) or {}
                     frames_meta[fname] = {
@@ -279,7 +307,10 @@ class AnnotationStudioService:
         safe_cam = _ALNUM_RE.sub("", camera_prefix.strip()) or "gateA"
         now_utc = datetime.now(timezone.utc)
         date_tok = now_utc.strftime("%Y%m%d")
-        src_tok = _ALNUM_RE.sub("", f"{target.kind}{now_utc.strftime('%H%M%S')}")[:20]
+        src_digest = hashlib.sha1(
+            f"{target.source_uri}:{now_utc.isoformat()}".encode("utf-8")
+        ).hexdigest()[:4]
+        src_tok = _ALNUM_RE.sub("", f"{target.kind}{now_utc.strftime('%H%M%S')}{src_digest}")[:24]
 
         if self._capture_source_factory is not None:
             src_ctx = self._capture_source_factory(target.source_uri)
@@ -314,9 +345,6 @@ class AnnotationStudioService:
                     pkt.frame,
                     [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)],
                 )
-                lbl_file = self.labels_dir / f"{Path(fname).stem}.txt"
-                if not lbl_file.is_file():
-                    lbl_file.write_text("", encoding="utf-8")
 
                 frames_meta[fname] = {
                     "condition": norm_cond,
@@ -603,9 +631,6 @@ class AnnotationStudioService:
                 continue
             img_p = Path(entry.path).resolve()
             rel_images.append(img_p.relative_to(self.repo_root).as_posix())
-            lbl_p = self.labels_dir / f"{img_p.stem}.txt"
-            if not lbl_p.is_file():
-                lbl_p.write_text("", encoding="utf-8")
 
         splits = assign_leakage_free_splits(rel_images)
         for sp_name in ("train", "val", "test"):

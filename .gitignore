@@ -12,6 +12,8 @@ dist/
 *.onnx
 *.engine
 runs/
+models/training/
+data/annotations/
 data/raw/
 data/interim/
 data/datasets/**/images/

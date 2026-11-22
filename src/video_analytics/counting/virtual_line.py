@@ -144,6 +144,10 @@ class VirtualLineCounter:
     def lines(self) -> tuple[CountingLineSpec, ...]:
         return tuple(self._lines.values())
 
+    @property
+    def min_track_frames(self) -> int:
+        return self._min_track_frames
+
     def reset(self) -> None:
         self._last_side.clear()
         self._counted.clear()

@@ -85,7 +85,7 @@
         <div class="p-3">
           <img class="cva-video-frame" src="{{ url_for('api.video_feed') }}" alt="Live campus stream">
         </div>
-        {% if current_user and current_user.is_admin %}
+        {% if current_user and current_user.can_operate %}
         <div class="px-3 pb-3 border-top pt-2" style="border-color: var(--cva-border-soft) !important;">
           <div class="d-flex flex-wrap gap-1 mb-2">
             <button type="button" class="cva-source-pill active" data-live-preset="clip" title="Project video clip">

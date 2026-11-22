@@ -12,6 +12,7 @@ Exposes on-disk project datasets and model weights cleanly to the web UI without
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -493,19 +494,7 @@ class DataVaultService:
             if written == 0:
                 raise ConfigValidationError("Uploaded video file is empty.")
 
-            cap = cv2.VideoCapture(str(tmp_path))
-            try:
-                if not cap.isOpened() or not cap.grab():
-                    raise ConfigValidationError(
-                        "Uploaded file is not a valid readable video stream."
-                    )
-                width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-                height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-                fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-                frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1)
-            finally:
-                cap.release()
-
+            clip_meta = probe_video_clip(tmp_path)
             os.replace(tmp_path, final_path)
         except Exception:
             tmp_path.unlink(missing_ok=True)
@@ -519,10 +508,52 @@ class DataVaultService:
             "name": final_name,
             "repo_path": rel_posix,
             "media_url": f"/api/vault/media?path={rel_posix}",
-            "width": width,
-            "height": height,
-            "fps": round(fps if 0.0 < fps <= 240.0 else 25.0, 2),
-            "frame_count": max(1, frame_count),
+            "sha256": clip_meta["sha256"],
+            "width": clip_meta["width"],
+            "height": clip_meta["height"],
+            "fps": clip_meta["fps"],
+            "duration_s": clip_meta["duration_s"],
+            "frame_count": clip_meta["frame_count"],
             "size_bytes": written,
         }
+
+
+def probe_video_clip(video_path: Path) -> dict[str, Any]:
+    """Validate an on-disk video stream with OpenCV and compute SHA-256 + FPS metadata."""
+    p = Path(video_path).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Video clip not found: {p}")
+
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 256)
+            if not chunk:
+                break
+            h.update(chunk)
+
+    cap = cv2.VideoCapture(str(p))
+    try:
+        if not cap.isOpened() or not cap.grab():
+            raise ConfigValidationError(
+                "Uploaded file is not a valid readable video stream."
+            )
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        frame_count = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+    finally:
+        cap.release()
+
+    fps = round(raw_fps if 0.0 < raw_fps <= 240.0 else 25.0, 2)
+    duration_s = round(frame_count / fps, 3) if fps > 0 else 0.0
+    return {
+        "sha256": h.hexdigest(),
+        "width": max(1, width),
+        "height": max(1, height),
+        "fps": fps,
+        "frame_count": frame_count,
+        "duration_s": duration_s,
+        "size_bytes": int(p.stat().st_size),
+    }
 

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -34,7 +35,9 @@ class Detection:
 class DetectorProtocol(Protocol):
     """Pluggable detector contract for `PipelineOrchestrator` and unit tests."""
 
-    def detect(self, frame: np.ndarray) -> list[Detection]:
+    def detect(
+        self, frame: np.ndarray, *, conf_threshold: float | None = None
+    ) -> list[Detection]:
         """Run object detection on a single BGR frame."""
 
 
@@ -79,15 +82,26 @@ class YOLODetector:
         names = getattr(self._model, "names", None) or {}
         self._num_model_classes = len(names) if names else 80
 
-    def detect(self, frame: np.ndarray) -> list[Detection]:
+    def detect(
+        self,
+        frame: np.ndarray,
+        *,
+        conf_threshold: float | None = None,
+    ) -> list[Detection]:
         """Run single-frame FP32 inference and return Campus6-filtered detections."""
         self._ensure_loaded()
         assert self._model is not None and self._num_model_classes is not None
 
+        eff_conf = (
+            float(self.config.conf_threshold)
+            if conf_threshold is None
+            else max(1e-4, min(1.0, float(conf_threshold)))
+        )
+
         results = self._model.predict(
             source=frame,
             imgsz=self.config.imgsz,
-            conf=self.config.conf_threshold,
+            conf=eff_conf,
             iou=self.config.iou_threshold,
             device=self.config.device,
             half=False,
@@ -123,4 +137,27 @@ class YOLODetector:
                 )
             )
         return detections
+
+
+def invoke_detector(
+    detector: Any,
+    frame: np.ndarray,
+    *,
+    conf_threshold: float | None = None,
+) -> list[Detection]:
+    """Call `detector.detect` passing `conf_threshold` when supported by the callee."""
+    if conf_threshold is None:
+        return list(detector.detect(frame))
+    detect_fn = detector.detect
+    try:
+        params = inspect.signature(detect_fn).parameters
+        accepts_kw = "conf_threshold" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_kw = False
+    if accepts_kw:
+        return list(detect_fn(frame, conf_threshold=float(conf_threshold)))
+    return list(detect_fn(frame))
+
 

@@ -16,9 +16,11 @@ Verifies:
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import shutil
+import zipfile
 from pathlib import Path
 
 import cv2
@@ -88,6 +90,46 @@ def _login(client, username: str, password: str) -> str:
     return _extract_csrf(resp.get_data(as_text=True))
 
 
+def _moving_boxes_for_step(step: int) -> list[dict[str, float | int]]:
+    yc_car = 0.72 - 0.03 * step
+    yc_per = 0.44 + 0.03 * step
+    return [
+        {"class_id": 2, "xc": 0.35, "yc": yc_car, "w": 0.20, "h": 0.20},
+        {"class_id": 0, "xc": 0.67, "yc": yc_per, "w": 0.10, "h": 0.22},
+    ]
+
+
+class _MovingLifecycleDetector:
+    """Detector producing real gate-crossing car (IN) & person (OUT) trajectories."""
+
+    def detect(
+        self, frame: np.ndarray, *, conf_threshold: float | None = None
+    ) -> list[Detection]:
+        h, w = frame.shape[:2]
+        marker = float(np.mean(frame[4:20, 4:20]))
+        step = max(0, min(11, round((marker - 20.0) / 18.0)))
+        out: list[Detection] = []
+        for item in _moving_boxes_for_step(step):
+            xc = float(item["xc"])
+            yc = float(item["yc"])
+            bw = float(item["w"])
+            bh = float(item["h"])
+            cid = int(item["class_id"])
+            name = "car" if cid == 2 else "person"
+            conf = 0.92 if cid == 2 else 0.88
+            if conf_threshold is not None and conf < float(conf_threshold):
+                continue
+            out.append(
+                Detection(
+                    ((xc - bw * 0.5) * w, (yc - bh * 0.5) * h, (xc + bw * 0.5) * w, (yc + bh * 0.5) * h),
+                    conf,
+                    cid,
+                    name,
+                )
+            )
+        return out
+
+
 def _write_synthetic_cctv_mp4(dst: Path, *, num_frames: int = 12, fps: float = 20.0) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
@@ -96,6 +138,8 @@ def _write_synthetic_cctv_mp4(dst: Path, *, num_frames: int = 12, fps: float = 2
     try:
         for idx in range(num_frames):
             frame = np.full((360, 640, 3), 38 + idx * 4, dtype=np.uint8)
+            tag_val = min(255, 20 + idx * 18)
+            cv2.rectangle(frame, (0, 0), (24, 24), (tag_val, tag_val, tag_val), -1)
             cv2.rectangle(
                 frame,
                 (150 + idx * 6, 140),
@@ -192,7 +236,8 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         assert sidebar_match is not None
         sidebar_html = sidebar_match.group(1)
         assert "Overview" in sidebar_html
-        assert "Traffic Reports" in sidebar_html
+        assert "Reports" in sidebar_html
+        assert "Live view" in sidebar_html
         assert "Annotation Studio" not in sidebar_html
         assert 'id="startStreamForm"' not in home_html
 
@@ -228,7 +273,9 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         ann_html = ann_resp.get_data(as_text=True)
         assert 'data-bs-theme="light"' in ann_html
         assert 'class="cva-app-body"' in ann_html
-        assert 'id="annotationCanvas"' in ann_html
+        assert 'id="annotationPreviewCanvas"' in ann_html
+        assert 'data-readonly="true"' in ann_html
+        assert "CVAT" in ann_html
         assert "COCO" in ann_html
 
     def test_req_cva_17_coco_preannotation_canvas_save_and_hard_negative(
@@ -275,7 +322,7 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         assert len(draft_boxes) == 2
         assert {b["class_id"] for b in draft_boxes} == {0, 2}
 
-        # Step 3a: Save human-verified boxes + glare condition tag on Frame 0
+        # Step 3a: Interactive browser box-save route MUST return 410 Gone (ADR-0003 / [REQ-RCA-06])
         save_pos = admin_client.post(
             "/api/annotate/save",
             json={
@@ -289,21 +336,43 @@ class TestAdminLifecycleAndTwoRoleIsolation:
             },
             headers=headers,
         )
-        assert save_pos.status_code == 200
+        assert save_pos.status_code == 410
 
-        # Step 3b: Save Frame 1 as Hard-Negative Shadow/Reflection frame (empty .txt label)
+        # Step 3b: Import human-verified boxes (Frame 0) + hard-negative empty .txt (Frame 1) via CVAT YOLO ZIP
         second_img = extracted_imgs[1]
-        save_neg = admin_client.post(
-            "/api/annotate/save",
-            json={
-                "image_name": second_img,
-                "condition": "shadow_reflection",
-                "is_hard_negative": True,
-                "boxes": [],
-            },
+        sess_r = admin_client.post(
+            "/api/data/sessions",
+            json={"session_code": "2026-11-12_pm_cva17", "clip_path": clip_rel, "time_block": "pm", "condition_tag": "low_light"},
             headers=headers,
         )
-        assert save_neg.status_code == 200
+        assert sess_r.status_code == 201
+        sess_j = sess_r.get_json()
+        task_r = admin_client.post(
+            "/api/annotation-tasks",
+            json={"session_id": sess_j["session_id"], "clip_id": sess_j["clip_id"], "split_purpose": "train", "frame_count": len(extracted_imgs)},
+            headers=headers,
+        )
+        assert task_r.status_code == 201
+        task_id = int(task_r.get_json()["task_id"])
+        assert admin_client.get(f"/api/annotation-tasks/{task_id}/export-cvat?images=" + ",".join(extracted_imgs)).status_code == 200
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("obj.names", "person\nbicycle\ncar\nmotorcycle\nbus\ntruck\n")
+            zf.writestr(
+                f"obj_train_data/{Path(first_img).stem}.txt",
+                "2 0.350000 0.520000 0.200000 0.240000\n0 0.670000 0.560000 0.100000 0.240000\n",
+            )
+            zf.writestr(f"obj_train_data/{Path(second_img).stem}.txt", "")
+        zip_buf.seek(0)
+        imp_resp = admin_client.post(
+            f"/api/annotation-tasks/{task_id}/import-cvat",
+            data={"file": (zip_buf, "cvat_cva17.zip")},
+            headers=headers,
+            content_type="multipart/form-data",
+        )
+        assert imp_resp.status_code == 200
+        assert imp_resp.get_json()["empty_negative_frames"] == 1
 
         ds_dir = tmp_repo / "data" / "datasets" / "campus6"
         lbl_pos = (ds_dir / "labels" / f"{Path(first_img).stem}.txt").read_text(
@@ -314,12 +383,6 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         )
         assert len(lbl_pos.strip().splitlines()) == 2
         assert lbl_neg == ""
-
-        meta = json.loads(
-            (ds_dir / "annotations_meta.json").read_text(encoding="utf-8")
-        )
-        assert meta["frames"][second_img]["is_hard_negative"] is True
-        assert meta["frames"][second_img]["condition"] == "shadow_reflection"
 
         # Step 4: Finalize leakage-free splits & 6-point health profile
         fin_resp = admin_client.post(
@@ -370,23 +433,52 @@ class TestAdminLifecycleAndTwoRoleIsolation:
             },
             headers=headers,
         )
+        moving_det = _MovingLifecycleDetector()
+        runtime._detector_override = moving_det
         frames_list = (
             admin_client.get("/api/annotate/frames").get_json()["frames"]
         )
-        for item in frames_list:
+        sess_r2 = admin_client.post(
+            "/api/data/sessions",
+            json={"session_code": "2026-11-12_pm_cva20", "clip_path": clip_rel, "time_block": "pm", "condition_tag": "clear"},
+            headers=headers,
+        )
+        assert sess_r2.status_code == 201
+        sj2 = sess_r2.get_json()
+        tr2 = admin_client.post(
+            "/api/annotation-tasks",
+            json={"session_id": sj2["session_id"], "clip_id": sj2["clip_id"], "split_purpose": "val", "frame_count": len(frames_list)},
+            headers=headers,
+        )
+        assert tr2.status_code == 201
+        tid2 = int(tr2.get_json()["task_id"])
+        img_names = [it["image_name"] for it in frames_list]
+        assert admin_client.get(f"/api/annotation-tasks/{tid2}/export-cvat?images=" + ",".join(img_names)).status_code == 200
+
+        zbuf2 = io.BytesIO()
+        with zipfile.ZipFile(zbuf2, "w") as zf2:
+            zf2.writestr("obj.names", "person\nbicycle\ncar\nmotorcycle\nbus\ntruck\n")
+            for item in frames_list:
+                img_arr = cv2.imread(
+                    str(tmp_repo / "data" / "datasets" / "campus6" / "images" / item["image_name"])
+                )
+                marker = float(np.mean(img_arr[4:20, 4:20]))
+                step = max(0, min(11, round((marker - 20.0) / 18.0)))
+                lines = [
+                    f"{b['class_id']} {b['xc']:.6f} {b['yc']:.6f} {b['w']:.6f} {b['h']:.6f}"
+                    for b in _moving_boxes_for_step(step)
+                ]
+                zf2.writestr(f"obj_train_data/{Path(item['image_name']).stem}.txt", "\n".join(lines) + "\n")
+        zbuf2.seek(0)
+        assert (
             admin_client.post(
-                "/api/annotate/save",
-                json={
-                    "image_name": item["image_name"],
-                    "condition": "day",
-                    "is_hard_negative": False,
-                    "boxes": [
-                        {"class_id": 2, "xc": 0.35, "yc": 0.52, "w": 0.20, "h": 0.24},
-                        {"class_id": 0, "xc": 0.67, "yc": 0.56, "w": 0.10, "h": 0.24},
-                    ],
-                },
+                f"/api/annotation-tasks/{tid2}/import-cvat",
+                data={"file": (zbuf2, "cvat_cva20.zip")},
                 headers=headers,
-            )
+                content_type="multipart/form-data",
+            ).status_code
+            == 200
+        )
         admin_client.post("/api/annotate/finalize", json={}, headers=headers)
 
         # 1. Attempting to promote uncertified candidate without Gate T4 must be blocked (`400`)
@@ -404,13 +496,32 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         assert blocked_resp.status_code == 400
         assert "Gate" in blocked_resp.get_json()["error"] or "certif" in blocked_resp.get_json()["error"].lower()
 
-        # 2. Run 4-Gate Testing Suite on `candidate_id` via `/api/evaluate/run`
+        # 2. Run 4-Gate Testing Suite on `candidate_id` via `/api/evaluate/run` with real crossings & GT
+        seq_gt_payload = []
+        for step in range(12):
+            frame_gt = []
+            for gt_tid, b in enumerate(_moving_boxes_for_step(step), start=1):
+                xc, yc, bw, bh = float(b["xc"]), float(b["yc"]), float(b["w"]), float(b["h"])
+                frame_gt.append(
+                    [
+                        gt_tid,
+                        int(b["class_id"]),
+                        [(xc - bw * 0.5) * 640.0, (yc - bh * 0.5) * 360.0, (xc + bw * 0.5) * 640.0, (yc + bh * 0.5) * 360.0],
+                    ]
+                )
+            seq_gt_payload.append(frame_gt)
+
         eval_resp = admin_client.post(
             "/api/evaluate/run",
             json={
                 "detector_model_id": candidate_id,
                 "clip_ref": clip_rel,
                 "native_fps": 20.0,
+                "expected_counts": [
+                    {"class_id": 2, "direction": "IN", "gt": 1},
+                    {"class_id": 0, "direction": "OUT", "gt": 1},
+                ],
+                "sequence_gt_tracks": seq_gt_payload,
             },
             headers=headers,
         )
