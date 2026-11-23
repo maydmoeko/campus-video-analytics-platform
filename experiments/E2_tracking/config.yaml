@@ -7,6 +7,9 @@ experiment:
   tracking_config: "configs/tracking.yaml"
   ground_truth_dir: "data/tracking_gt"
   metrics: ["MOTA", "IDF1", "ID_Switch_Rate"]
+  reproducibility:
+    requirements_lock: "requirements.lock"
+    record_package_versions: ["ultralytics", "torch", "opencv-python", "numpy", "scipy", "motmetrics"]
   targets:
     mota_pct: 75.0
     idf1_pct: 70.0

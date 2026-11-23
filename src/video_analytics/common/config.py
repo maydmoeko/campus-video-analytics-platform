@@ -9,7 +9,9 @@ Loads `configs/{model,tracking,counting_lines,db,lifecycle}.yaml` with:
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
+import platform
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,6 +79,9 @@ class CountingLineSpec:
     frame_height: int
     coordinates: tuple[tuple[int, int], tuple[int, int]]
     in_direction: str
+    anchor_mode: str = "centroid"
+    hysteresis_px: float = 0.0
+    confirm_frames: int = 1
 
 
 @dataclass(frozen=True)
@@ -363,6 +368,25 @@ def load_counting_lines_config(
                     "expected 'positive' or 'negative'."
                 )
 
+            anchor_mode = str(line_item.get("anchor_mode", "centroid")).strip().lower()
+            if anchor_mode not in {"centroid", "bottom_center"}:
+                raise ConfigValidationError(
+                    f"Counting line {line_name!r} invalid anchor_mode={anchor_mode!r}; "
+                    "expected 'centroid' or 'bottom_center'."
+                )
+
+            hysteresis_px = float(line_item.get("hysteresis_px", 0.0))
+            if hysteresis_px < 0.0:
+                raise ConfigValidationError(
+                    f"Counting line {line_name!r} hysteresis_px must be >= 0, got {hysteresis_px}."
+                )
+
+            confirm_frames = int(line_item.get("confirm_frames", 1))
+            if confirm_frames < 1:
+                raise ConfigValidationError(
+                    f"Counting line {line_name!r} confirm_frames must be >= 1, got {confirm_frames}."
+                )
+
             raw_id = line_item.get("line_id")
             line_specs.append(
                 CountingLineSpec(
@@ -372,6 +396,9 @@ def load_counting_lines_config(
                     frame_height=fh,
                     coordinates=(p1, p2),
                     in_direction=in_dir,
+                    anchor_mode=anchor_mode,
+                    hysteresis_px=hysteresis_px,
+                    confirm_frames=confirm_frames,
                 )
             )
 
@@ -384,6 +411,27 @@ def load_counting_lines_config(
         )
 
     return parsed
+
+
+def collect_reproducibility_versions() -> dict[str, str]:
+    """Return pinned runtime versions for thesis E1-E4 reproducibility records."""
+    versions: dict[str, str] = {"python": platform.python_version()}
+    for dist_name in (
+        "ultralytics",
+        "torch",
+        "opencv-python",
+        "numpy",
+        "scipy",
+        "motmetrics",
+        "SQLAlchemy",
+        "alembic",
+        "Flask",
+    ):
+        try:
+            versions[dist_name] = importlib.metadata.version(dist_name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[dist_name] = "not_installed"
+    return versions
 
 
 def load_db_config(

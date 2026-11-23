@@ -10,6 +10,9 @@ experiment:
   hardware:
     edge_device: "Raspberry Pi 3 Model B+"
     gpu_server: "NVIDIA GeForce GTX 1080 (8 GB, FP32)"
+  reproducibility:
+    requirements_lock: "requirements.lock"
+    record_package_versions: ["ultralytics", "torch", "opencv-python", "numpy", "scipy", "motmetrics"]
   targets:
     min_end_to_end_fps: 20.0
     max_inference_ms: 50.0
