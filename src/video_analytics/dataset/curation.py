@@ -91,12 +91,12 @@ MENUS_REFERENCE: tuple[dict[str, str], ...] = (
     {
         "area": "Download a Dataset",
         "use_for": "Export in YOLOv8 format, then run ingest-export locally to remap class IDs",
-        "thesis_link": "Feeds local GTX 1080 FP32 training",
+        "thesis_link": "Feeds local GTX 1080+ GPU training (auto FP32/AMP)",
         "priority": "Core",
     },
     {
         "area": "Train / Models",
-        "use_for": "View cloud training baseline only; train on local GTX 1080 FP32 for main E1 runs",
+        "use_for": "View cloud training baseline only; train on local GTX 1080+ GPU (auto FP32/AMP) for main E1 runs",
         "thesis_link": "Cloud baseline comparison",
         "priority": "Optional",
     },

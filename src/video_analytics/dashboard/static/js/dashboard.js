@@ -427,6 +427,68 @@
 
     const regSessForm = document.getElementById("registerSessionForm");
     const sessFeedback = document.getElementById("sessionFeedback");
+    const clipPicker = document.getElementById("sessionClipSelect");
+    if (clipPicker) {
+      clipPicker.addEventListener("change", function () {
+        const opt = clipPicker.selectedOptions && clipPicker.selectedOptions[0];
+        const pathVal = clipPicker.value || "";
+        const clipInput = document.getElementById("sessionClipInput");
+        const codeInput = document.getElementById("sessionCodeInput");
+        const blockInput = document.getElementById("sessionBlockInput");
+        if (clipInput && pathVal) clipInput.value = pathVal;
+        if (opt && codeInput && !codeInput.value.trim()) {
+          const suggested = opt.getAttribute("data-session-code") || "";
+          if (suggested) codeInput.value = suggested;
+        }
+        if (opt && blockInput) {
+          const blk = opt.getAttribute("data-time-block") || "";
+          if (blk) blockInput.value = blk;
+        }
+      });
+    }
+
+    const scanClipsBtn = document.getElementById("scanRawClipsBtn");
+    const scanFeedback = document.getElementById("scanRawFeedback");
+    if (scanClipsBtn) {
+      scanClipsBtn.addEventListener("click", async function () {
+        scanClipsBtn.disabled = true;
+        if (scanFeedback) scanFeedback.textContent = "Scanning data/raw/ and probing video clips...";
+        try {
+          const res = await postJson("/api/data/sessions/scan", {});
+          if (scanFeedback) {
+            scanFeedback.textContent = res.ok
+              ? "Registered " + res.data.registered_clips + " clip(s) across " + res.data.sessions_touched + " session(s) (" + res.data.skipped_clips + " already indexed)."
+              : "Scan error: " + (res.data.error || res.status);
+          }
+          if (res.ok && res.data.registered_clips > 0) {
+            setTimeout(() => window.location.reload(), 500);
+          }
+        } finally {
+          scanClipsBtn.disabled = false;
+        }
+      });
+    }
+
+    const rebuildSplitsBtn = document.getElementById("datasetRebuildSplitsBtn");
+    const dsGlobalFeedback = document.getElementById("datasetGlobalFeedback");
+    if (rebuildSplitsBtn) {
+      rebuildSplitsBtn.addEventListener("click", async function () {
+        rebuildSplitsBtn.disabled = true;
+        if (dsGlobalFeedback) dsGlobalFeedback.textContent = "Rebuilding session-isolated splits and refreshing health profile...";
+        try {
+          const res = await postJson("/api/annotate/finalize", {});
+          if (dsGlobalFeedback) {
+            dsGlobalFeedback.textContent = res.ok
+              ? "Rebuilt splits and refreshed dataset profile."
+              : "Error: " + (res.data.error || res.status);
+          }
+          if (res.ok) setTimeout(() => window.location.reload(), 450);
+        } finally {
+          rebuildSplitsBtn.disabled = false;
+        }
+      });
+    }
+
     if (regSessForm) {
       regSessForm.addEventListener("submit", async function (ev) {
         ev.preventDefault();
@@ -668,6 +730,45 @@
   }
 
   function bindWorkspaceTabs() {
+    const ariaTabs = Array.from(document.querySelectorAll('.cva-underline-tab[role="tab"][data-tab-target]'));
+    if (ariaTabs.length) {
+      const panels = ariaTabs
+        .map((t) => document.getElementById(t.getAttribute("data-tab-target") || ""))
+        .filter(Boolean);
+
+      function activateTab(tab, updateHash) {
+        const targetId = tab.getAttribute("data-tab-target");
+        ariaTabs.forEach((t) => {
+          const active = t === tab;
+          t.classList.toggle("active", active);
+          t.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        panels.forEach((p) => {
+          p.classList.toggle("d-none", p.id !== targetId);
+        });
+        if (updateHash && targetId) {
+          try {
+            window.history.replaceState(null, "", "#" + targetId);
+          } catch (_err) {
+            /* ignore history errors */
+          }
+        }
+      }
+
+      ariaTabs.forEach((tab) => {
+        tab.addEventListener("click", function () {
+          activateTab(tab, true);
+        });
+      });
+
+      const hashTarget = (window.location.hash || "").slice(1);
+      if (hashTarget) {
+        const match = ariaTabs.find((t) => t.getAttribute("data-tab-target") === hashTarget);
+        if (match) activateTab(match, false);
+      }
+      return;
+    }
+
     const workspace = document.getElementById("cvaWorkspace");
     const tabs = Array.from(document.querySelectorAll(".cva-underline-tab[href^='#']"));
     if (!workspace || !tabs.length) return;

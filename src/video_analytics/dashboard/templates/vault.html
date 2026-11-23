@@ -10,8 +10,8 @@
   </div>
 
   <div class="d-flex flex-wrap align-items-center gap-2">
-    <div class="cva-search-box m-0 py-1 px-2" style="width: 190px;">
-      <input id="vaultSearchInput" type="search" placeholder="Filter..." aria-label="Filter vault items">
+    <div class="cva-search-box m-0 py-1 px-2" style="width: 210px;">
+      <input id="vaultSearchInput" type="search" placeholder="Filter by filename..." aria-label="Filter vault items">
     </div>
     <label for="vaultUploadInput" class="cva-btn-charcoal m-0" title="Upload video (.mp4, .mov, .avi, .mkv, .webm)">
       {{ icon('upload', 15) }} <span>Upload</span>
@@ -24,20 +24,20 @@
 </div>
 
 <!-- 6-Category Icon Pill Bar -->
-<div id="vaultCategoryBar" class="d-flex flex-wrap gap-2 mb-3">
+<div id="vaultCategoryBar" class="d-flex flex-wrap gap-2 mb-2">
   <button type="button" class="cva-source-pill active" data-vault-cat="raw_videos" title="Raw CCTV &amp; uploaded video clips">
     {{ icon('video', 15) }} <span>Raw</span>
     <span class="cva-count-chip" data-vault-count="raw_videos">{{ vault_init.summary.raw_videos }}</span>
   </button>
-  <button type="button" class="cva-source-pill" data-vault-cat="train_data" title="Training split frames &amp; crops">
+  <button type="button" class="cva-source-pill" data-vault-cat="train_data" title="Training split frames &amp; legacy crops">
     {{ icon('layers', 15) }} <span>Train</span>
     <span class="cva-count-chip" data-vault-count="train_data">{{ vault_init.summary.train_data }}</span>
   </button>
-  <button type="button" class="cva-source-pill" data-vault-cat="val_data" title="Validation split frames">
+  <button type="button" class="cva-source-pill" data-vault-cat="val_data" title="Validation split frames &amp; legacy crops">
     {{ icon('eye', 15) }} <span>Val</span>
     <span class="cva-count-chip" data-vault-count="val_data">{{ vault_init.summary.val_data }}</span>
   </button>
-  <button type="button" class="cva-source-pill" data-vault-cat="test_data" title="Testing split &amp; ground-truth">
+  <button type="button" class="cva-source-pill" data-vault-cat="test_data" title="Testing split, MOT GT &amp; legacy crops">
     {{ icon('shield', 15) }} <span>Test</span>
     <span class="cva-count-chip" data-vault-count="test_data">{{ vault_init.summary.test_data }}</span>
   </button>
@@ -45,10 +45,19 @@
     {{ icon('sparkles', 15) }} <span>Pretrained</span>
     <span class="cva-count-chip" data-vault-count="pretrained_models">{{ vault_init.summary.pretrained_models }}</span>
   </button>
-  <button type="button" class="cva-source-pill" data-vault-cat="trained_models" title="Trained Campus6 FP32 weights &amp; runs">
+  <button type="button" class="cva-source-pill" data-vault-cat="trained_models" title="Trained Campus6 weights &amp; runs">
     {{ icon('cpu', 15) }} <span>Trained</span>
     <span class="cva-count-chip" data-vault-count="trained_models">{{ vault_init.summary.trained_models }}</span>
   </button>
+</div>
+
+<!-- Dataset Tier Sub-Filter (shown on Train / Val / Test tabs to distinguish Campus6 vs Legacy Crops) -->
+<div id="vaultTierBar" class="d-none d-flex flex-wrap align-items-center gap-2 mb-3">
+  <span class="small cva-muted">Source tier:</span>
+  <button type="button" class="cva-class-chip active" data-vault-tier="all">All</button>
+  <button type="button" class="cva-class-chip" data-vault-tier="campus6">Campus6</button>
+  <button type="button" class="cva-class-chip" data-vault-tier="legacy_crop">Legacy Crops</button>
+  <button type="button" class="cva-class-chip" data-vault-tier="tracking_gt">Tracking GT</button>
 </div>
 
 <div id="vaultFeedback" class="small cva-muted mb-2"></div>
@@ -56,7 +65,7 @@
 <!-- Paginated Asset Grid -->
 <div id="vaultGrid" class="cva-vault-grid"></div>
 
-<!-- Minimalist Icon Pagination -->
+<!-- Minimalist Pagination Bar -->
 <div class="d-flex justify-content-between align-items-center mt-3">
   <span id="vaultTotalBadge" class="small cva-muted"></span>
   <div class="d-flex align-items-center gap-2">
@@ -85,4 +94,3 @@
 {% block extra_scripts %}
 <script src="{{ url_for('static', filename='js/vault.js') }}"></script>
 {% endblock %}
-

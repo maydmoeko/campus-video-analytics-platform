@@ -11,6 +11,7 @@ from video_analytics.dashboard.services.evaluation_service import EvaluationServ
 from video_analytics.dashboard.services.pipeline_service import PipelineServiceMixin
 from video_analytics.dashboard.services.routing_service import ModelRoutingServiceMixin
 from video_analytics.dashboard.services.runtime import DashboardRuntime
+from video_analytics.dashboard.services.session_service import VideoSessionServiceMixin
 from video_analytics.dashboard.services.training_service import (
     TrainingServiceMixin,
     _SCALE_TO_SHORT,
@@ -26,6 +27,7 @@ __all__ = [
     "ModelRoutingServiceMixin",
     "PipelineServiceMixin",
     "TrainingServiceMixin",
+    "VideoSessionServiceMixin",
     "_SCALE_TO_SHORT",
     "_SCALE_TO_YOLO",
     "subprocess",

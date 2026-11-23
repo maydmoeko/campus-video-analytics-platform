@@ -24,6 +24,7 @@ from video_analytics.dashboard.services.dataset_service import DatasetVaultServi
 from video_analytics.dashboard.services.evaluation_service import EvaluationServiceMixin
 from video_analytics.dashboard.services.pipeline_service import PipelineServiceMixin
 from video_analytics.dashboard.services.routing_service import ModelRoutingServiceMixin
+from video_analytics.dashboard.services.session_service import VideoSessionServiceMixin
 from video_analytics.dashboard.services.training_service import TrainingServiceMixin
 from video_analytics.dataset.annotator import AnnotationStudioService
 from video_analytics.dataset.vault import DataVaultService
@@ -39,6 +40,7 @@ class DashboardRuntime(
     TrainingServiceMixin,
     ModelRoutingServiceMixin,
     EvaluationServiceMixin,
+    VideoSessionServiceMixin,
     DatasetVaultServiceMixin,
     CvatAnnotationServiceMixin,
     AdminOpsServiceMixin,

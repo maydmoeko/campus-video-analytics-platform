@@ -13,10 +13,10 @@
 <div class="row g-3">
   <div class="col-md-4">
     <div class="cva-card p-3">
-      <div class="small cva-muted">Host GPU &amp; Precision</div>
-      <div class="fw-semibold">{{ health.gpu_target }}</div>
+      <div class="small cva-muted">Host CPU, GPU &amp; Precision</div>
+      <div class="fw-semibold">{{ health.hardware.cpu_name }}</div>
       <div class="small cva-muted mt-1">
-        {{ health.hardware.cpu_cores_logical }} CPU threads · {{ health.hardware.ram_total_gb }} GB RAM{% if health.hardware.vram_gb %} · {{ health.hardware.vram_gb }} GB VRAM{% endif %}
+        {{ health.hardware.cpu_cores_logical }} threads · {{ health.hardware.ram_installed_gb }} GB RAM ({{ health.hardware.ram_total_gb }} GB usable){% if health.hardware.vram_gb %} · {{ health.hardware.vram_gb }} GB CUDA VRAM{% elif health.hardware.display_gpu_name %} · {{ health.hardware.display_gpu_name }}{% if health.hardware.display_vram_gb %} ({{ health.hardware.display_vram_gb }} GB non-CUDA iGPU){% endif %}{% endif %}
       </div>
       <div class="d-flex flex-wrap gap-1 mt-1">
         <span class="cva-soft-badge cva-icon-sky">{{ health.hardware.precision_badge }}</span>

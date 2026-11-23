@@ -10,7 +10,6 @@ from typing import Any
 
 from sqlalchemy import select
 
-from video_analytics.capture.video_source import VALID_VIDEO_FILE_EXTS
 from video_analytics.common.config import ConfigValidationError, EXPECTED_CAMPUS_CLASSES
 from video_analytics.common.logging import get_logger
 from video_analytics.dataset.curation import (
@@ -18,7 +17,6 @@ from video_analytics.dataset.curation import (
     THREE_CAUTIONS,
     freeze_dataset_version,
 )
-from video_analytics.dataset.vault import probe_video_clip
 from video_analytics.storage.models import Dataset, DatasetSplit, VideoClip, VideoSession
 from video_analytics.storage.repository import AnalyticsRepository
 from video_analytics.storage.session import session_scope
@@ -119,11 +117,52 @@ class DatasetVaultServiceMixin:
                                 }
                             )
 
+        weather_summary: dict[str, int] = {
+            "train_real": 0,
+            "train_syn_night": 0,
+            "train_syn_fog": 0,
+            "train_syn_rain": 0,
+            "train_syn_total": 0,
+            "val_total": 0,
+            "test_total": 0,
+            "val_test_synthetic": 0,
+        }
+        for sp_name in ("train", "val", "test"):
+            sp_file = ds_dir / "splits" / f"{sp_name}.txt"
+            if not sp_file.is_file():
+                continue
+            for raw_ln in sp_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = raw_ln.strip().lower()
+                if not ln:
+                    continue
+                is_syn = "_syn_night" in ln or "_syn_fog" in ln or "_syn_rain" in ln
+                if sp_name == "train":
+                    if "_syn_night" in ln:
+                        weather_summary["train_syn_night"] += 1
+                        weather_summary["train_syn_total"] += 1
+                    elif "_syn_fog" in ln:
+                        weather_summary["train_syn_fog"] += 1
+                        weather_summary["train_syn_total"] += 1
+                    elif "_syn_rain" in ln:
+                        weather_summary["train_syn_rain"] += 1
+                        weather_summary["train_syn_total"] += 1
+                    else:
+                        weather_summary["train_real"] += 1
+                elif sp_name == "val":
+                    weather_summary["val_total"] += 1
+                    if is_syn:
+                        weather_summary["val_test_synthetic"] += 1
+                else:
+                    weather_summary["test_total"] += 1
+                    if is_syn:
+                        weather_summary["val_test_synthetic"] += 1
+
         return {
             "dataset_path": "data/datasets/campus6",
             "has_cached_report": has_cached_report,
             "splits": profile.get("splits", {"train": 0, "val": 0, "test": 0}),
             "profile": profile,
+            "weather_summary": weather_summary,
             "menus_reference": list(MENUS_REFERENCE),
             "three_cautions": list(THREE_CAUTIONS),
             "version_registry": version_registry,
@@ -136,6 +175,7 @@ class DatasetVaultServiceMixin:
         page: int = 1,
         per_page: int = 24,
         q: str = "",
+        tier: str = "all",
     ) -> dict[str, Any]:
         """Return paginated project Data Vault items enriched with DB detector metadata."""
         db_models: list[dict[str, Any]] | None = None
@@ -146,56 +186,9 @@ class DatasetVaultServiceMixin:
             page=page,
             per_page=per_page,
             q=q,
+            tier=tier,
             db_models=db_models,
         )
-
-    def list_available_clips(self) -> list[str]:
-        """Return repo-relative video clips under `data/raw/` (uploads newest first, then records)."""
-        raw_dir = self.repo_root / "data" / "raw"
-        if not raw_dir.is_dir():
-            return []
-        allowed = set(VALID_VIDEO_FILE_EXTS)
-        uploads_dir = raw_dir / "uploads"
-        records_dir = raw_dir / "video_records"
-
-        up_clips: list[Path] = []
-        if uploads_dir.is_dir():
-            up_clips = sorted(
-                (
-                    p
-                    for p in uploads_dir.rglob("*")
-                    if p.is_file()
-                    and not p.name.startswith("._tmp_")
-                    and p.suffix.lower() in allowed
-                ),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-
-        rec_clips: list[Path] = []
-        if records_dir.is_dir():
-            rec_clips = sorted(
-                p
-                for p in records_dir.rglob("*")
-                if p.is_file()
-                and not p.name.startswith(".")
-                and p.suffix.lower() in allowed
-            )
-
-        other_clips = sorted(
-            p
-            for p in raw_dir.rglob("*")
-            if p.is_file()
-            and not p.name.startswith(".")
-            and p.suffix.lower() in allowed
-            and p not in up_clips
-            and p not in rec_clips
-        )
-        merged = (up_clips + rec_clips + other_clips)[:100]
-        return [
-            p.resolve().relative_to(self.repo_root.resolve()).as_posix()
-            for p in merged
-        ]
 
     def _resolve_repo_rel_path(self, rel_path: str) -> Path:
         raw = str(rel_path or "").strip().replace("\\", "/")
@@ -207,116 +200,6 @@ class DatasetVaultServiceMixin:
         except ValueError as exc:
             raise ConfigValidationError(f"Path escapes repository root: {rel_path!r}") from exc
         return resolved
-
-    def list_video_sessions_and_clips(self) -> list[dict[str, Any]]:
-        """List Domain 2 `VideoSession` rows with associated `VideoClip` metadata."""
-        with session_scope(self.session_factory) as session:
-            sessions = session.scalars(
-                select(VideoSession)
-                .where(VideoSession.not_deleted())
-                .order_by(VideoSession.session_id.desc())
-            ).all()
-            clips_by_sess: dict[int, list[VideoClip]] = {}
-            for clip in session.scalars(
-                select(VideoClip).order_by(VideoClip.clip_id.asc())
-            ).all():
-                clips_by_sess.setdefault(int(clip.session_id), []).append(clip)
-
-            return [
-                {
-                    "session_id": int(vs.session_id),
-                    "session_code": vs.session_code,
-                    "source_dir": vs.source_dir,
-                    "time_block": vs.time_block,
-                    "condition_tag": vs.condition_tag,
-                    "fps": vs.fps,
-                    "start_time": vs.start_time.isoformat() if vs.start_time else None,
-                    "clips": [
-                        {
-                            "clip_id": int(c.clip_id),
-                            "file_path": c.file_path,
-                            "sha256": c.sha256,
-                            "fps": c.fps,
-                            "duration_s": c.duration_s,
-                            "width": c.width,
-                            "height": c.height,
-                            "frame_count": c.frame_count,
-                        }
-                        for c in clips_by_sess.get(int(vs.session_id), [])
-                    ],
-                }
-                for vs in sessions
-            ]
-
-    def register_video_session_and_clip(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Register a `VideoSession` and optional OpenCV-probed `VideoClip`."""
-        session_code = str(payload.get("session_code") or "").strip()
-        source_dir = str(payload.get("source_dir") or "").strip().replace("\\", "/")
-        clip_path = str(payload.get("clip_path") or "").strip().replace("\\", "/")
-        if not session_code:
-            raise ValueError("session_code is required.")
-        if not source_dir and clip_path:
-            source_dir = Path(clip_path).parent.as_posix()
-        self._resolve_repo_rel_path(source_dir or "data/raw")
-
-        clip_meta: dict[str, Any] | None = None
-        if clip_path:
-            abs_clip = self._resolve_repo_rel_path(clip_path)
-            clip_meta = probe_video_clip(abs_clip)
-
-        start_raw = payload.get("start_time")
-        start_dt = (
-            datetime.fromisoformat(str(start_raw))
-            if start_raw
-            else datetime.now(timezone.utc)
-        )
-        if start_dt.tzinfo is None:
-            start_dt = start_dt.replace(tzinfo=timezone.utc)
-
-        with session_scope(self.session_factory) as session:
-            repo = AnalyticsRepository(session)
-            cam = repo.get_active_camera(self.orchestrator.camera_id)
-            vs = repo.register_video_session(
-                session_code=session_code,
-                source_dir=source_dir,
-                start_time=start_dt,
-                camera_id=int(cam.camera_id) if cam is not None else None,
-                fps=clip_meta["fps"] if clip_meta else None,
-                resolution_width=clip_meta["width"] if clip_meta else None,
-                resolution_height=clip_meta["height"] if clip_meta else None,
-                time_block=(
-                    str(payload["time_block"]).strip()
-                    if payload.get("time_block")
-                    else None
-                ),
-                condition_tag=(
-                    str(payload["condition_tag"]).strip()
-                    if payload.get("condition_tag")
-                    else None
-                ),
-                notes=str(payload.get("notes") or "") or None,
-            )
-            clip_id: int | None = None
-            if clip_meta is not None:
-                clip = repo.register_video_clip(
-                    session_id=int(vs.session_id),
-                    file_path=clip_path,
-                    sha256=clip_meta["sha256"],
-                    fps=clip_meta["fps"],
-                    duration_s=clip_meta["duration_s"],
-                    width=clip_meta["width"],
-                    height=clip_meta["height"],
-                    frame_count=clip_meta["frame_count"],
-                )
-                clip_id = int(clip.clip_id)
-
-            return {
-                "session_id": int(vs.session_id),
-                "clip_id": clip_id,
-                "session_code": vs.session_code,
-                "time_block": vs.time_block,
-                "clip_meta": clip_meta,
-            }
 
     def list_datasets(self) -> list[dict[str, Any]]:
         """List all non-deleted Domain 2 `Dataset` versions with split counts."""
