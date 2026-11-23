@@ -255,18 +255,18 @@ def dataset_studio_view() -> str:
 @views_bp.get("/models/training")
 @roles_required("Admin")
 def training_view() -> str:
-    """Admin-only Isolated FP32 Training Jobs & Curves view (`/training`)."""
+    """Admin-only focused Training Studio view (`/training`, `/models/training`)."""
     runtime = current_app.extensions["dashboard_runtime"]
-    bench = runtime.load_benchmark_context()
-    stats = runtime.build_stats_payload()
+    datasets = runtime.list_datasets()
+    frozen_datasets = [d for d in datasets if d.get("status") == "frozen"]
     return render_template(
         "training.html",
         active_nav="training",
-        bench=bench,
-        datasets=runtime.list_datasets(),
+        datasets=datasets,
+        frozen_datasets=frozen_datasets,
         jobs=runtime.list_training_jobs(),
-        training_state=stats["training"],
-        campus_classes=EXPECTED_CAMPUS_CLASSES,
+        training_state=runtime.get_training_state(),
+        training_base_scale=runtime.lifecycle_config.model_routing.training_base_scale,
     )
 
 
@@ -278,7 +278,7 @@ def models_evaluation_view() -> str:
     return render_template(
         "models_evaluation.html",
         active_nav="evaluation",
-        bench=runtime.load_benchmark_context(),
+        eval_ctx=runtime.load_evaluation_context(),
         experiments=runtime.list_experiments_summary(),
     )
 

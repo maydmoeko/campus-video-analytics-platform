@@ -177,6 +177,7 @@ def api_trigger_train() -> tuple[Response, int]:
     seed = int(payload.get("seed", 42))
     rect = bool(payload.get("rect", True))
     profile = str(payload.get("profile", "campus_lighting")).strip()
+    precision = str(payload.get("precision", "auto")).strip().lower()
     dataset_id = (
         int(payload["dataset_id"])
         if payload.get("dataset_id") not in (None, "")
@@ -200,6 +201,7 @@ def api_trigger_train() -> tuple[Response, int]:
             seed=seed,
             rect=rect,
             profile=profile,
+            precision=precision,
             dataset_id=dataset_id,
             base_model_id=base_model_id,
             created_by=created_by,
@@ -641,9 +643,14 @@ def api_import_annotation_task_cvat(task_id: int) -> tuple[Response, int]:
 @api_bp.get("/api/training/jobs")
 @roles_required("Admin")
 def api_list_training_jobs() -> Response:
-    """List isolated Domain 3 `TrainingJob` records (`Admin` only)."""
+    """List isolated Domain 3 `TrainingJob` records and live training state (`Admin` only)."""
     runtime = current_app.extensions["dashboard_runtime"]
-    return jsonify({"jobs": runtime.list_training_jobs()})
+    return jsonify(
+        {
+            "jobs": runtime.list_training_jobs(),
+            "training_state": runtime.get_training_state(),
+        }
+    )
 
 
 @api_bp.get("/api/training/jobs/<int:job_id>/curves")
@@ -653,9 +660,41 @@ def api_training_job_curves(job_id: int) -> tuple[Response, int]:
     runtime = current_app.extensions["dashboard_runtime"]
     try:
         curves = runtime.get_training_curves(job_id)
+    except ConfigValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 404
     return jsonify(curves), 200
+
+
+@api_bp.get("/api/training/jobs/<int:job_id>/log")
+@roles_required("Admin")
+def api_training_job_log(job_id: int) -> tuple[Response, int]:
+    """Return bounded trailing `train.log` lines (`<= 400`) for `job_id` (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    raw_tail = (request.args.get("tail") or "200").strip()
+    tail = int(raw_tail) if raw_tail.isdigit() else 200
+    try:
+        payload = runtime.get_training_log(job_id, tail=tail)
+    except ConfigValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 404
+    return jsonify(payload), 200
+
+
+@api_bp.post("/api/training/jobs/<int:job_id>/cancel")
+@roles_required("Admin")
+def api_cancel_training_job(job_id: int) -> tuple[Response, int]:
+    """Terminate an active running training job cleanly and release GPU lock (`Admin` only)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    try:
+        res = runtime.cancel_training_job(job_id)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify(res), 200
 
 
 @api_bp.get("/api/models/versions")

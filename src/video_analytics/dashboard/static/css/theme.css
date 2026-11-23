@@ -999,6 +999,53 @@ body.cva-app-body {
   font-weight: 600;
 }
 
+/* SPEC-009 Models Section: Training Log Viewer, 4-Slot Routing Strip & Gate Thresholds */
+.cva-log-viewer {
+  background-color: var(--cva-surface-alt);
+  color: var(--cva-text-body);
+  border: 1px solid var(--cva-border-soft);
+  border-radius: 9px;
+  padding: 0.65rem 0.8rem;
+  font-size: 0.74rem;
+  line-height: 1.45;
+  max-height: 210px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cva-slot-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0.75rem;
+}
+
+.cva-slot-tile {
+  background-color: var(--cva-surface);
+  border: 1px solid var(--cva-border);
+  border-radius: 12px;
+  padding: 0.75rem 0.95rem;
+  box-shadow: var(--cva-card-shadow);
+}
+
+.cva-threshold-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.cva-threshold-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  background-color: var(--cva-surface);
+  border: 1px solid var(--cva-border);
+  border-radius: 999px;
+  padding: 0.34rem 0.8rem;
+  font-size: 0.77rem;
+  box-shadow: var(--cva-card-shadow);
+}
+
 @media print {
   .cva-topbar,
   .cva-sidebar,

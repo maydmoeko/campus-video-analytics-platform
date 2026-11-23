@@ -293,29 +293,58 @@ class ModelRoutingServiceMixin:
         ctx = self.get_model_routing_context()
         return {"status": "updated", **ctx}
 
+    def _inspect_weights_file(self, weights_path: str | None) -> tuple[bool, float | None]:
+        """Check whether `weights_path` exists strictly inside `repo_root` and report size in MB."""
+        raw = str(weights_path or "").strip().replace("\\", "/")
+        if not raw or raw.startswith("/") or ":" in raw:
+            return False, None
+        root = self.repo_root.resolve()
+        candidate = (root / raw).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            return False, None
+        if not candidate.is_file():
+            return False, None
+        try:
+            size_mb = round(candidate.stat().st_size / (1024 * 1024), 2)
+        except OSError:
+            return False, None
+        return True, size_mb
+
     def list_model_versions(self) -> list[dict[str, Any]]:
-        """List registered `ModelVersion` checkpoints with traceability fields."""
+        """List registered `ModelVersion` checkpoints with traceability and disk integrity fields."""
         routing = self.get_model_routing_context()["routing"]
+        active_id = routing.get("active_live_detector_model_id")
+        eval_id = routing.get("evaluation_candidate_model_id")
         with session_scope(self.session_factory) as session:
             rows = session.scalars(
                 select(ModelVersion).order_by(ModelVersion.model_id.desc())
             ).all()
-            return [
-                {
-                    "model_id": int(m.model_id),
-                    "name": m.name,
-                    "version": m.version,
-                    "kind": m.kind,
-                    "framework": m.framework,
-                    "status": m.status,
-                    "weights_path": m.weights_path,
-                    "weights_sha256": m.weights_sha256,
-                    "dataset_id": m.dataset_id,
-                    "training_job_id": m.training_job_id,
-                    "parent_model_id": m.parent_model_id,
-                    "gate_certified": bool((m.config or {}).get("gate_certified")),
-                    "is_active_live": routing.get("active_live_detector_model_id") == int(m.model_id),
-                    "created_at": m.created_at.isoformat() if m.created_at else None,
-                }
-                for m in rows
-            ]
+            out: list[dict[str, Any]] = []
+            for m in rows:
+                cfg = m.config or {}
+                exists, size_mb = self._inspect_weights_file(m.weights_path)
+                out.append(
+                    {
+                        "model_id": int(m.model_id),
+                        "name": m.name,
+                        "version": m.version,
+                        "kind": m.kind,
+                        "framework": m.framework,
+                        "status": m.status,
+                        "weights_path": m.weights_path,
+                        "weights_exists": exists,
+                        "weights_size_mb": size_mb,
+                        "weights_sha256": m.weights_sha256,
+                        "dataset_id": m.dataset_id,
+                        "training_job_id": m.training_job_id,
+                        "parent_model_id": m.parent_model_id,
+                        "gate_certified": bool(cfg.get("gate_certified")),
+                        "last_gate_eval": cfg.get("last_gate_eval"),
+                        "is_active_live": active_id == int(m.model_id),
+                        "is_eval_candidate": eval_id == int(m.model_id),
+                        "created_at": m.created_at.isoformat() if m.created_at else None,
+                    }
+                )
+            return out

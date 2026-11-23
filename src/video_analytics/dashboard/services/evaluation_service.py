@@ -74,6 +74,13 @@ class EvaluationServiceMixin:
                 "available_clips": self.list_available_clips(),
             }
 
+    def load_evaluation_context(self) -> dict[str, Any]:
+        """Lightweight evaluation context omitting unused `eval_runs`/`v_count_validations` queries (`[REQ-009-03]`)."""
+        return {
+            "routing_ctx": self.get_model_routing_context(),
+            "available_clips": self.list_available_clips(),
+        }
+
     def run_testing_gates(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Execute the 4-Gate Testing Suite (`T1..T4`) on a candidate `ModelVersion`."""
         from dataclasses import replace
