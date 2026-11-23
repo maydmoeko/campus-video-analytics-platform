@@ -317,6 +317,7 @@ class PipelineOrchestrator:
         self._recent_events: deque[RecentCrossing] = deque(maxlen=self._max_recent_events)
         self._ema_fps: float = 0.0
         self._last_frame_wall_t: float | None = None
+        self._frames_processed: int = 0
 
         self._snapshot: PipelineSnapshot = self._build_snapshot(
             status="idle",
@@ -415,6 +416,7 @@ class PipelineOrchestrator:
         self._recent_events.clear()
         self._ema_fps = 0.0
         self._last_frame_wall_t = None
+        self._frames_processed = 0
 
         norm_uri = normalize_source_uri(source_uri, repo_root=self._repo_root)
         rec_utc = (
@@ -616,6 +618,7 @@ class PipelineOrchestrator:
             if ok:
                 jpeg_bytes = encoded.tobytes()
 
+        self._frames_processed += 1
         with self._lock:
             prev_jpeg = self._snapshot.latest_jpeg
             self._snapshot = self._build_snapshot(
@@ -665,7 +668,14 @@ class PipelineOrchestrator:
                 else:
                     repo.close_track(db_track_id)
             self._persisted_track_map.clear()
-            repo.finish_pipeline_run(self._run_id, status=status)
+            repo.finish_pipeline_run(
+                self._run_id,
+                status=status,
+                metrics={
+                    "frames_processed": int(self._frames_processed),
+                    "avg_fps": round(float(self._ema_fps), 2),
+                },
+            )
 
         with self._lock:
             self._snapshot = self._build_snapshot(

@@ -232,24 +232,108 @@ class TestPhase3OfflineUIAndSeminarSidebar:
             assert bad not in dash_js
         assert "sidebarToggleBtn" in dash_js
 
-    def test_req_ui_04_seminar2_compact_6_item_sidebar_with_studios_alive(self, ui_app) -> None:
-        """`[REQ-UI-04]` Default Seminar 2 mode shows <=6 clean sidebar links without duplicating Overview/Live, while keeping studios 200 OK."""
+    def test_req_ui_04_full_6group_sidebar_always_visible_without_toggle_buttons(self, ui_app) -> None:
+        """`[REQ-UI-04]` Show the full 6-group sidebar directly for Admin with zero toggle buttons while preserving Viewer RBAC."""
         client = ui_app.test_client()
         _login_admin(client)
 
         home_html = client.get("/").get_data(as_text=True)
         sidebar = _SIDEBAR_BLOCK_RE.search(home_html).group(1)
-        nav_count = len(re.findall(r'data-nav-item\b', sidebar))
-        assert 4 <= nav_count <= 6, f"Expected compact Seminar 2 sidebar (<=6 items), got {nav_count}"
-        assert "Live view" in sidebar
-        assert "Overview" not in sidebar  # Merged into Live view
-        assert "studios=all" in sidebar
+        assert "Show all studios" not in sidebar
+        assert "Compact sidebar" not in sidebar
+        assert "studios=all" not in sidebar
+        assert "studios=compact" not in sidebar
+        for expected in (
+            "Live view",
+            "Events",
+            "Reports",
+            "Data Vault",
+            "Annotation",
+            "Training",
+            "Runs",
+            "Counting lines",
+            "Sources",
+            "E1–E4 Benchmarks",
+            "Users and roles",
+            "System health",
+        ):
+            assert expected in sidebar
 
-        # Every auxiliary studio remains alive (200 OK) when opened directly or via ?studios=all!
+        # Every studio route remains 200 OK for Admin
         for studio_url in ("/vault", "/dataset", "/annotate", "/training", "/models/evaluation", "/models/registry", "/pipeline/sources", "/settings"):
             assert client.get(studio_url).status_code == 200
 
-        full_sidebar = _SIDEBAR_BLOCK_RE.search(client.get("/?studios=all").get_data(as_text=True)).group(1)
-        assert "Data Vault" in full_sidebar
-        assert "Annotation" in full_sidebar
-        assert "Training" in full_sidebar
+        # Viewer still sees only Monitor links (strict RBAC preserved)
+        v_client = ui_app.test_client()
+        v_csrf = _CSRF_RE.search(v_client.get("/login").get_data(as_text=True)).group(1)
+        assert v_client.post(
+            "/login",
+            data={"username": "ui_viewer", "password": "UiViewerPass!99", "csrf_token": v_csrf},
+            follow_redirects=True,
+        ).status_code == 200
+        v_sidebar = _SIDEBAR_BLOCK_RE.search(v_client.get("/").get_data(as_text=True)).group(1)
+        assert "Live view" in v_sidebar
+        assert "Data Vault" not in v_sidebar
+        assert "Show all studios" not in v_sidebar
+
+    def test_req_rca_07_pipeline_views_return_200_when_pipeline_runs_populated(self, ui_app) -> None:
+        """`[REQ-RCA-07]` Prevent HTTP 500 AttributeError on /pipeline/runs, /pipeline/lines, /pipeline/sources when PipelineRun rows exist."""
+        from datetime import datetime, timezone
+        from video_analytics.storage.models import Camera, ModelVersion, PipelineRun
+
+        runtime = ui_app.extensions["dashboard_runtime"]
+        with session_scope(runtime.session_factory) as session:
+            cam = session.query(Camera).first()
+            det = session.query(ModelVersion).filter_by(kind="detector").first()
+            assert cam is not None and det is not None
+            run = PipelineRun(
+                camera_id=int(cam.camera_id),
+                detector_model_id=int(det.model_id),
+                source_uri="data/raw/video_records/sample_clip.mp4",
+                recorded_start_at=datetime.now(timezone.utc),
+                status="completed",
+                finished_at=datetime.now(timezone.utc),
+                params={"frames_processed": 245, "avg_fps": 28.4},
+            )
+            session.add(run)
+            legacy_run = PipelineRun(
+                camera_id=int(cam.camera_id),
+                detector_model_id=int(det.model_id),
+                source_uri="data/raw/video_records/running_clip.mp4",
+                recorded_start_at=datetime.now(timezone.utc),
+                status="running",
+                finished_at=None,
+                params=None,
+            )
+            session.add(legacy_run)
+
+        client = ui_app.test_client()
+        _login_admin(client)
+
+        for route in ("/pipeline/runs", "/pipeline/lines", "/pipeline/sources"):
+            resp = client.get(route)
+            assert resp.status_code == 200, f"Route {route} returned {resp.status_code}"
+
+        runs_html = client.get("/pipeline/runs").get_data(as_text=True)
+        assert "245" in runs_html
+        assert "28.4" in runs_html
+        assert "data/raw/video_records/sample_clip.mp4" in runs_html
+        assert "data/raw/video_records/running_clip.mp4" in runs_html
+
+        api_resp = client.get("/api/pipeline/runs")
+        assert api_resp.status_code == 200
+        api_runs = api_resp.get_json()["runs"]
+        assert len(api_runs) >= 2
+        completed_row = next(
+            r for r in api_runs if r["source_uri"] == "data/raw/video_records/sample_clip.mp4"
+        )
+        assert completed_row["frames_processed"] == 245
+        assert completed_row["avg_fps"] == 28.4
+        assert completed_row["finished_at"] is not None
+        assert completed_row["ended_at"] == completed_row["finished_at"]
+        running_row = next(
+            r for r in api_runs if r["source_uri"] == "data/raw/video_records/running_clip.mp4"
+        )
+        assert running_row["frames_processed"] is None
+        assert running_row["avg_fps"] is None
+        assert running_row["finished_at"] is None
