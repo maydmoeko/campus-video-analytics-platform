@@ -1,6 +1,19 @@
-# CPU-only Local CVAT Stack + Platform Server Compose (`SPEC-005`, `ADR-0003`)
-# Keeps CVAT 100% on CPU (zero GPU / zero Nuclio runtime) so the NVIDIA GTX 1080
+# CPU-only Local CVAT Stack (`SPEC-005`, `ADR-0003`)
+# Aligned with official CVAT v2.16.1 core services (Traefik + OPA + UI + Server + 4 RQ Workers).
+# Keeps CVAT 100% on CPU (zero GPU / zero Nuclio serverless containers) so the NVIDIA GTX 1080
 # remains exclusively reserved for Ultralytics YOLOv8 FP32 training & E1..E4 evaluation.
+
+x-cvat-backend-env: &cvat-backend-env
+  CVAT_POSTGRES_HOST: cvat_db
+  CVAT_POSTGRES_DBNAME: cvat
+  CVAT_POSTGRES_USER: root
+  CVAT_POSTGRES_PASSWORD: ${CVAT_POSTGRES_PASSWORD:-cvat_local_dev}
+  CVAT_REDIS_INMEM_HOST: cvat_redis_inmem
+  CVAT_REDIS_INMEM_PORT: 6379
+  CVAT_REDIS_ONDISK_HOST: cvat_redis_ondisk
+  CVAT_REDIS_ONDISK_PORT: 6666
+  DJANGO_SETTINGS_MODULE: cvat.settings.production
+  CUDA_VISIBLE_DEVICES: ""
 
 services:
   cvat_db:
@@ -9,19 +22,60 @@ services:
     environment:
       POSTGRES_USER: root
       POSTGRES_DB: cvat
-      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_PASSWORD: ${CVAT_POSTGRES_PASSWORD:-cvat_local_dev}
     volumes:
       - cvat_db_data:/var/lib/postgresql/data
+    networks:
+      - cvat
 
   cvat_redis_inmem:
     image: redis:7.2-alpine
     restart: unless-stopped
+    volumes:
+      - cvat_redis_inmem_data:/data
+    networks:
+      - cvat
 
   cvat_redis_ondisk:
     image: kvrocks/kvrocks:2.8.0
     restart: unless-stopped
     volumes:
       - cvat_cache_data:/var/lib/kvrocks
+    networks:
+      - cvat
+
+  traefik:
+    image: traefik:v2.10
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - cvat
+
+  cvat_opa:
+    image: openpolicyagent/opa:0.63.0
+    restart: unless-stopped
+    depends_on:
+      - cvat_server
+    command:
+      - "run"
+      - "--server"
+      - "--log-level=error"
+      - "--set=services.cvat.url=http://cvat-server:8080"
+      - "--set=bundles.cvat.service=cvat"
+      - "--set=bundles.cvat.resource=/api/auth/rules"
+      - "--set=bundles.cvat.polling.min_delay_seconds=5"
+      - "--set=bundles.cvat.polling.max_delay_seconds=15"
+    networks:
+      cvat:
+        aliases:
+          - opa
 
   cvat_server:
     image: cvat/server:v2.16.1
@@ -30,18 +84,41 @@ services:
       - cvat_db
       - cvat_redis_inmem
       - cvat_redis_ondisk
+    command: init run server
     environment:
+      <<: *cvat-backend-env
       DJANGO_MODWSGI_EXTRA_ARGS: ""
-      CVAT_POSTGRES_HOST: cvat_db
-      CVAT_REDIS_INMEM_HOST: cvat_redis_inmem
-      CVAT_REDIS_ONDISK_HOST: cvat_redis_ondisk
-      CUDA_VISIBLE_DEVICES: ""
+      CVAT_HOST: ${CVAT_HOST:-127.0.0.1}
+      ALLOWED_HOSTS: ${CVAT_ALLOWED_HOSTS:-localhost,127.0.0.1,cvat-server}
+      ADAPTIVE_AUTO_ANNOTATION: "false"
       CVAT_SHARE_URL: "Mounted from campus-video-analytics-platform/data/interim/cvat_share"
-    ports:
-      - "127.0.0.1:8080:8080"
+    labels:
+      - traefik.enable=true
+      - traefik.http.services.cvat.loadbalancer.server.port=8080
+      - traefik.http.routers.cvat.rule=Host(`${CVAT_HOST:-localhost}`) && (PathPrefix(`/api/`) || PathPrefix(`/static/`) || PathPrefix(`/admin`) || PathPrefix(`/django-rq`))
+      - traefik.http.routers.cvat.entrypoints=web
     volumes:
       - cvat_media_data:/home/django/data
+      - cvat_keys:/home/django/keys
+      - cvat_logs:/home/django/logs
       - ../data/interim/cvat_share:/home/django/share:rw
+    networks:
+      cvat:
+        aliases:
+          - cvat-server
+
+  cvat_ui:
+    image: cvat/ui:v2.16.1
+    restart: unless-stopped
+    depends_on:
+      - cvat_server
+    labels:
+      - traefik.enable=true
+      - traefik.http.services.cvat-ui.loadbalancer.server.port=80
+      - traefik.http.routers.cvat-ui.rule=Host(`${CVAT_HOST:-localhost}`) && PathPrefix(`/`)
+      - traefik.http.routers.cvat-ui.entrypoints=web
+    networks:
+      - cvat
 
   cvat_worker_import:
     image: cvat/server:v2.16.1
@@ -50,13 +127,14 @@ services:
       - cvat_server
     command: run worker.import
     environment:
-      CVAT_POSTGRES_HOST: cvat_db
-      CVAT_REDIS_INMEM_HOST: cvat_redis_inmem
-      CVAT_REDIS_ONDISK_HOST: cvat_redis_ondisk
-      CUDA_VISIBLE_DEVICES: ""
+      <<: *cvat-backend-env
     volumes:
       - cvat_media_data:/home/django/data
+      - cvat_keys:/home/django/keys
+      - cvat_logs:/home/django/logs
       - ../data/interim/cvat_share:/home/django/share:ro
+    networks:
+      - cvat
 
   cvat_worker_export:
     image: cvat/server:v2.16.1
@@ -65,16 +143,53 @@ services:
       - cvat_server
     command: run worker.export
     environment:
-      CVAT_POSTGRES_HOST: cvat_db
-      CVAT_REDIS_INMEM_HOST: cvat_redis_inmem
-      CVAT_REDIS_ONDISK_HOST: cvat_redis_ondisk
-      CUDA_VISIBLE_DEVICES: ""
+      <<: *cvat-backend-env
     volumes:
       - cvat_media_data:/home/django/data
+      - cvat_keys:/home/django/keys
+      - cvat_logs:/home/django/logs
       - ../data/interim/cvat_share:/home/django/share:rw
+    networks:
+      - cvat
+
+  cvat_worker_annotation:
+    image: cvat/server:v2.16.1
+    restart: unless-stopped
+    depends_on:
+      - cvat_server
+    command: run worker.annotation
+    environment:
+      <<: *cvat-backend-env
+    volumes:
+      - cvat_media_data:/home/django/data
+      - cvat_keys:/home/django/keys
+      - cvat_logs:/home/django/logs
+    networks:
+      - cvat
+
+  cvat_worker_utils:
+    image: cvat/server:v2.16.1
+    restart: unless-stopped
+    depends_on:
+      - cvat_server
+    command: run worker.utils
+    environment:
+      <<: *cvat-backend-env
+    volumes:
+      - cvat_media_data:/home/django/data
+      - cvat_keys:/home/django/keys
+      - cvat_logs:/home/django/logs
+    networks:
+      - cvat
 
 volumes:
   cvat_db_data:
+  cvat_redis_inmem_data:
   cvat_cache_data:
   cvat_media_data:
+  cvat_keys:
+  cvat_logs:
 
+networks:
+  cvat:
+    driver: bridge

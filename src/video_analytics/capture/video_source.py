@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import ipaddress
 import os
 from pathlib import Path
+import re
+import socket
 import sys
 import threading
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -23,6 +25,77 @@ _BLOCKED_METADATA_HOSTS = {
     "metadata",
     "instance-data",
 }
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _expand_stream_env_vars(uri: str) -> str:
+    """Expand `${VAR:-default}` placeholders in camera URIs without hardcoding IPs."""
+    if "${" not in uri:
+        return uri
+
+    def _sub(match: re.Match[str]) -> str:
+        var_name = match.group(1)
+        default_val = match.group(2) or ""
+        val = os.environ.get(var_name, "").strip()
+        return val if val else default_val
+
+    return _ENV_VAR_RE.sub(_sub, uri)
+
+
+def _load_camera_allowlists(
+    *,
+    allowed_hosts: set[str] | None = None,
+    allowed_cidrs: tuple[ipaddress._BaseNetwork, ...] | None = None,
+) -> tuple[set[str], tuple[ipaddress._BaseNetwork, ...]]:
+    """Load optional env-driven host/CIDR allowlists (`CAMERA_ALLOWED_HOSTS`, `CAMERA_ALLOWED_CIDRS`)."""
+    if allowed_hosts is None:
+        raw_hosts = os.environ.get("CAMERA_ALLOWED_HOSTS", "")
+        parsed_hosts = {h.strip().lower() for h in raw_hosts.split(",") if h.strip()}
+    else:
+        parsed_hosts = {h.strip().lower() for h in allowed_hosts if h.strip()}
+
+    if allowed_cidrs is None:
+        raw_cidrs = os.environ.get("CAMERA_ALLOWED_CIDRS", "")
+        parsed_nets: list[ipaddress._BaseNetwork] = []
+        for token in raw_cidrs.split(","):
+            clean_cidr = token.strip()
+            if not clean_cidr:
+                continue
+            try:
+                parsed_nets.append(ipaddress.ip_network(clean_cidr, strict=False))
+            except ValueError as exc:
+                raise ConfigValidationError(
+                    f"Invalid CIDR in CAMERA_ALLOWED_CIDRS: {clean_cidr!r}"
+                ) from exc
+        parsed_cidrs = tuple(parsed_nets)
+    else:
+        parsed_cidrs = tuple(allowed_cidrs)
+
+    return parsed_hosts, parsed_cidrs
+
+
+def _check_resolved_ip_allowed(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    host: str,
+    allow_loopback_http: bool,
+    allowed_hosts: set[str],
+    allowed_cidrs: tuple[ipaddress._BaseNetwork, ...],
+) -> None:
+    """Validate an IP address against SSRF metadata/loopback policies and optional CIDR allowlists."""
+    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_reserved:
+        raise ConfigValidationError(
+            f"Blocked link-local/unspecified stream IP address: {ip_obj}"
+        )
+    if ip_obj.is_loopback and not allow_loopback_http:
+        raise ConfigValidationError(
+            f"Loopback HTTP stream IP {ip_obj} is blocked by SSRF policy."
+        )
+    if (allowed_hosts or allowed_cidrs) and host not in allowed_hosts:
+        if not any(ip_obj in net for net in allowed_cidrs):
+            raise ConfigValidationError(
+                f"Stream target {host!r} ({ip_obj}) is not in configured CAMERA_ALLOWED_HOSTS/CIDRS."
+            )
 
 
 @dataclass(frozen=True)
@@ -96,31 +169,77 @@ def _inject_rtsp_credentials_in_memory(uri: str) -> str:
     )
 
 
-def _validate_http_stream_host(uri: str, *, allow_loopback_http: bool = False) -> None:
-    """Block SSRF against cloud link-local metadata (`169.254.0.0/16`) and loopback hosts."""
+def _validate_http_stream_host(
+    uri: str,
+    *,
+    allow_loopback_http: bool = False,
+    allowed_hosts: set[str] | None = None,
+    allowed_cidrs: tuple[ipaddress._BaseNetwork, ...] | None = None,
+) -> None:
+    """Block SSRF across metadata hosts, resolved DNS targets, and optional env CIDR allowlists."""
     parts = urlsplit(uri)
     host = (parts.hostname or "").strip().lower()
-    if not host:
-        raise ConfigValidationError("HTTP stream URL must include a valid host.")
-    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
+    if not host or host.startswith("change_me"):
+        raise ConfigValidationError("Stream URL must include a valid configured camera host or IP.")
+    if (
+        host in _BLOCKED_METADATA_HOSTS
+        or host.endswith(".internal")
+        or host.endswith(".localhost")
+    ):
         raise ConfigValidationError(f"Blocked metadata stream host: {host!r}")
     if host == "localhost" and not allow_loopback_http:
         raise ConfigValidationError(
             "Loopback HTTP stream host 'localhost' is blocked by SSRF policy."
         )
 
+    eff_hosts, eff_cidrs = _load_camera_allowlists(
+        allowed_hosts=allowed_hosts,
+        allowed_cidrs=allowed_cidrs,
+    )
+
     try:
-        ip_obj = ipaddress.ip_address(host)
+        literal_ip = ipaddress.ip_address(host)
     except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        _check_resolved_ip_allowed(
+            literal_ip,
+            host=host,
+            allow_loopback_http=allow_loopback_http,
+            allowed_hosts=eff_hosts,
+            allowed_cidrs=eff_cidrs,
+        )
         return
 
-    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+    port = parts.port or (443 if parts.scheme.lower() == "https" else 554 if parts.scheme.lower() == "rtsp" else 80)
+    try:
+        addr_info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
         raise ConfigValidationError(
-            f"Blocked link-local/unspecified stream IP address: {host}"
+            f"Could not resolve stream host {host!r} for SSRF verification."
+        ) from exc
+
+    resolved_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for entry in addr_info:
+        raw_ip = str(entry[4][0]).split("%", 1)[0]
+        try:
+            resolved_ips.append(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            continue
+
+    if not resolved_ips:
+        raise ConfigValidationError(
+            f"Stream host {host!r} resolved no valid IP addresses."
         )
-    if ip_obj.is_loopback and not allow_loopback_http:
-        raise ConfigValidationError(
-            f"Loopback HTTP stream IP {host} is blocked by SSRF policy."
+
+    for resolved_ip in resolved_ips:
+        _check_resolved_ip_allowed(
+            resolved_ip,
+            host=host,
+            allow_loopback_http=allow_loopback_http,
+            allowed_hosts=eff_hosts,
+            allowed_cidrs=eff_cidrs,
         )
 
 
@@ -172,22 +291,22 @@ def parse_capture_target(
         )
 
     if lower.startswith("rtsp://"):
-        parts = urlsplit(clean)
-        if not parts.hostname:
-            raise ConfigValidationError("RTSP URL must include a valid camera hostname or IP.")
+        expanded = _expand_stream_env_vars(clean)
+        _validate_http_stream_host(expanded, allow_loopback_http=allow_loopback_http)
         return CaptureTarget(
             kind="rtsp",
-            open_arg=_inject_rtsp_credentials_in_memory(clean),
-            source_uri=clean,
+            open_arg=_inject_rtsp_credentials_in_memory(expanded),
+            source_uri=expanded,
             is_live=True,
         )
 
     if lower.startswith(("http://", "https://")):
-        _validate_http_stream_host(clean, allow_loopback_http=allow_loopback_http)
+        expanded = _expand_stream_env_vars(clean)
+        _validate_http_stream_host(expanded, allow_loopback_http=allow_loopback_http)
         return CaptureTarget(
             kind="http_stream",
-            open_arg=clean,
-            source_uri=clean,
+            open_arg=expanded,
+            source_uri=expanded,
             is_live=True,
         )
 
