@@ -31,6 +31,19 @@
     return meta ? meta.getAttribute("content") : "";
   }
 
+  function escHtml(val) {
+    return String(val == null ? "" : val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtUtc(isoStr) {
+    return String(isoStr || "").replace("T", " ").slice(0, 19);
+  }
+
   async function postJson(url, payload) {
     const resp = await fetch(url, {
       method: "POST",
@@ -91,11 +104,64 @@
     const liveRoot = document.getElementById("liveTelemetryRoot");
     if (!liveRoot) return;
 
+    const pauseBtn = document.getElementById("toggleStreamPauseBtn");
+    const fsBtn = document.getElementById("toggleFullscreenBtn");
+    const streamImg = document.getElementById("liveStreamImg");
+    const pausedOverlay = document.getElementById("streamPausedOverlay");
+    let previewPaused = false;
+
+    if (pauseBtn && streamImg) {
+      pauseBtn.addEventListener("click", function () {
+        previewPaused = !previewPaused;
+        const baseSrc = streamImg.getAttribute("data-stream-src") || "/video_feed";
+        if (previewPaused) {
+          streamImg.removeAttribute("src");
+          if (pausedOverlay) pausedOverlay.classList.remove("d-none");
+          pauseBtn.textContent = "Resume";
+        } else {
+          streamImg.src = baseSrc + (baseSrc.includes("?") ? "&" : "?") + "_t=" + Date.now();
+          if (pausedOverlay) pausedOverlay.classList.add("d-none");
+          pauseBtn.textContent = "Pause";
+        }
+      });
+    }
+
+    if (fsBtn) {
+      fsBtn.addEventListener("click", function () {
+        const stage = document.getElementById("liveStreamStage") || streamImg;
+        if (!stage) return;
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        } else if (stage.requestFullscreen) {
+          stage.requestFullscreen().catch(() => {});
+        }
+      });
+    }
+
+    let pollTimer = null;
+    let isRunning = false;
+
+    function applyStatusBadge(statusRaw) {
+      const badge = document.getElementById("streamStatusBadge");
+      if (!badge) return;
+      const st = String(statusRaw || "idle").toUpperCase();
+      badge.textContent = st;
+      badge.classList.remove("cva-icon-mint", "cva-icon-sky", "cva-icon-peach", "cva-icon-lavender");
+      if (st === "RUNNING") badge.classList.add("cva-icon-mint");
+      else if (st === "FAILED") badge.classList.add("cva-icon-peach");
+      else if (st === "STOPPED" || st === "COMPLETED") badge.classList.add("cva-icon-lavender");
+      else badge.classList.add("cva-icon-sky");
+    }
+
     async function refreshStats() {
+      if (document.hidden) return;
       try {
-        const resp = await fetch("/api/stats", { headers: { Accept: "application/json" } });
+        const resp = await fetch("/api/stats?include_hourly=0", {
+          headers: { Accept: "application/json" },
+        });
         if (!resp.ok) return;
         const s = await resp.json();
+        isRunning = String(s.status || "").toLowerCase() === "running";
 
         const setTxt = (id, val) => {
           const el = document.getElementById(id);
@@ -106,13 +172,29 @@
         setTxt("kpiActiveInside", s.active_inside);
         setTxt("kpiFps", Number(s.fps || 0).toFixed(1));
         setTxt("kpiLatency", Number(s.inference_ms || 0).toFixed(1) + " ms");
-        setTxt("streamStatusBadge", (s.status || "idle").toUpperCase());
+        setTxt("hudActiveTracks", s.active_tracks_count ?? 0);
+        setTxt("hudFrameIndex", s.frame_index ?? 0);
+        const srcEl = document.getElementById("hudActiveSource");
+        if (srcEl) {
+          const srcTxt = s.source_uri || "Standby";
+          srcEl.textContent = srcTxt;
+          srcEl.title = srcTxt;
+        }
+        applyStatusBadge(s.status);
 
         if (s.counts_by_class) {
+          const grand = (Number(s.total_in) || 0) + (Number(s.total_out) || 0);
           Object.entries(s.counts_by_class).forEach(([clsName, dirs]) => {
-            setTxt("cls-in-" + clsName, dirs.IN || 0);
-            setTxt("cls-out-" + clsName, dirs.OUT || 0);
-            setTxt("cls-tot-" + clsName, (dirs.IN || 0) + (dirs.OUT || 0));
+            const cIn = dirs.IN || 0;
+            const cOut = dirs.OUT || 0;
+            const cTot = cIn + cOut;
+            setTxt("cls-in-" + clsName, cIn);
+            setTxt("cls-out-" + clsName, cOut);
+            setTxt("cls-tot-" + clsName, cTot);
+            const bar = document.getElementById("cls-bar-" + clsName);
+            if (bar) {
+              bar.style.width = (grand > 0 ? ((cTot / grand) * 100).toFixed(1) : "0") + "%";
+            }
           });
         }
 
@@ -124,15 +206,16 @@
             tbody.innerHTML = s.recent_events
               .slice(0, 10)
               .map((ev) => {
-                const pill = ev.direction === "IN" ? "cva-pill-in" : "cva-pill-out";
-                const ts = (ev.event_timestamp || "").replace("T", " ").slice(0, 19);
+                const dirSafe = ev.direction === "IN" ? "IN" : "OUT";
+                const pill = dirSafe === "IN" ? "cva-pill-in" : "cva-pill-out";
+                const ts = fmtUtc(ev.event_timestamp).slice(11, 19);
                 return (
                   "<tr>" +
-                  "<td>#" + ev.tracker_track_id + "</td>" +
-                  '<td class="text-capitalize">' + ev.class_name + "</td>" +
-                  '<td><span class="' + pill + '">' + ev.direction + "</span></td>" +
-                  "<td>" + ev.line_name + "</td>" +
-                  '<td class="cva-muted small">' + ts + "</td>" +
+                  "<td>#" + escHtml(ev.tracker_track_id) + "</td>" +
+                  '<td class="text-capitalize">' + escHtml(ev.class_name) + "</td>" +
+                  '<td><span class="' + pill + '">' + dirSafe + "</span></td>" +
+                  "<td>" + escHtml(ev.line_name) + "</td>" +
+                  '<td class="cva-muted small">' + escHtml(ts) + "</td>" +
                   "</tr>"
                 );
               })
@@ -144,7 +227,151 @@
       }
     }
 
-    setInterval(refreshStats, 1500);
+    function scheduleNext() {
+      clearTimeout(pollTimer);
+      if (document.hidden) return;
+      const delayMs = isRunning ? 1500 : 5000;
+      pollTimer = setTimeout(async function () {
+        await refreshStats();
+        scheduleNext();
+      }, delayMs);
+    }
+
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        clearTimeout(pollTimer);
+      } else {
+        refreshStats().then(scheduleNext);
+      }
+    });
+
+    scheduleNext();
+  }
+
+  function initEventsExplorer() {
+    const form = document.getElementById("eventsFilterForm");
+    const initEl = document.getElementById("eventsInitialData");
+    const tbody = document.getElementById("eventsTableBody");
+    if (!form || !initEl || !tbody) return;
+
+    let state = JSON.parse(initEl.textContent || "{}");
+    let currentPage = state.page || 1;
+    let refreshTimer = null;
+
+    const clsSel = document.getElementById("evClassFilter");
+    const dirSel = document.getElementById("evDirFilter");
+    const rngSel = document.getElementById("evRangeFilter");
+    const qInput = document.getElementById("evSearchInput");
+    const autoCheck = document.getElementById("evAutoRefreshCheck");
+    const resetBtn = document.getElementById("evResetFiltersBtn");
+    const csvLink = document.getElementById("eventsExportCsvLink");
+    const prevBtn = document.getElementById("eventsPrevBtn");
+    const nextBtn = document.getElementById("eventsNextBtn");
+    const pageReadout = document.getElementById("eventsPageReadout");
+    const rangeInfo = document.getElementById("eventsRangeInfo");
+
+    function buildFilterParams(includePaging) {
+      const params = new URLSearchParams();
+      if (clsSel && clsSel.value) params.set("class_name", clsSel.value);
+      if (dirSel && dirSel.value) params.set("direction", dirSel.value);
+      if (rngSel && rngSel.value && rngSel.value !== "all") params.set("range", rngSel.value);
+      if (qInput && qInput.value.trim()) params.set("q", qInput.value.trim());
+      if (includePaging) {
+        params.set("page", String(currentPage));
+        params.set("per_page", "25");
+      }
+      return params;
+    }
+
+    function syncCsvHref() {
+      if (!csvLink) return;
+      const qs = buildFilterParams(false).toString();
+      csvLink.href = "/api/reports/export.csv" + (qs ? "?" + qs : "");
+    }
+
+    function renderEvents(data) {
+      const setTxt = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = String(v);
+      };
+      setTxt("evSummaryTotal", data.total ?? 0);
+      setTxt("evSummaryIn", data.in_count ?? 0);
+      setTxt("evSummaryOut", data.out_count ?? 0);
+      if (pageReadout) pageReadout.textContent = (data.page || 1) + " / " + (data.total_pages || 1);
+      if (rangeInfo) rangeInfo.textContent = (data.total ?? 0) + " matching event(s)";
+      if (prevBtn) prevBtn.disabled = (data.page || 1) <= 1;
+      if (nextBtn) nextBtn.disabled = (data.page || 1) >= (data.total_pages || 1);
+
+      const rows = data.events || [];
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="8" class="text-center cva-muted py-4">No crossing events match the active filters.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = rows
+        .map((ev) => {
+          const dirSafe = ev.direction === "IN" ? "IN" : "OUT";
+          const badgeCls = dirSafe === "IN" ? "cva-icon-mint" : "cva-icon-peach";
+          const conf = ev.confidence_score != null ? Math.round(Number(ev.confidence_score) * 100) + "%" : "—";
+          return (
+            "<tr>" +
+            "<td>#" + escHtml(ev.event_id) + "</td>" +
+            '<td class="cva-muted">#' + escHtml(ev.tracker_track_id) + "</td>" +
+            '<td class="cva-muted small">' + escHtml(fmtUtc(ev.event_timestamp)) + " UTC</td>" +
+            "<td>" + escHtml(ev.camera_name) + "</td>" +
+            '<td class="text-capitalize fw-semibold">' + escHtml(ev.class_name) + "</td>" +
+            '<td><span class="cva-soft-badge ' + badgeCls + '">' + dirSafe + "</span></td>" +
+            '<td class="cva-muted">' + escHtml(ev.line_name) + "</td>" +
+            '<td class="text-end cva-muted small">' + escHtml(conf) + "</td>" +
+            "</tr>"
+          );
+        })
+        .join("");
+    }
+
+    async function fetchEvents(page) {
+      currentPage = page || 1;
+      syncCsvHref();
+      const resp = await fetch("/api/events?" + buildFilterParams(true).toString(), {
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) return;
+      state = await resp.json();
+      currentPage = state.page || 1;
+      renderEvents(state);
+    }
+
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      fetchEvents(1);
+    });
+    [clsSel, dirSel, rngSel].forEach((sel) => {
+      if (sel) sel.addEventListener("change", () => fetchEvents(1));
+    });
+    if (resetBtn) {
+      resetBtn.addEventListener("click", function () {
+        if (clsSel) clsSel.value = "";
+        if (dirSel) dirSel.value = "";
+        if (rngSel) rngSel.value = "all";
+        if (qInput) qInput.value = "";
+        fetchEvents(1);
+      });
+    }
+    if (prevBtn) prevBtn.addEventListener("click", () => currentPage > 1 && fetchEvents(currentPage - 1));
+    if (nextBtn) nextBtn.addEventListener("click", () => currentPage < (state.total_pages || 1) && fetchEvents(currentPage + 1));
+
+    if (autoCheck) {
+      autoCheck.addEventListener("change", function () {
+        clearInterval(refreshTimer);
+        if (autoCheck.checked) {
+          refreshTimer = setInterval(() => {
+            if (!document.hidden) fetchEvents(currentPage);
+          }, 5000);
+        }
+      });
+    }
+
+    syncCsvHref();
+    renderEvents(state);
   }
 
   function initReportsCharts() {
@@ -154,7 +381,7 @@
 
     const rawDataEl = document.getElementById("reportsInitialData");
     if (!rawDataEl) return;
-    const stats = JSON.parse(rawDataEl.textContent || "{}");
+    let stats = JSON.parse(rawDataEl.textContent || "{}");
 
     function chartColors() {
       const style = getComputedStyle(document.documentElement);
@@ -165,24 +392,15 @@
       };
     }
 
-    const hourly = stats.hourly_counts || [];
-    const labels = hourly.map((h) => (h.hour_utc || "").slice(11, 16) || h.hour_utc);
-    const inVals = hourly.map((h) => h.IN || 0);
-    const outVals = hourly.map((h) => h.OUT || 0);
-
-    const byClass = stats.counts_by_class || {};
-    const clsNames = Object.keys(byClass);
-    const clsTotals = clsNames.map((k) => (byClass[k].IN || 0) + (byClass[k].OUT || 0));
-
     const c = chartColors();
     const hourlyChart = new window.Chart(hourlyCanvas, {
       type: "bar",
       data: {
-        labels: labels.length ? labels : ["No Data"],
+        labels: ["No Data"],
         datasets: [
           {
             label: "IN (Entries)",
-            data: labels.length ? inVals : [0],
+            data: [0],
             backgroundColor: "#6ee7b7",
             borderColor: "#10b981",
             borderWidth: 1,
@@ -190,7 +408,7 @@
           },
           {
             label: "OUT (Exits)",
-            data: labels.length ? outVals : [0],
+            data: [0],
             backgroundColor: "#93c5fd",
             borderColor: "#3b82f6",
             borderWidth: 1,
@@ -211,10 +429,10 @@
     const classChart = new window.Chart(classCanvas, {
       type: "doughnut",
       data: {
-        labels: clsNames,
+        labels: [],
         datasets: [
           {
-            data: clsTotals,
+            data: [],
             backgroundColor: ["#6ee7b7", "#93c5fd", "#fdba74", "#c4b5fd", "#fde68a", "#fbcfe8"],
             borderWidth: 0,
           },
@@ -226,6 +444,90 @@
         plugins: { legend: { position: "bottom", labels: { color: c.text } } },
       },
     });
+
+    function renderReportState(data) {
+      const setTxt = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = String(v);
+      };
+      const tot = Number(data.total_crossings || 0);
+      setTxt("repTotalCrossings", tot);
+      setTxt("repInOutSub", (data.total_in || 0) + " IN · " + (data.total_out || 0) + " OUT");
+      setTxt("repPeakHour", data.peak_hour ? String(data.peak_hour.hour_utc || "").slice(11, 16) : "—");
+      setTxt("repPeakVol", data.peak_hour ? data.peak_hour.total + " crossings" : "No hourly activity");
+      setTxt("repNetInside", data.active_inside || 0);
+      setTxt("repDominantClass", data.dominant_class ? data.dominant_class.name : "—");
+      setTxt("repDominantShare", data.dominant_class ? Number(data.dominant_class.share_pct).toFixed(1) + "% share" : "No crossings yet");
+
+      const emptyEl = document.getElementById("reportsEmptyState");
+      if (emptyEl) emptyEl.classList.toggle("d-none", tot > 0);
+
+      const hourly = data.hourly_counts || [];
+      const labels = hourly.map((h) => (h.hour_utc || "").slice(11, 16) || h.hour_utc);
+      hourlyChart.data.labels = labels.length ? labels : ["No Data"];
+      hourlyChart.data.datasets[0].data = labels.length ? hourly.map((h) => h.IN || 0) : [0];
+      hourlyChart.data.datasets[1].data = labels.length ? hourly.map((h) => h.OUT || 0) : [0];
+      hourlyChart.update();
+
+      const byClass = data.counts_by_class || {};
+      const clsNames = Object.keys(byClass);
+      const clsTotals = clsNames.map((k) => (byClass[k].IN || 0) + (byClass[k].OUT || 0));
+      classChart.data.labels = tot > 0 ? clsNames : ["No Crossings"];
+      classChart.data.datasets[0].data = tot > 0 ? clsTotals : [1];
+      classChart.data.datasets[0].backgroundColor =
+        tot > 0
+          ? ["#6ee7b7", "#93c5fd", "#fdba74", "#c4b5fd", "#fde68a", "#fbcfe8"]
+          : ["#cbd5e1"];
+      classChart.update();
+
+      const tbody = document.getElementById("reportsClassTableBody");
+      if (tbody) {
+        tbody.innerHTML = clsNames
+          .map((cname) => {
+            const cIn = byClass[cname].IN || 0;
+            const cOut = byClass[cname].OUT || 0;
+            const cTot = cIn + cOut;
+            const pct = tot > 0 ? ((cTot / tot) * 100).toFixed(1) : "0.0";
+            return (
+              "<tr>" +
+              '<td class="text-capitalize fw-semibold">' + escHtml(cname) + "</td>" +
+              '<td class="text-end">' + escHtml(cIn) + "</td>" +
+              '<td class="text-end">' + escHtml(cOut) + "</td>" +
+              '<td class="text-end fw-semibold">' + escHtml(cTot) + "</td>" +
+              '<td><div class="d-flex align-items-center gap-2">' +
+              '<div class="cva-bar-track"><div class="cva-bar-fill" style="width:' + pct + '%;"></div></div>' +
+              '<span class="cva-muted small" style="min-width:42px;">' + pct + "%</span>" +
+              "</div></td>" +
+              "</tr>"
+            );
+          })
+          .join("");
+      }
+    }
+
+    const rangeSel = document.getElementById("reportsRangeSelect");
+    const csvLink = document.getElementById("reportsExportCsvLink");
+    if (rangeSel) {
+      rangeSel.addEventListener("change", async function () {
+        const rng = rangeSel.value || "all";
+        if (csvLink) {
+          csvLink.href = rng === "all" ? "/api/reports/export.csv" : "/api/reports/export.csv?range=" + encodeURIComponent(rng);
+        }
+        const resp = await fetch("/api/reports/summary?range=" + encodeURIComponent(rng), {
+          headers: { Accept: "application/json" },
+        });
+        if (!resp.ok) return;
+        stats = await resp.json();
+        renderReportState(stats);
+      });
+    }
+
+    const printBtn = document.getElementById("reportsPrintBtn");
+    if (printBtn) {
+      printBtn.addEventListener("click", () => window.print());
+    }
+
+    renderReportState(stats);
 
     window.addEventListener("cva:themechange", function () {
       const next = chartColors();
@@ -812,6 +1114,7 @@
     bindMobileSidebarDrawer();
     bindWorkspaceTabs();
     startLivePolling();
+    initEventsExplorer();
     initReportsCharts();
     bindOperatorForms();
   });

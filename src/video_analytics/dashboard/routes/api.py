@@ -32,35 +32,59 @@ def video_feed() -> Response:
 @api_bp.get("/api/stats")
 @login_required
 def api_stats() -> Response:
-    """Return live telemetry snapshot + 3NF per-class and hourly crossing aggregates."""
+    """Return live telemetry snapshot + 3NF per-class and optional hourly crossing aggregates."""
     runtime = current_app.extensions["dashboard_runtime"]
     cam_id_raw = request.args.get("camera_id")
     cam_id = int(cam_id_raw) if cam_id_raw and cam_id_raw.isdigit() else None
-    return jsonify(runtime.build_stats_payload(camera_id=cam_id))
+    inc_hourly_raw = (request.args.get("include_hourly") or "1").strip().lower()
+    include_hourly = inc_hourly_raw not in {"0", "false", "no"}
+    return jsonify(
+        runtime.build_stats_payload(
+            camera_id=cam_id, include_hourly=include_hourly
+        )
+    )
 
 
 @api_bp.get("/api/events")
 @login_required
 def api_events() -> Response:
-    """Return newest crossing events joined across 3NF tables."""
+    """Return filtered, paginated crossing events joined across 3NF tables (`[REQ-008-03]`)."""
     runtime = current_app.extensions["dashboard_runtime"]
-    limit_raw = request.args.get("limit", "50")
-    limit = max(1, min(500, int(limit_raw) if limit_raw.isdigit() else 50))
+    cam_id_raw = request.args.get("camera_id")
+    cam_id = int(cam_id_raw) if cam_id_raw and cam_id_raw.isdigit() else None
+    page_raw = request.args.get("page", "1")
+    per_page_raw = request.args.get("per_page") or request.args.get("limit") or "50"
+    page = max(1, int(page_raw) if page_raw.isdigit() else 1)
+    max_per = 500 if "limit" in request.args and "per_page" not in request.args else 100
+    per_page = max(1, min(max_per, int(per_page_raw) if per_page_raw.isdigit() else 50))
+    data = runtime.query_events_page(
+        camera_id=cam_id,
+        class_name=(request.args.get("class_name") or "").strip() or None,
+        direction=(request.args.get("direction") or "").strip() or None,
+        time_range=(request.args.get("range") or "").strip() or None,
+        start_time=(request.args.get("start_time") or "").strip() or None,
+        end_time=(request.args.get("end_time") or "").strip() or None,
+        q=(request.args.get("q") or "").strip() or None,
+        page=page,
+        per_page=per_page,
+    )
+    return jsonify(data)
 
-    with session_scope(runtime.session_factory) as db_session:
-        repo = AnalyticsRepository(db_session)
-        rows = repo.list_recent_events(limit=limit)
 
+@api_bp.get("/api/reports/summary")
+@login_required
+def api_reports_summary() -> Response:
+    """Return time-range filtered Traffic Reports KPIs, hourly buckets, and modal share (`[REQ-008-04]`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    cam_id_raw = request.args.get("camera_id")
+    cam_id = int(cam_id_raw) if cam_id_raw and cam_id_raw.isdigit() else None
     return jsonify(
-        {
-            "events": [
-                {
-                    **row,
-                    "event_timestamp": row["event_timestamp"].isoformat(),
-                }
-                for row in rows
-            ]
-        }
+        runtime.build_reports_summary(
+            camera_id=cam_id,
+            time_range=(request.args.get("range") or "all").strip(),
+            start_time=(request.args.get("start_time") or "").strip() or None,
+            end_time=(request.args.get("end_time") or "").strip() or None,
+        )
     )
 
 
@@ -75,11 +99,19 @@ def api_dataset_profile() -> Response:
 @api_bp.get("/api/reports/export.csv")
 @login_required
 def api_export_csv() -> Response:
-    """Export 3NF crossing events as a downloadable UTF-8 CSV report."""
+    """Export filtered 3NF crossing events as a formula-safe downloadable UTF-8 CSV report."""
     runtime = current_app.extensions["dashboard_runtime"]
     cam_id_raw = request.args.get("camera_id")
     cam_id = int(cam_id_raw) if cam_id_raw and cam_id_raw.isdigit() else None
-    csv_text = runtime.export_events_csv(camera_id=cam_id)
+    csv_text = runtime.export_events_csv(
+        camera_id=cam_id,
+        class_name=(request.args.get("class_name") or "").strip() or None,
+        direction=(request.args.get("direction") or "").strip() or None,
+        time_range=(request.args.get("range") or "").strip() or None,
+        start_time=(request.args.get("start_time") or "").strip() or None,
+        end_time=(request.args.get("end_time") or "").strip() or None,
+        q=(request.args.get("q") or "").strip() or None,
+    )
     return Response(
         csv_text,
         mimetype="text/csv; charset=utf-8",

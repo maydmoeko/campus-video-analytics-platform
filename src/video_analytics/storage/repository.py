@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from video_analytics.storage.models import (
@@ -523,6 +523,154 @@ class AnalyticsRepository:
             }
             for row in rows
         ]
+
+    def query_crossing_events(
+        self,
+        *,
+        camera_id: int | None = None,
+        pipeline_run_id: int | None = None,
+        class_name: str | None = None,
+        direction: str | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        q: str | None = None,
+        page: int = 1,
+        per_page: int = 25,
+        include_deleted_cameras: bool = False,
+    ) -> dict[str, object]:
+        """Return parameterized, filtered, paginated 3NF crossing events with IN/OUT summary counts."""
+        safe_page = max(1, int(page))
+        safe_per = max(1, min(5000, int(per_page)))
+
+        filters: list[object] = []
+        if not include_deleted_cameras:
+            filters.append(Camera.not_deleted())
+        if camera_id is not None:
+            filters.append(PipelineRun.camera_id == int(camera_id))
+        if pipeline_run_id is not None:
+            filters.append(Track.pipeline_run_id == int(pipeline_run_id))
+
+        cls_clean = str(class_name or "").strip().lower()
+        if cls_clean and cls_clean != "all":
+            filters.append(func.lower(ObjectClass.class_name) == cls_clean)
+
+        dir_clean = str(direction or "").strip().upper()
+        if dir_clean in {"IN", "OUT"}:
+            filters.append(DetectionEvent.direction == dir_clean)
+
+        if start_time is not None:
+            filters.append(
+                DetectionEvent.event_timestamp >= _ensure_utc(start_time, "start_time")
+            )
+        if end_time is not None:
+            filters.append(
+                DetectionEvent.event_timestamp <= _ensure_utc(end_time, "end_time")
+            )
+
+        q_clean = str(q or "").strip()
+        if q_clean:
+            esc_q = (
+                q_clean.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            like_pat = f"%{esc_q}%"
+            q_preds: list[object] = [
+                CountingLine.name.ilike(like_pat, escape="\\"),
+                Camera.name.ilike(like_pat, escape="\\"),
+                ObjectClass.class_name.ilike(like_pat, escape="\\"),
+            ]
+            num_token = q_clean.lstrip("#")
+            if num_token.isdigit():
+                tid_val = int(num_token)
+                q_preds.append(Track.tracker_track_id == tid_val)
+                q_preds.append(DetectionEvent.event_id == tid_val)
+            filters.append(or_(*q_preds))
+
+        def _apply_joins(stmt):
+            return (
+                stmt.join(Track, DetectionEvent.track_id == Track.track_id)
+                .join(ObjectClass, Track.class_id == ObjectClass.class_id)
+                .join(CountingLine, DetectionEvent.line_id == CountingLine.line_id)
+                .join(PipelineRun, Track.pipeline_run_id == PipelineRun.run_id)
+                .join(Camera, PipelineRun.camera_id == Camera.camera_id)
+            )
+
+        # 1. Single indexed grouped aggregate for IN / OUT / total
+        cnt_stmt = _apply_joins(
+            select(DetectionEvent.direction, func.count(DetectionEvent.event_id))
+        )
+        for cond in filters:
+            cnt_stmt = cnt_stmt.where(cond)
+        cnt_stmt = cnt_stmt.group_by(DetectionEvent.direction)
+
+        in_count = 0
+        out_count = 0
+        for d_val, c_val in self.session.execute(cnt_stmt).all():
+            if d_val == "IN":
+                in_count = int(c_val)
+            elif d_val == "OUT":
+                out_count = int(c_val)
+        total = in_count + out_count
+        total_pages = max(1, (total + safe_per - 1) // safe_per)
+        if safe_page > total_pages:
+            safe_page = total_pages
+
+        # 2. Paginated rows ordered reverse-chronologically via event_timestamp index
+        row_stmt = _apply_joins(
+            select(
+                DetectionEvent.event_id,
+                DetectionEvent.event_timestamp,
+                DetectionEvent.direction,
+                DetectionEvent.frame_index,
+                DetectionEvent.video_time_s,
+                DetectionEvent.confidence_score,
+                Track.tracker_track_id,
+                ObjectClass.class_name,
+                CountingLine.name.label("line_name"),
+                Camera.name.label("camera_name"),
+            )
+        )
+        for cond in filters:
+            row_stmt = row_stmt.where(cond)
+        row_stmt = (
+            row_stmt.order_by(
+                DetectionEvent.event_timestamp.desc(),
+                DetectionEvent.event_id.desc(),
+            )
+            .offset((safe_page - 1) * safe_per)
+            .limit(safe_per)
+        )
+
+        rows = self.session.execute(row_stmt).all()
+        events = [
+            {
+                "event_id": int(row.event_id),
+                "event_timestamp": _ensure_utc(row.event_timestamp, "event_timestamp"),
+                "direction": row.direction,
+                "frame_index": int(row.frame_index),
+                "video_time_s": float(row.video_time_s),
+                "confidence_score": (
+                    float(row.confidence_score)
+                    if row.confidence_score is not None
+                    else None
+                ),
+                "tracker_track_id": int(row.tracker_track_id),
+                "class_name": row.class_name,
+                "line_name": row.line_name,
+                "camera_name": row.camera_name,
+            }
+            for row in rows
+        ]
+        return {
+            "events": events,
+            "total": total,
+            "in_count": in_count,
+            "out_count": out_count,
+            "page": safe_page,
+            "per_page": safe_per,
+            "total_pages": total_pages,
+        }
 
     # ------------------------------------------------------------------
     # Domain 2: Video Sessions, Clips, Datasets & Annotation Tasks
