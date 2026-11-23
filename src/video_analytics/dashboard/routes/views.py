@@ -317,7 +317,7 @@ def pipeline_lines_view() -> str:
         "pipeline.html",
         active_nav="pipeline_lines",
         subtab="lines",
-        runs=runtime.list_pipeline_runs(),
+        runs=[],
         available_clips=runtime.list_available_clips(),
         cfg=runtime.load_settings_context(),
     )
@@ -332,7 +332,7 @@ def pipeline_sources_view() -> str:
         "pipeline.html",
         active_nav="pipeline_sources",
         subtab="sources",
-        runs=runtime.list_pipeline_runs(),
+        runs=[],
         available_clips=runtime.list_available_clips(),
         cfg=runtime.load_settings_context(),
     )

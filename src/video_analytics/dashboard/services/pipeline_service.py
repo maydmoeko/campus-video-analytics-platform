@@ -430,17 +430,34 @@ class PipelineServiceMixin:
                 int(c.camera_id): c.name
                 for c in session.scalars(select(Camera)).all()
             }
-            return [
-                {
-                    "run_id": int(r.run_id),
-                    "camera_id": int(r.camera_id),
-                    "camera_name": cams.get(int(r.camera_id), f"cam#{r.camera_id}"),
-                    "source_uri": r.source_uri,
-                    "status": r.status,
-                    "frames_processed": r.frames_processed,
-                    "avg_fps": r.avg_fps,
-                    "started_at": r.started_at.isoformat() if r.started_at else None,
-                    "ended_at": r.ended_at.isoformat() if r.ended_at else None,
-                }
-                for r in runs
-            ]
+            rows: list[dict[str, Any]] = []
+            for r in runs:
+                params = r.params if isinstance(r.params, dict) else {}
+                raw_frames = params.get("frames_processed")
+                frames_processed = (
+                    int(raw_frames)
+                    if isinstance(raw_frames, (int, float))
+                    else None
+                )
+                raw_fps = params.get("avg_fps")
+                avg_fps = (
+                    float(raw_fps)
+                    if isinstance(raw_fps, (int, float))
+                    else None
+                )
+                finished_iso = r.finished_at.isoformat() if r.finished_at else None
+                rows.append(
+                    {
+                        "run_id": int(r.run_id),
+                        "camera_id": int(r.camera_id),
+                        "camera_name": cams.get(int(r.camera_id), f"cam#{r.camera_id}"),
+                        "source_uri": r.source_uri,
+                        "status": r.status,
+                        "frames_processed": frames_processed,
+                        "avg_fps": avg_fps,
+                        "started_at": r.started_at.isoformat() if r.started_at else None,
+                        "finished_at": finished_iso,
+                        "ended_at": finished_iso,
+                    }
+                )
+            return rows

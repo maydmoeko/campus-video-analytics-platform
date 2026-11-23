@@ -75,66 +75,6 @@
           <span class="cva-kbd-slash">/</span>
         </div>
 
-        {% if not show_all_studios %}
-        <div class="cva-nav-group-label">Monitor</div>
-        <ul class="cva-nav-list">
-          <li data-nav-item data-nav-keywords="overview live view stream camera gate mjpeg">
-            <a class="cva-nav-link {% if active_nav in ('live', 'monitor_live') %}active{% endif %}"
-              href="{{ url_for('views.live_dashboard') }}">
-              {{ icon('cctv', 16) }}
-              <span>Live view</span>
-            </a>
-          </li>
-          <li data-nav-item data-nav-keywords="events crossings history audit">
-            <a class="cva-nav-link {% if active_nav == 'monitor_events' %}active{% endif %}"
-              href="{{ url_for('views.monitor_events_view') }}">
-              {{ icon('eye', 16) }}
-              <span>Events</span>
-            </a>
-          </li>
-          <li data-nav-item data-nav-keywords="traffic reports peak hour modal csv chart">
-            <a class="cva-nav-link {% if active_nav == 'reports' %}active{% endif %}"
-              href="{{ url_for('views.reports_view') }}">
-              {{ icon('chart', 16) }}
-              <span>Reports</span>
-            </a>
-          </li>
-          {% if current_user and current_user.can_operate %}
-          <li data-nav-item data-nav-keywords="pipeline runs counting lines virtual gate sources">
-            <a class="cva-nav-link {% if active_nav.startswith('pipeline_') %}active{% endif %}"
-              href="{{ url_for('views.pipeline_runs_view') }}">
-              {{ icon('play', 16) }}
-              <span>Pipeline &amp; Lines</span>
-            </a>
-          </li>
-          <li data-nav-item data-nav-keywords="experiments e1 e2 e3 e4 latex csv export thesis">
-            <a class="cva-nav-link {% if active_nav == 'experiments' %}active{% endif %}"
-              href="{{ url_for('views.experiments_view') }}">
-              {{ icon('sparkles', 16) }}
-              <span>E1–E4 Benchmarks</span>
-            </a>
-          </li>
-          {% endif %}
-          {% if current_user and current_user.is_admin %}
-          <li data-nav-item data-nav-keywords="admin users roles settings thresholds health system">
-            <a class="cva-nav-link {% if active_nav in ('admin_users', 'settings', 'admin_health') %}active{% endif %}"
-              href="{{ url_for('views.admin_users_view') }}">
-              {{ icon('shield', 16) }}
-              <span>Admin</span>
-            </a>
-          </li>
-          {% endif %}
-        </ul>
-        {% if current_user and current_user.is_admin %}
-        <div class="mt-2 pt-2" style="border-top: 1px solid var(--cva-border-soft);">
-          <a class="cva-btn-ghost py-1 px-2 w-100 justify-content-center small" href="?studios=all"
-            title="Expand data, annotation and training studios">
-            {{ icon('layers', 14) }}
-            <span>Show all studios</span>
-          </a>
-        </div>
-        {% endif %}
-        {% else %}
         <div class="cva-nav-group-label">Monitor</div>
         <ul class="cva-nav-list">
           <li data-nav-item data-nav-keywords="overview summary kpi campus">
@@ -289,13 +229,6 @@
             </a>
           </li>
         </ul>
-        <div class="mt-2 pt-2" style="border-top: 1px solid var(--cva-border-soft);">
-          <a class="cva-btn-ghost py-1 px-2 w-100 justify-content-center small" href="?studios=compact"
-            title="Switch to Seminar 2 compact sidebar">
-            <span>Compact sidebar</span>
-          </a>
-        </div>
-        {% endif %}
         {% endif %}
       </div>
 

@@ -172,8 +172,9 @@ class AnalyticsRepository:
         *,
         status: str = "completed",
         finished_at: datetime | None = None,
+        metrics: dict[str, Any] | None = None,
     ) -> PipelineRun:
-        """Mark a PipelineRun as completed, failed, or stopped."""
+        """Mark a PipelineRun as completed, failed, or stopped, optionally recording run metrics."""
         if status not in _TERMINAL_RUN_STATUSES:
             raise ValueError(
                 f"status must be one of {sorted(_TERMINAL_RUN_STATUSES)}, got {status!r}"
@@ -188,6 +189,10 @@ class AnalyticsRepository:
             if finished_at is not None
             else utcnow()
         )
+        if metrics:
+            merged_params = dict(run.params) if isinstance(run.params, dict) else {}
+            merged_params.update(metrics)
+            run.params = merged_params
         self.session.flush()
         return run
 
