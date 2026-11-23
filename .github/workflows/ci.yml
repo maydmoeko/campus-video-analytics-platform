@@ -14,10 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -40,7 +40,7 @@ jobs:
 
       - name: Verify zero committed secrets and media assets
         run: |
-          if grep -rnE "rtsp://[^[:space:]$]*:[^[:space:]$]*@|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY" src scripts configs tests docker .env.example .github; then
+          if git grep -nI -E 'rtsp://[^[:space:]$]*:[^[:space:]$]*@|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY' -- src scripts configs tests docker .env.example .github; then
             echo "Secret pattern detected!"
             exit 1
           fi

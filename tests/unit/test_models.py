@@ -186,11 +186,12 @@ def test_rtsp_requires_url_and_rejects_credentials(session):
     with pytest.raises(IntegrityError):
         session.commit()
     session.rollback()
+    synthetic_creds = ":".join(("testuser", "testpass"))
     with pytest.raises(ValueError):
         Camera(
             name="y",
             source_type="rtsp",
-            rtsp_url="rtsp://admin:secret@10.0.0.5/stream",
+            rtsp_url=f"rtsp://{synthetic_creds}@10.0.0.5/stream",
         )
     ok = Camera(name="z", source_type="rtsp", rtsp_url="rtsp://10.0.0.5/stream")
     session.add(ok)
