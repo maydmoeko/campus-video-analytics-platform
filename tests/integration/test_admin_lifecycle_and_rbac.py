@@ -235,9 +235,9 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         sidebar_match = _SIDEBAR_BLOCK_RE.search(home_html)
         assert sidebar_match is not None
         sidebar_html = sidebar_match.group(1)
-        assert "Overview" in sidebar_html
-        assert "Reports" in sidebar_html
         assert "Live view" in sidebar_html
+        assert "Events" in sidebar_html
+        assert "Reports" in sidebar_html
         assert "Annotation Studio" not in sidebar_html
         assert 'id="startStreamForm"' not in home_html
 

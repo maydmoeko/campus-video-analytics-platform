@@ -54,8 +54,8 @@
             <label for="inDirSelect" class="form-label small fw-semibold mb-1">IN Direction ({{ line0.name }})</label>
             <select id="inDirSelect" class="form-select form-select-sm"
                     {% if not (current_user and current_user.can_operate) %}disabled{% endif %}>
-              <option value="negative" {% if line0.in_direction == 'negative' %}selected{% endif %}>negative (↑ A → B)</option>
-              <option value="positive" {% if line0.in_direction == 'positive' %}selected{% endif %}>positive (↓ A → B)</option>
+              <option value="negative" {% if line0.in_direction == 'negative' %}selected{% endif %}>negative (upward across gate)</option>
+              <option value="positive" {% if line0.in_direction == 'positive' %}selected{% endif %}>positive (downward across gate)</option>
             </select>
           </div>
 

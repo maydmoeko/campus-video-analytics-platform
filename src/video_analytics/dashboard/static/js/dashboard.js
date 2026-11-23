@@ -20,7 +20,7 @@
     }
     const btn = document.getElementById("themeToggleBtn");
     if (btn) {
-      btn.textContent = normalized === "dark" ? "☀ Light" : "🌙 Dark";
+      btn.textContent = normalized === "dark" ? "Light mode" : "Dark mode";
       btn.setAttribute("aria-label", "Switch to " + (normalized === "dark" ? "light" : "dark") + " mode");
     }
     window.dispatchEvent(new CustomEvent("cva:themechange", { detail: { theme: normalized } }));
@@ -685,9 +685,30 @@
     });
   }
 
+  function bindMobileSidebarDrawer() {
+    const toggleBtn = document.getElementById("sidebarToggleBtn");
+    const sidebar = document.getElementById("cvaSidebar");
+    if (!toggleBtn || !sidebar) return;
+
+    toggleBtn.addEventListener("click", function () {
+      const isOpen = sidebar.classList.toggle("open");
+      toggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    });
+
+    sidebar.querySelectorAll("a.cva-nav-link").forEach((link) => {
+      link.addEventListener("click", function () {
+        if (window.innerWidth < 992 && sidebar.classList.contains("open")) {
+          sidebar.classList.remove("open");
+          toggleBtn.setAttribute("aria-expanded", "false");
+        }
+      });
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     bindThemeToggle();
     bindSidebarSearch();
+    bindMobileSidebarDrawer();
     bindWorkspaceTabs();
     startLivePolling();
     initReportsCharts();

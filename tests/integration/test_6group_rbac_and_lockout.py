@@ -151,6 +151,7 @@ def rbac6_env(tmp_path: Path):
     app = create_app(
         {
             "TESTING": True,
+            "SHOW_ALL_STUDIOS": True,
             "DATABASE_URL": db_url,
             "REPO_ROOT": str(tmp_repo),
             "DETECTOR_OVERRIDE": stub,

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import click
-from flask import Flask, g
+from flask import Flask, g, has_request_context, request
 
 from video_analytics.common.logging import configure_logging
 from video_analytics.common.security import decrypt_if_encrypted
@@ -97,6 +97,12 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     )
 
     max_upload_mb = int(cfg.get("MAX_UPLOAD_MB") or os.environ.get("MAX_UPLOAD_MB", "512"))
+    show_all_studios = (
+        bool(cfg["SHOW_ALL_STUDIOS"])
+        if "SHOW_ALL_STUDIOS" in cfg
+        else os.environ.get("CVA_SHOW_ALL_STUDIOS", "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
     app.config.from_mapping(
         SECRET_KEY=secret_key,
         SESSION_COOKIE_HTTPONLY=True,
@@ -105,6 +111,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         JSON_SORT_KEYS=False,
         MAX_UPLOAD_MB=max_upload_mb,
         MAX_CONTENT_LENGTH=max_upload_mb * 1024 * 1024,
+        SHOW_ALL_STUDIOS=show_all_studios,
     )
     app.config.update(cfg)
 
@@ -134,9 +141,21 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
 
     @app.context_processor
     def _inject_template_globals() -> dict[str, Any]:
+        studios_q = (
+            request.args.get("studios", "").strip().lower()
+            if has_request_context()
+            else ""
+        )
+        if studios_q == "all":
+            show_all = True
+        elif studios_q == "compact":
+            show_all = False
+        else:
+            show_all = bool(app.config.get("SHOW_ALL_STUDIOS", False))
         return {
             "current_user": getattr(g, "current_user", None),
             "csrf_token": get_or_create_csrf_token,
+            "show_all_studios": show_all,
         }
 
     app.register_blueprint(views_bp)
