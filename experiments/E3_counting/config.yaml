@@ -13,7 +13,15 @@ experiment:
     3: "motorcycle"
     4: "bus"
     5: "truck"
-  rule: "centroid_side_change_once_per_track_id_per_direction"
+  rule: "anchor_side_change_with_hysteresis_once_per_track_id_per_direction"
+  ablation:
+    anchor_modes: ["centroid", "bottom_center"]
+    hysteresis_px: 12.0
+    confirm_frames: 2
+    track_id_switch_double_count_audit: true
+  reproducibility:
+    requirements_lock: "requirements.lock"
+    record_package_versions: ["ultralytics", "torch", "opencv-python", "numpy", "scipy", "motmetrics"]
   targets:
     counting_accuracy_pct: 90.0
 

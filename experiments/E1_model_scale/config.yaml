@@ -23,6 +23,9 @@ experiment:
   selection_rule:
     min_end_to_end_fps: 20.0
     max_map50_gap_from_best: 2.0
+  reproducibility:
+    requirements_lock: "requirements.lock"
+    record_package_versions: ["ultralytics", "torch", "opencv-python", "numpy", "scipy", "motmetrics"]
   targets:
     precision_pct: 85.0
     recall_pct: 80.0

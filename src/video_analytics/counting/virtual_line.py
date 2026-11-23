@@ -11,11 +11,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
 
 from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES, CountingLineSpec
 from video_analytics.tracking.bytetrack_wrapper import TrackedObject
 
 _EPS = 1e-6
+VALID_ANCHOR_MODES = frozenset({"centroid", "bottom_center"})
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,7 @@ class CrossingEvent:
     video_time_s: float
     centroid: tuple[float, float]
     confidence: float
+    anchor_mode: str = "centroid"
 
 
 @dataclass(frozen=True)
@@ -70,6 +73,14 @@ def _point_on_segment(
         min(ax, bx) - _EPS <= px <= max(ax, bx) + _EPS
         and min(ay, by) - _EPS <= py <= max(ay, by) + _EPS
     )
+
+
+def _resolve_track_anchor(trk: TrackedObject, anchor_mode: str) -> tuple[float, float]:
+    """Compute counting anchor point (`centroid` or `bottom_center` = feet/tire contact)."""
+    if anchor_mode == "bottom_center":
+        x1, _y1, x2, y2 = trk.bbox_xyxy
+        return ((x1 + x2) * 0.5, float(y2))
+    return trk.centroid
 
 
 def _segments_intersect(
@@ -124,6 +135,17 @@ class VirtualLineCounter:
                 raise ValueError(
                     f"Line {spec.name!r} has invalid in_direction={spec.in_direction!r}"
                 )
+            anchor_mode = str(getattr(spec, "anchor_mode", "centroid")).strip().lower()
+            if anchor_mode not in VALID_ANCHOR_MODES:
+                raise ValueError(
+                    f"Line {spec.name!r} has invalid anchor_mode={anchor_mode!r}"
+                )
+            hysteresis_px = float(getattr(spec, "hysteresis_px", 0.0))
+            if hysteresis_px < 0.0:
+                raise ValueError(
+                    f"Line {spec.name!r} hysteresis_px must be >= 0, got {hysteresis_px}"
+                )
+            confirm_frames = max(1, int(getattr(spec, "confirm_frames", 1)))
             self._lines[lid] = CountingLineSpec(
                 line_id=lid,
                 name=spec.name,
@@ -131,10 +153,15 @@ class VirtualLineCounter:
                 frame_height=spec.frame_height,
                 coordinates=spec.coordinates,
                 in_direction=spec.in_direction,
+                anchor_mode=anchor_mode,
+                hysteresis_px=hysteresis_px,
+                confirm_frames=confirm_frames,
             )
 
-        # (line_id, tracker_track_id) -> (last_nonzero_side, anchor_centroid)
+        # (line_id, tracker_track_id) -> (last_outside_side, anchor_point)
         self._last_side: dict[tuple[int, int], tuple[int, tuple[float, float]]] = {}
+        # (line_id, tracker_track_id) -> (candidate_side, consecutive_frames_outside_band)
+        self._pending_cross: dict[tuple[int, int], tuple[int, int]] = {}
         self._counted: set[tuple[int, int]] = set()
         self._counts_by_class: dict[int, dict[str, int]] = {
             cid: {"IN": 0, "OUT": 0} for cid in EXPECTED_CAMPUS_CLASSES
@@ -150,6 +177,7 @@ class VirtualLineCounter:
 
     def reset(self) -> None:
         self._last_side.clear()
+        self._pending_cross.clear()
         self._counted.clear()
         for cid in self._counts_by_class:
             self._counts_by_class[cid]["IN"] = 0
@@ -194,16 +222,26 @@ class VirtualLineCounter:
             pt_a, pt_b = self.scaled_endpoints(lid, frame_size=frame_size)
             ax, ay = pt_a
             bx, by = pt_b
+            line_len = math.hypot(bx - ax, by - ay)
+            eff_hyst = float(spec.hysteresis_px)
+            eff_confirm = int(spec.confirm_frames)
 
             for trk in tracks:
                 key = (lid, trk.tracker_track_id)
                 if key in self._counted:
                     continue
 
-                cx, cy = trk.centroid
+                cx, cy = _resolve_track_anchor(trk, spec.anchor_mode)
                 cross_val = _cross_product(ax, ay, bx, by, cx, cy)
-                if abs(cross_val) <= _EPS:
-                    # Centroid landed strictly on the line; keep prior non-zero side & anchor
+                perp_dist = abs(cross_val) / max(_EPS, line_len)
+                in_deadband = (
+                    perp_dist <= eff_hyst
+                    if eff_hyst > 0.0
+                    else abs(cross_val) <= _EPS
+                )
+                if in_deadband:
+                    # Anchor lies on line / inside hysteresis band; hold origin & clear pending streak
+                    self._pending_cross.pop(key, None)
                     continue
 
                 curr_side = 1 if cross_val > 0.0 else -1
@@ -213,12 +251,27 @@ class VirtualLineCounter:
                     continue
 
                 prev_side, prev_pt = prev
-                if curr_side != prev_side and _segments_intersect(prev_pt, (cx, cy), pt_a, pt_b):
-                    if trk.frames_seen < self._min_track_frames:
-                        # Hold origin anchor until track persistence confirms non-reflection object
-                        continue
+                if curr_side == prev_side:
+                    self._pending_cross.pop(key, None)
+                    self._last_side[key] = (curr_side, (cx, cy))
+                    continue
+
+                if trk.frames_seen < self._min_track_frames:
+                    # Hold origin anchor until track persistence confirms non-reflection object
+                    self._pending_cross.pop(key, None)
+                    continue
+
+                cand_side, streak = self._pending_cross.get(key, (curr_side, 0))
+                streak = (streak + 1) if cand_side == curr_side else 1
+                self._pending_cross[key] = (curr_side, streak)
+                if streak < eff_confirm:
+                    # Keep pre-crossing anchor until target remains beyond hysteresis for confirm_frames
+                    continue
+
+                if _segments_intersect(prev_pt, (cx, cy), pt_a, pt_b):
                     direction = self._resolve_direction(spec, prev_side, curr_side)
                     self._counted.add(key)
+                    self._pending_cross.pop(key, None)
                     if trk.class_id not in self._counts_by_class:
                         self._counts_by_class[trk.class_id] = {"IN": 0, "OUT": 0}
                     self._counts_by_class[trk.class_id][direction] += 1
@@ -235,9 +288,11 @@ class VirtualLineCounter:
                             video_time_s=video_time_s,
                             centroid=(cx, cy),
                             confidence=trk.confidence,
+                            anchor_mode=spec.anchor_mode,
                         )
                     )
 
+                self._pending_cross.pop(key, None)
                 self._last_side[key] = (curr_side, (cx, cy))
 
         return emitted

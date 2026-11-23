@@ -16,3 +16,6 @@ cameras:
           - {x: 150, y: 420}
           - {x: 1130, y: 420}
         in_direction: "negative"
+        anchor_mode: "bottom_center"
+        hysteresis_px: 12.0
+        confirm_frames: 2

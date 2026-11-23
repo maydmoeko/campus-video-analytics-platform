@@ -299,6 +299,27 @@ def write_split_manifests(
         out_path.write_text(content, encoding="utf-8")
 
 
+def check_local_raw_assets(repo_root: Path | None = None) -> dict[str, object]:
+    """Inspect optional gitignored local raw media under `data/raw/video_records/2022-05-17_pm`."""
+    root = (Path(repo_root) if repo_root is not None else REPO_ROOT).resolve()
+    raw_session_dir = root / "data" / "raw" / "video_records" / "2022-05-17_pm"
+    if not raw_session_dir.is_dir():
+        return {"has_local_raw": False, "unique_clip_count": 0, "errors": []}
+
+    mp4_files = sorted(raw_session_dir.glob("*.mp4"))
+    errors: list[str] = []
+    if len(mp4_files) != 22:
+        errors.append(f"Expected 22 unique RTSP clips under {raw_session_dir}, found {len(mp4_files)}.")
+    for f in mp4_files:
+        if "192_1.168.10.2" in f.name:
+            errors.append(f"Duplicate malformed RTSP clip detected: {f.name}")
+    return {
+        "has_local_raw": True,
+        "unique_clip_count": len(mp4_files),
+        "errors": errors,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for frame extraction (`extract`) and split generation (`split`)."""
     parser = argparse.ArgumentParser(
@@ -381,8 +402,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_profile.add_argument("--no-dhash", action="store_true", help="Skip image decoding for 64-bit dHash check.")
     p_profile.add_argument("--max-hamming", type=int, default=4, help="Max dHash Hamming distance for duplicates.")
 
+    p_check = sub.add_parser(
+        "check-local",
+        help="Verify optional gitignored local raw videos without failing clean-clone CI.",
+    )
+    p_check.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root.")
+
     args = parser.parse_args(argv)
     root = Path(args.repo_root).resolve()
+
+    if args.command == "check-local":
+        res = check_local_raw_assets(root)
+        print(json.dumps(res, indent=2))
+        return 1 if res["errors"] else 0
 
     if args.command == "extract":
         if args.video is not None:
