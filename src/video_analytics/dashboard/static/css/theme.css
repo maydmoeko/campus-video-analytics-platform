@@ -213,13 +213,19 @@ body.cva-app-body {
   flex: 0 0 244px;
   height: 100%;
   min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 0.35rem 0.4rem 0.35rem 0.35rem;
+}
+
+.cva-sidebar-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  padding: 0.35rem 0.45rem 0.4rem 0.35rem;
+  padding-right: 0.2rem;
 }
 
 .cva-search-box {
@@ -229,8 +235,8 @@ body.cva-app-body {
   background-color: var(--cva-surface);
   border: 1px solid var(--cva-border);
   border-radius: 10px;
-  padding: 0.36rem 0.6rem;
-  margin-bottom: 0.95rem;
+  padding: 0.34rem 0.6rem;
+  margin-bottom: 0.7rem;
   box-shadow: var(--cva-card-shadow);
 }
 
@@ -260,28 +266,28 @@ body.cva-app-body {
 }
 
 .cva-nav-group-label {
-  font-size: 0.71rem;
+  font-size: 0.7rem;
   font-weight: 600;
   letter-spacing: 0.03em;
   color: var(--cva-muted);
-  padding: 0.55rem 0.65rem 0.28rem 0.65rem;
+  padding: 0.42rem 0.65rem 0.2rem 0.65rem;
 }
 
 .cva-nav-list {
   list-style: none;
   padding: 0;
-  margin: 0 0 0.35rem 0;
+  margin: 0 0 0.2rem 0;
 }
 
 .cva-nav-link {
   display: flex;
   align-items: center;
-  gap: 0.6rem;
-  padding: 0.46rem 0.68rem;
+  gap: 0.58rem;
+  padding: 0.38rem 0.65rem;
   border-radius: 9px;
   color: var(--cva-text-body);
   text-decoration: none;
-  font-size: 0.85rem;
+  font-size: 0.84rem;
   font-weight: 500;
   transition: background-color 0.14s ease, color 0.14s ease;
 }
@@ -305,11 +311,12 @@ body.cva-app-body {
 }
 
 .cva-sidebar-hw-card {
+  flex: 0 0 auto;
   background-color: var(--cva-surface);
   border: 1px solid var(--cva-border);
-  border-radius: 13px;
-  padding: 0.85rem;
-  margin-top: 1rem;
+  border-radius: 12px;
+  padding: 0.6rem 0.75rem;
+  margin-top: 0.5rem;
   box-shadow: var(--cva-card-shadow);
 }
 
@@ -864,6 +871,105 @@ body.cva-app-body {
 .cva-icon-action:hover {
   border-color: var(--cva-accent);
   color: var(--cva-accent);
+}
+
+/* SPEC-007 Data Studio Ergonomics: Field Labels, Video Posters, Progress Bars & Action Pills */
+.cva-field-label {
+  display: block;
+  font-size: 0.71rem;
+  font-weight: 600;
+  color: var(--cva-muted);
+  margin-bottom: 0.2rem;
+  letter-spacing: 0.01em;
+}
+
+.cva-underline-tab {
+  background: transparent;
+  border-top: none;
+  border-left: none;
+  border-right: none;
+  cursor: pointer;
+}
+
+.cva-thumb-video-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background-color: #0f172a;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.cva-thumb-video-wrap .cva-thumb-media {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.cva-play-badge-overlay {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: rgba(15, 23, 42, 0.74);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.cva-action-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.16rem 0.52rem;
+  border-radius: 7px;
+  border: 1px solid var(--cva-border);
+  background-color: var(--cva-surface-alt);
+  color: var(--cva-text);
+  font-size: 0.72rem;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease;
+}
+
+.cva-action-pill:hover {
+  border-color: var(--cva-accent);
+  color: var(--cva-accent);
+}
+
+.cva-bar-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background-color: var(--cva-surface-alt);
+  border: 1px solid var(--cva-border-soft);
+  overflow: hidden;
+}
+
+.cva-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background-color: var(--cva-accent);
+}
+
+.cva-info-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  border-radius: 12px;
+  background-color: var(--cva-accent-soft);
+  border: 1px solid var(--cva-border);
+  margin-bottom: 1rem;
 }
 
 @media (max-width: 991.98px) {

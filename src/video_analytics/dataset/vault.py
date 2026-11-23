@@ -21,6 +21,7 @@ import secrets
 import threading
 import time
 from typing import Any, BinaryIO
+from urllib.parse import quote
 
 import cv2
 
@@ -47,6 +48,25 @@ _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _VIDEO_EXTS = set(VALID_VIDEO_FILE_EXTS)
 _ALLOWED_MEDIA_EXTS = _IMAGE_EXTS | _VIDEO_EXTS
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_VLC_STAMP_RE = re.compile(
+    r"(?P<date>\d{4}-\d{2}-\d{2})-(?P<h>\d{2})h(?P<m>\d{2})m(?P<s>\d{2})s",
+    re.IGNORECASE,
+)
+_FRAME_NUM_RE = re.compile(r"_(f\d{4,6})(?:_syn_(night|fog|rain))?$", re.IGNORECASE)
+
+
+def format_vault_display_label(name: str, kind: str = "video") -> str:
+    """Return a concise, distinguishing title for vault cards (full path remains in tooltip)."""
+    stem = Path(name).stem
+    m = _VLC_STAMP_RE.search(stem)
+    if m:
+        return f"{m.group('date')} · {m.group('h')}:{m.group('m')}:{m.group('s')}"
+    if kind == "image":
+        fm = _FRAME_NUM_RE.search(stem)
+        if fm:
+            syn = f" · {fm.group(2)}" if fm.group(2) else ""
+            return f"{fm.group(1)}{syn}"
+    return stem if len(stem) <= 32 else f"{stem[:29]}..."
 
 
 def _iter_files_fast(root: Path, allowed_exts: set[str] | None = None) -> list[Path]:
@@ -93,12 +113,13 @@ def _count_nonempty_lines(lbl_path: Path) -> int:
 class DataVaultService:
     """Fast paginated indexer, media path guard, and atomic video uploader for `/vault`."""
 
-    def __init__(self, *, repo_root: Path, cache_ttl_s: float = 3.0) -> None:
+    def __init__(self, *, repo_root: Path, cache_ttl_s: float = 15.0) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.cache_ttl_s = float(cache_ttl_s)
         self._lock = threading.Lock()
         self._cached_at: float = 0.0
         self._cached_index: dict[str, list[dict[str, Any]]] | None = None
+        self._thumb_dir = self.repo_root / "data" / "interim" / "vault_thumbs"
 
     def invalidate_cache(self) -> None:
         with self._lock:
@@ -359,23 +380,124 @@ class DataVaultService:
             "trained_models": trained_items,
         }
 
-    def _get_index(
-        self, db_models: list[dict[str, Any]] | None = None
-    ) -> dict[str, list[dict[str, Any]]]:
+    def _get_fs_index(self) -> dict[str, list[dict[str, Any]]]:
+        """Return cached filesystem vault index (`15s` TTL, decoupled from DB overlay)."""
         now = time.monotonic()
         with self._lock:
             if (
-                db_models is None
-                and self._cached_index is not None
+                self._cached_index is not None
                 and (now - self._cached_at) < self.cache_ttl_s
             ):
                 return self._cached_index
-        built = self._build_index(db_models=db_models)
-        if db_models is None:
-            with self._lock:
-                self._cached_index = built
-                self._cached_at = now
+        built = self._build_index(db_models=None)
+        with self._lock:
+            self._cached_index = built
+            self._cached_at = now
         return built
+
+    def _overlay_trained_models(
+        self,
+        fs_trained: list[dict[str, Any]],
+        db_models: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        if not db_models:
+            return fs_trained
+        merged: list[dict[str, Any]] = []
+        seen_weights: set[str] = {f"models/weights/{sc}.pt" for sc in VALID_YOLO_SCALES}
+        for dm in db_models:
+            wp = str(dm.get("weights_path") or "")
+            w_abs = (self.repo_root / wp).resolve() if wp else None
+            exists_on_disk = bool(w_abs and w_abs.is_file())
+            if wp:
+                seen_weights.add(wp)
+            merged.append(
+                {
+                    "kind": "trained_model",
+                    "model_id": dm.get("model_id"),
+                    "name": f"{dm.get('name')} ({dm.get('version')})",
+                    "repo_path": wp or "models/weights/",
+                    "cached_locally": exists_on_disk,
+                    "size_bytes": int(w_abs.stat().st_size) if exists_on_disk and w_abs else 0,
+                    "gate_certified": bool(dm.get("gate_certified", False)),
+                    "precision": "FP32",
+                }
+            )
+        for item in fs_trained:
+            if item.get("repo_path") in seen_weights and item.get("kind") == "trained_model":
+                continue
+            merged.append(item)
+        return merged
+
+    def _get_index(
+        self, db_models: list[dict[str, Any]] | None = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        fs_idx = self._get_fs_index()
+        if not db_models:
+            return fs_idx
+        return {
+            **fs_idx,
+            "trained_models": self._overlay_trained_models(fs_idx["trained_models"], db_models),
+        }
+
+    def get_or_create_thumbnail(
+        self, rel_path: str, *, max_width: int = 320
+    ) -> Path:
+        """Generate and disk-cache a `max_width` JPEG thumbnail under `data/interim/vault_thumbs/`."""
+        src = self.resolve_media_file(rel_path)
+        st = src.stat()
+        safe_w = max(80, min(640, int(max_width)))
+        norm_rel = src.relative_to(self.repo_root).as_posix()
+        key = hashlib.sha1(
+            f"{norm_rel}|{st.st_mtime_ns}|{st.st_size}|{safe_w}".encode("utf-8")
+        ).hexdigest()
+        self._thumb_dir.mkdir(parents=True, exist_ok=True)
+        out_path = self._thumb_dir / f"{key}.jpg"
+        if out_path.is_file() and out_path.stat().st_size > 0:
+            return out_path
+
+        frame = None
+        ext = src.suffix.lower()
+        if ext in _VIDEO_EXTS:
+            cap = cv2.VideoCapture(str(src))
+            try:
+                if cap.isOpened():
+                    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                    target_idx = min(15, max(0, total_frames // 4)) if total_frames > 1 else 0
+                    if target_idx > 0:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, float(target_idx))
+                    ok, img = cap.read()
+                    if not ok or img is None:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                        ok, img = cap.read()
+                    if ok and img is not None:
+                        frame = img
+            finally:
+                cap.release()
+        else:
+            frame = cv2.imread(str(src), cv2.IMREAD_COLOR)
+
+        if frame is None:
+            raise FileNotFoundError(f"Unable to decode media preview: {norm_rel}")
+
+        h, w = frame.shape[:2]
+        if w > safe_w:
+            new_h = max(1, int(round(h * (safe_w / float(w)))))
+            frame = cv2.resize(frame, (safe_w, new_h), interpolation=cv2.INTER_AREA)
+
+        ok_enc, encoded = cv2.imencode(
+            ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+        )
+        if not ok_enc:
+            raise RuntimeError(f"Failed to encode JPEG thumbnail for {norm_rel}")
+
+        tmp_path = self._thumb_dir / f"._tmp_{key}_{secrets.token_hex(4)}.jpg"
+        try:
+            tmp_path.write_bytes(encoded.tobytes())
+            tmp_path.replace(out_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        return out_path
 
     def get_summary_counts(
         self, db_models: list[dict[str, Any]] | None = None
@@ -390,9 +512,10 @@ class DataVaultService:
         page: int = 1,
         per_page: int = 24,
         q: str = "",
+        tier: str = "all",
         db_models: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Return paginated items + category summary counts in `< 15 ms`."""
+        """Return paginated items + category/tier summary counts in `< 15 ms`."""
         cat = str(category or "raw_videos").strip()
         if cat not in VALID_VAULT_CATEGORIES:
             raise ConfigValidationError(
@@ -401,7 +524,20 @@ class DataVaultService:
 
         idx = self._get_index(db_models=db_models)
         summary = {c: len(idx.get(c, [])) for c in VALID_VAULT_CATEGORIES}
-        all_items = idx[cat]
+        cat_items = idx[cat]
+
+        tier_counts: dict[str, int] = {}
+        for it in cat_items:
+            t_key = str(it.get("dataset_tier") or "")
+            if t_key:
+                tier_counts[t_key] = tier_counts.get(t_key, 0) + 1
+
+        tier_norm = str(tier or "all").strip().lower()
+        all_items = cat_items
+        if tier_norm and tier_norm != "all":
+            all_items = [
+                it for it in all_items if str(it.get("dataset_tier") or "").lower() == tier_norm
+            ]
 
         q_norm = str(q or "").strip().lower()
         if q_norm:
@@ -433,12 +569,19 @@ class DataVaultService:
                 )
                 item["condition"] = m_entry.get("condition", "day")
                 item["is_hard_negative"] = bool(m_entry.get("is_hard_negative", False))
+            item["display_label"] = format_vault_display_label(
+                str(item.get("name") or ""), str(item.get("kind") or "")
+            )
             if item.get("kind") in {"video", "image"}:
-                item["media_url"] = f"/api/vault/media?path={item['repo_path']}"
+                enc_path = quote(str(item["repo_path"]), safe="/")
+                item["media_url"] = f"/api/vault/media?path={enc_path}"
+                item["thumb_url"] = f"/api/vault/thumb?path={enc_path}"
             hydrated.append(item)
 
         return {
             "category": cat,
+            "tier": tier_norm or "all",
+            "tier_counts": tier_counts,
             "page": safe_page,
             "per_page": safe_per_page,
             "total": total,

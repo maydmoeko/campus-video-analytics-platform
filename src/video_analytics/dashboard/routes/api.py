@@ -329,15 +329,37 @@ def api_vault_list_assets() -> tuple[Response, int] | Response:
     page_raw = request.args.get("page", "1")
     per_page_raw = request.args.get("per_page", "24")
     q = (request.args.get("q") or "").strip()
+    tier = (request.args.get("tier") or "all").strip()
     page = int(page_raw) if page_raw.isdigit() else 1
     per_page = int(per_page_raw) if per_page_raw.isdigit() else 24
     try:
         data = runtime.list_vault_assets(
-            category, page=page, per_page=per_page, q=q
+            category, page=page, per_page=per_page, q=q, tier=tier
         )
     except ConfigValidationError as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify(data), 200
+
+
+@api_bp.get("/api/vault/thumb")
+@roles_required("Admin")
+def api_vault_thumb() -> tuple[Response, int] | Response:
+    """Serve disk-cached 320px JPEG video poster or resized image thumbnail (`Admin` only, `[REQ-007-02]`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    rel_path = (request.args.get("path") or "").strip()
+    w_raw = (request.args.get("w") or "320").strip()
+    max_w = int(w_raw) if w_raw.isdigit() else 320
+    try:
+        thumb_path = runtime.vault.get_or_create_thumbnail(rel_path, max_width=max_w)
+    except ConfigValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 500
+    resp = send_file(thumb_path, mimetype="image/jpeg", conditional=True)
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
 
 
 @api_bp.get("/api/vault/media")
@@ -352,7 +374,10 @@ def api_vault_stream_media() -> tuple[Response, int] | Response:
         return jsonify({"error": str(exc)}), 400
     except FileNotFoundError as exc:
         return jsonify({"error": str(exc)}), 404
-    return send_file(media_path, conditional=True)
+    resp = send_file(media_path, conditional=True)
+    if media_path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}:
+        resp.headers["Cache-Control"] = "private, max-age=300"
+    return resp
 
 
 @api_bp.post("/api/media/upload")
@@ -443,6 +468,19 @@ def api_register_data_session() -> tuple[Response, int]:
     except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify(res), 201
+
+
+@api_bp.post("/api/data/sessions/scan")
+@roles_required("Admin")
+def api_scan_raw_clips_into_sessions() -> tuple[Response, int]:
+    """Idempotently scan & register unindexed `data/raw/` clips grouped by folder (`Admin` only, `[REQ-007-01]`)."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    payload = request.get_json(silent=True) or {}
+    try:
+        res = runtime.scan_and_register_raw_clips(payload)
+    except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(res), 200
 
 
 @api_bp.get("/api/datasets")

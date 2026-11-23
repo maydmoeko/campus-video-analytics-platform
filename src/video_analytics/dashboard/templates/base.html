@@ -64,7 +64,7 @@
 
   <div class="cva-app-shell">
     <aside id="cvaSidebar" class="cva-sidebar" aria-label="Primary Workspace Navigation">
-      <div>
+      <div class="cva-sidebar-scroll">
         <div class="cva-search-box">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
             class="cva-muted">
@@ -234,13 +234,13 @@
 
       {% if current_user and current_user.is_admin %}
       <div class="cva-sidebar-hw-card py-2 px-3"
-        title="{{ host_hw.gpu_name }} · {{ host_hw.cpu_cores_logical }} CPU threads · {{ host_hw.ram_total_gb }} GB RAM · Min GPU baseline: {{ host_hw.min_gpu_baseline }}">
+        title="CPU: {{ host_hw.cpu_name }} ({{ host_hw.cpu_cores_logical }}T) · RAM: {{ host_hw.ram_installed_gb }} GB installed ({{ host_hw.ram_total_gb }} GB usable) · GPU: {{ host_hw.gpu_name }} · Min CUDA baseline: {{ host_hw.min_gpu_baseline }}">
         <div class="d-flex align-items-center justify-content-between gap-1">
           <span class="small fw-semibold text-truncate">{{ host_hw.gpu_short_name }}</span>
           <span class="cva-soft-badge cva-icon-sky">{{ host_hw.precision_badge }}</span>
         </div>
-        <div class="cva-muted" style="font-size: 0.72rem;">
-          {{ host_hw.cpu_cores_logical }}T CPU · {{ host_hw.ram_total_gb|round(0)|int }} GB RAM{% if host_hw.vram_gb %} · {{ host_hw.vram_gb }} GB VRAM{% endif %}
+        <div class="cva-muted text-truncate" style="font-size: 0.71rem;">
+          {{ host_hw.cpu_cores_logical }}T · {{ host_hw.ram_installed_gb|round(0)|int }} GB RAM{% if host_hw.vram_gb %} · {{ host_hw.vram_gb }}G VRAM{% elif host_hw.display_gpu_name %} · {{ host_hw.display_vram_gb|round(0)|int if host_hw.display_vram_gb else '' }}G iGPU{% endif %}
         </div>
       </div>
       {% elif current_user and current_user.can_operate %}

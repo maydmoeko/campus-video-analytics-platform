@@ -172,6 +172,8 @@ def data_sessions_view() -> str:
         active_nav="sessions",
         sessions=runtime.list_video_sessions_and_clips(),
         available_clips=runtime.list_available_clips(),
+        unregistered_clips=runtime.list_unregistered_raw_clips(),
+        conditions=VALID_ANNOTATION_CONDITIONS,
         routing_ctx=runtime.get_model_routing_context(),
     )
 
@@ -236,14 +238,12 @@ def dataset_studio_view() -> str:
     """Admin-only Dataset Studio: Versions, Leakage Checks, Freeze & Health Check (`/dataset`)."""
     runtime = current_app.extensions["dashboard_runtime"]
     studio = runtime.load_dataset_studio_context()
-    stats = runtime.build_stats_payload()
     return render_template(
         "dataset.html",
         active_nav="dataset",
         studio=studio,
         datasets=runtime.list_datasets(),
         sessions=runtime.list_video_sessions_and_clips(),
-        stats=stats,
         campus_classes=EXPECTED_CAMPUS_CLASSES,
     )
 

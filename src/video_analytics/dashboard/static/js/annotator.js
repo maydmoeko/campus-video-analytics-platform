@@ -1,7 +1,8 @@
-/* CVAT Task Bridge + Multi-Source Sampler + Read-Only Box Preview (ADR-0003, SPEC-005) */
+/* CVAT Task Bridge + Multi-Source Sampler + Paginated QA Box Preview (ADR-0003, SPEC-005 + SPEC-007) */
 (function () {
   "use strict";
 
+  const PAGE_SIZE = 40;
   const CLASS_COLORS = {
     0: "#10b981",
     1: "#06b6d4",
@@ -14,6 +15,28 @@
   function getCsrfToken() {
     const meta = document.querySelector('meta[name="csrf-token"]');
     return meta ? meta.getAttribute("content") : "";
+  }
+
+  function escHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatShortFrameLabel(imageName, condition) {
+    const raw = String(imageName || "");
+    const m = raw.match(/_(f\d{4,6})(?:_syn_(night|fog|rain))?/i);
+    if (m) {
+      const tag = m[2] ? m[2] : (condition || "day");
+      return { primary: m[1], tag: tag };
+    }
+    const base = raw.replace(/\.[^.]+$/, "");
+    return {
+      primary: base.length > 22 ? base.slice(0, 19) + "..." : base,
+      tag: condition || "day",
+    };
   }
 
   async function apiJson(url, method, payload) {
@@ -51,18 +74,30 @@
 
     let frames = Array.isArray(initial.frames) ? initial.frames : [];
     let currentFilter = "all";
+    let currentSearch = "";
+    let currentQueuePage = 1;
     let activeFrameIdx = frames.length ? 0 : -1;
     let sourceMode = "file";
     let loadedImg = null;
+    let isBusy = false;
 
     const feedbackEl = document.getElementById("annotateFeedback");
     const frameListEl = document.getElementById("frameListContainer");
     const frameCountBadge = document.getElementById("frameCountBadge");
     const activeFrameTitle = document.getElementById("activeFrameTitle");
+    const activeFramePos = document.getElementById("activeFramePos");
+    const activeFrameLegend = document.getElementById("activeFrameLegend");
     const boxCountEl = document.getElementById("inspectorBoxCount");
     const videoInput = document.getElementById("extractVideoInput");
+    const nativeFpsInput = document.getElementById("extractNativeFps");
+    const sampleFpsInput = document.getElementById("extractSampleFps");
+    const strideBadge = document.getElementById("computedStrideBadge");
     const uploadBar = document.getElementById("annotateUploadBar");
     const uploadInput = document.getElementById("annotateUploadInput");
+    const frameSearchInput = document.getElementById("frameSearchInput");
+    const framePrevPageBtn = document.getElementById("framePrevPageBtn");
+    const frameNextPageBtn = document.getElementById("frameNextPageBtn");
+    const framePageReadout = document.getElementById("framePageReadout");
 
     function setFeedback(msg, isError) {
       if (!feedbackEl) return;
@@ -70,12 +105,36 @@
       feedbackEl.style.color = isError ? "#dc2626" : "";
     }
 
+    function setBusy(busy, label) {
+      isBusy = busy;
+      ["extractSubmitBtn", "autoLabelCurrentBtn", "autoLabelUnlabeledBtn", "finalizeDatasetBtn", "cvatImportZipBtn"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = busy;
+      });
+      if (busy && label) setFeedback(label, false);
+    }
+
+    function updateStridePreview() {
+      if (!strideBadge || !nativeFpsInput || !sampleFpsInput) return;
+      const n = Number(nativeFpsInput.value || 25);
+      const s = Number(sampleFpsInput.value || 2);
+      const stride = s > 0 ? Math.max(1, Math.round(n / s)) : 1;
+      strideBadge.textContent = "Stride ×" + stride;
+    }
+
+    if (nativeFpsInput) nativeFpsInput.addEventListener("input", updateStridePreview);
+    if (sampleFpsInput) sampleFpsInput.addEventListener("input", updateStridePreview);
+
     document.querySelectorAll("[data-source-mode]").forEach((pill) => {
       pill.addEventListener("click", function () {
         sourceMode = pill.getAttribute("data-source-mode") || "file";
         document.querySelectorAll("[data-source-mode]").forEach((p) => p.classList.remove("active"));
         pill.classList.add("active");
         if (uploadBar) uploadBar.classList.toggle("d-none", sourceMode !== "upload");
+        const natLbl = document.getElementById("extractNativeFpsLabel");
+        if (natLbl) {
+          natLbl.textContent = (sourceMode === "rtsp" || sourceMode === "webcam" || sourceMode === "phone") ? "Max Frames" : "Native FPS";
+        }
         if (!videoInput) return;
         if (sourceMode === "webcam") videoInput.value = "webcam:0";
         else if (sourceMode === "rtsp") videoInput.value = "rtsp://camera-host:554/stream";
@@ -105,19 +164,81 @@
       });
     }
 
+    function getFilteredIndices() {
+      const q = currentSearch.trim().toLowerCase();
+      const out = [];
+      for (let i = 0; i < frames.length; i++) {
+        const fr = frames[i];
+        const boxCnt = (fr.boxes || []).length;
+        if (currentFilter === "unlabeled" && boxCnt > 0) continue;
+        if (currentFilter === "labeled" && boxCnt === 0) continue;
+        if (q) {
+          const hay = ((fr.image_name || "") + " " + (fr.condition || "")).toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        out.push(i);
+      }
+      return out;
+    }
+
+    function updateFilterCounts() {
+      let labeled = 0;
+      for (let i = 0; i < frames.length; i++) {
+        if ((frames[i].boxes || []).length > 0) labeled += 1;
+      }
+      const allEl = document.getElementById("filterCountAll");
+      const unlEl = document.getElementById("filterCountUnlabeled");
+      const labEl = document.getElementById("filterCountLabeled");
+      if (allEl) allEl.textContent = String(frames.length);
+      if (unlEl) unlEl.textContent = String(frames.length - labeled);
+      if (labEl) labEl.textContent = String(labeled);
+      if (frameCountBadge) frameCountBadge.textContent = String(frames.length);
+    }
+
+    function renderActiveLegend(boxes) {
+      if (!activeFrameLegend) return;
+      if (!boxes || !boxes.length) {
+        activeFrameLegend.textContent = "Read-only QA box overlay (0 boxes — click Auto-Label or edit inside local CVAT)";
+        return;
+      }
+      const counts = {};
+      boxes.forEach((b) => {
+        counts[b.class_id] = (counts[b.class_id] || 0) + 1;
+      });
+      activeFrameLegend.innerHTML = Object.keys(counts)
+        .map((cid) => {
+          const col = CLASS_COLORS[cid] || "#3b82f6";
+          const name = escHtml(campusClasses[cid] || String(cid));
+          return (
+            '<span class="cva-soft-badge" style="background:var(--cva-surface-alt);border:1px solid var(--cva-border);">' +
+            '<span class="cva-class-dot me-1" style="background:' +
+            col +
+            ';"></span>' +
+            name +
+            " ×" +
+            counts[cid] +
+            "</span>"
+          );
+        })
+        .join("");
+    }
+
     function renderReadOnlyPreview() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       if (!loadedImg || activeFrameIdx < 0 || !frames[activeFrameIdx]) {
-        ctx.fillStyle = "#f1f5f9";
+        ctx.fillStyle = "#0f172a";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.fillStyle = "#64748b";
-        ctx.font = "14px sans-serif";
-        ctx.fillText("Select an extracted frame for read-only QA box overlay.", 24, 36);
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "15px sans-serif";
+        ctx.fillText("Select an extracted frame for read-only QA box overlay.", 24, 40);
+        if (boxCountEl) boxCountEl.textContent = "0";
+        renderActiveLegend([]);
         return;
       }
       ctx.drawImage(loadedImg, 0, 0, canvas.width, canvas.height);
       const boxes = frames[activeFrameIdx].boxes || [];
       if (boxCountEl) boxCountEl.textContent = String(boxes.length);
+      renderActiveLegend(boxes);
 
       boxes.forEach((b) => {
         const x = (b.xc - b.w * 0.5) * canvas.width;
@@ -142,12 +263,17 @@
         activeFrameIdx = -1;
         loadedImg = null;
         if (activeFrameTitle) activeFrameTitle.textContent = "—";
+        if (activeFramePos) activeFramePos.textContent = "0 / 0";
         renderReadOnlyPreview();
         return;
       }
       activeFrameIdx = idx;
       const fr = frames[idx];
-      if (activeFrameTitle) activeFrameTitle.textContent = fr.image_name;
+      if (activeFrameTitle) {
+        activeFrameTitle.textContent = fr.image_name;
+        activeFrameTitle.title = fr.image_name;
+      }
+      if (activeFramePos) activeFramePos.textContent = (idx + 1) + " / " + frames.length;
       const img = new Image();
       img.onload = function () {
         loadedImg = img;
@@ -159,19 +285,44 @@
 
     function renderFrameList() {
       if (!frameListEl) return;
-      if (frameCountBadge) frameCountBadge.textContent = String(frames.length);
+      updateFilterCounts();
+      const indices = getFilteredIndices();
+      const totalPages = Math.max(1, Math.ceil(indices.length / PAGE_SIZE));
+      if (currentQueuePage > totalPages) currentQueuePage = totalPages;
+      if (currentQueuePage < 1) currentQueuePage = 1;
+
+      const start = (currentQueuePage - 1) * PAGE_SIZE;
+      const slice = indices.slice(start, start + PAGE_SIZE);
+
+      if (framePageReadout) framePageReadout.textContent = currentQueuePage + " / " + totalPages;
+      if (framePrevPageBtn) framePrevPageBtn.disabled = currentQueuePage <= 1;
+      if (frameNextPageBtn) frameNextPageBtn.disabled = currentQueuePage >= totalPages;
+
       frameListEl.innerHTML = "";
-      frames.forEach((fr, idx) => {
+      if (!slice.length) {
+        frameListEl.innerHTML = '<div class="text-center cva-muted small py-3">No matching frames</div>';
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      slice.forEach((idx) => {
+        const fr = frames[idx];
         const boxCnt = (fr.boxes || []).length;
-        if (currentFilter === "unlabeled" && boxCnt > 0) return;
-        if (currentFilter === "labeled" && boxCnt === 0) return;
+        const shortMeta = formatShortFrameLabel(fr.image_name, fr.condition);
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "cva-nav-link w-100 text-start justify-content-between py-1 px-2 mb-1 " + (idx === activeFrameIdx ? "active" : "");
-        btn.innerHTML = '<span class="text-truncate small">' + fr.image_name + '</span><span class="cva-soft-badge cva-icon-sky">' + boxCnt + "</span>";
+        btn.className = "cva-frame-item " + (idx === activeFrameIdx ? "active" : "");
+        btn.title = fr.image_name;
+        btn.innerHTML =
+          '<span class="d-inline-flex align-items-center gap-2 text-truncate">' +
+          '<code class="small">' + escHtml(shortMeta.primary) + "</code>" +
+          '<span class="cva-muted" style="font-size:0.71rem;">' + escHtml(shortMeta.tag) + "</span>" +
+          "</span>" +
+          '<span class="cva-soft-badge ' + (boxCnt > 0 ? "cva-icon-mint" : "cva-icon-sky") + '">' + boxCnt + "</span>";
         btn.addEventListener("click", () => selectFrame(idx));
-        frameListEl.appendChild(btn);
+        frag.appendChild(btn);
       });
+      frameListEl.appendChild(frag);
     }
 
     async function refreshFrames() {
@@ -185,66 +336,140 @@
     document.querySelectorAll("[data-frame-filter]").forEach((chip) => {
       chip.addEventListener("click", function () {
         currentFilter = chip.getAttribute("data-frame-filter") || "all";
+        currentQueuePage = 1;
         document.querySelectorAll("[data-frame-filter]").forEach((c) => c.classList.remove("active"));
         chip.classList.add("active");
         renderFrameList();
       });
     });
 
+    if (frameSearchInput) {
+      frameSearchInput.addEventListener("input", function () {
+        currentSearch = frameSearchInput.value || "";
+        currentQueuePage = 1;
+        renderFrameList();
+      });
+    }
+
+    if (framePrevPageBtn) {
+      framePrevPageBtn.addEventListener("click", function () {
+        if (currentQueuePage > 1) {
+          currentQueuePage -= 1;
+          renderFrameList();
+        }
+      });
+    }
+    if (frameNextPageBtn) {
+      frameNextPageBtn.addEventListener("click", function () {
+        currentQueuePage += 1;
+        renderFrameList();
+      });
+    }
+
+    function stepFrame(delta) {
+      const indices = getFilteredIndices();
+      if (!indices.length) return;
+      const curPos = indices.indexOf(activeFrameIdx);
+      const nextPos = curPos < 0 ? 0 : Math.max(0, Math.min(indices.length - 1, curPos + delta));
+      const nextIdx = indices[nextPos];
+      currentQueuePage = Math.floor(nextPos / PAGE_SIZE) + 1;
+      selectFrame(nextIdx);
+    }
+
     const prevBtn = document.getElementById("prevFrameBtn");
     const nextBtn = document.getElementById("nextFrameBtn");
-    if (prevBtn) prevBtn.addEventListener("click", () => activeFrameIdx > 0 && selectFrame(activeFrameIdx - 1));
-    if (nextBtn) nextBtn.addEventListener("click", () => activeFrameIdx + 1 < frames.length && selectFrame(activeFrameIdx + 1));
+    if (prevBtn) prevBtn.addEventListener("click", () => stepFrame(-1));
+    if (nextBtn) nextBtn.addEventListener("click", () => stepFrame(1));
+
+    document.addEventListener("keydown", function (ev) {
+      const tag = (document.activeElement && document.activeElement.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        stepFrame(-1);
+      } else if (ev.key === "ArrowRight") {
+        ev.preventDefault();
+        stepFrame(1);
+      }
+    });
 
     const extractForm = document.getElementById("extractFramesForm");
     if (extractForm) {
       extractForm.addEventListener("submit", async function (ev) {
         ev.preventDefault();
+        if (isBusy) return;
         const srcVal = (videoInput && videoInput.value.trim()) || "";
-        const nativeFps = Number(document.getElementById("extractNativeFps").value || 25);
-        const sampleFps = Number(document.getElementById("extractSampleFps").value || 5);
+        const nativeFps = Number(nativeFpsInput ? nativeFpsInput.value : 25);
+        const sampleFps = Number(sampleFpsInput ? sampleFpsInput.value : 2);
         const condition = document.getElementById("extractConditionSelect").value || "day";
         const isLive = sourceMode === "rtsp" || sourceMode === "webcam" || sourceMode === "phone";
         const endpoint = isLive ? "/api/annotate/capture-source" : "/api/annotate/extract";
         const payload = isLive
           ? { source_uri: srcVal, sample_fps: sampleFps, max_frames: Math.round(nativeFps), condition }
           : { video_path: srcVal, native_fps: nativeFps, sample_fps: sampleFps, condition };
-        const res = await apiJson(endpoint, "POST", payload);
-        if (!res.ok) {
-          setFeedback(res.data.error || "Extraction failed.", true);
-          return;
+        setBusy(true, "Sampling frames from " + srcVal + "...");
+        try {
+          const res = await apiJson(endpoint, "POST", payload);
+          if (!res.ok) {
+            setFeedback(res.data.error || "Extraction failed.", true);
+            return;
+          }
+          setFeedback("Sampled " + (res.data.extracted_images || []).length + " frames.", false);
+          await refreshFrames();
+        } finally {
+          setBusy(false);
         }
-        setFeedback("Sampled " + (res.data.extracted_images || []).length + " frames.", false);
-        await refreshFrames();
       });
     }
 
     async function runAutoLabel(targetImages) {
-      if (!targetImages.length) return;
-      const scale = (document.getElementById("autoModelScaleSelect") || {}).value || "yolov8m";
-      const conf = Number((document.getElementById("autoConfInput") || {}).value || 0.25);
-      const res = await apiJson("/api/annotate/auto-label", "POST", {
-        images: targetImages,
-        model_scale: scale,
-        conf_threshold: conf,
-      });
-      if (!res.ok) {
-        setFeedback(res.data.error || "Auto-label failed.", true);
+      if (isBusy) return;
+      if (!targetImages.length) {
+        setFeedback("No unlabeled frames remaining. Select a single frame to re-label or edit inside local CVAT.", false);
         return;
       }
-      setFeedback("COCO auto-labeled " + targetImages.length + " frame(s). Export ZIP to CVAT for edits.", false);
-      await refreshFrames();
+      const scale = (document.getElementById("autoModelScaleSelect") || {}).value || "yolov8m";
+      const conf = Number((document.getElementById("autoConfInput") || {}).value || 0.25);
+      setBusy(true, "Running COCO (" + scale + ") on " + targetImages.length + " frame(s)...");
+      try {
+        const res = await apiJson("/api/annotate/auto-label", "POST", {
+          images: targetImages,
+          model_scale: scale,
+          conf_threshold: conf,
+        });
+        if (!res.ok) {
+          setFeedback(res.data.error || "Auto-label failed.", true);
+          return;
+        }
+        setFeedback("COCO auto-labeled " + targetImages.length + " frame(s). Export ZIP to CVAT for human QA.", false);
+        await refreshFrames();
+      } finally {
+        setBusy(false);
+      }
     }
 
     const autoCurBtn = document.getElementById("autoLabelCurrentBtn");
     const autoAllBtn = document.getElementById("autoLabelUnlabeledBtn");
     const finBtn = document.getElementById("finalizeDatasetBtn");
     if (autoCurBtn) autoCurBtn.addEventListener("click", () => activeFrameIdx >= 0 && runAutoLabel([frames[activeFrameIdx].image_name]));
-    if (autoAllBtn) autoAllBtn.addEventListener("click", () => runAutoLabel(frames.map((f) => f.image_name)));
+    if (autoAllBtn) {
+      autoAllBtn.addEventListener("click", function () {
+        const unlabeledNames = frames
+          .filter((f) => !(f.boxes || []).length)
+          .map((f) => f.image_name);
+        runAutoLabel(unlabeledNames);
+      });
+    }
     if (finBtn) {
       finBtn.addEventListener("click", async function () {
-        const res = await apiJson("/api/annotate/finalize", "POST", {});
-        setFeedback(res.ok ? "Rebuilt leakage-free splits & profile." : (res.data.error || "Finalize failed."), !res.ok);
+        if (isBusy) return;
+        setBusy(true, "Rebuilding leakage-free 64/20/16 splits and health profile...");
+        try {
+          const res = await apiJson("/api/annotate/finalize", "POST", {});
+          setFeedback(res.ok ? "Rebuilt leakage-free splits & profile." : (res.data.error || "Finalize failed."), !res.ok);
+        } finally {
+          setBusy(false);
+        }
       });
     }
 
@@ -254,6 +479,10 @@
         ev.preventDefault();
         const sel = document.getElementById("cvatTaskSessionSelect");
         const opt = sel && sel.selectedOptions[0];
+        if (!sel || !sel.value) {
+          setFeedback("Register a video session first under Videos & Frames.", true);
+          return;
+        }
         const split = document.getElementById("cvatTaskSplitSelect").value;
         const res = await apiJson("/api/annotation-tasks", "POST", {
           session_id: Number(sel.value),
@@ -266,31 +495,62 @@
       });
     }
 
+    document.querySelectorAll(".js-prelabel-task").forEach((btn) => {
+      btn.addEventListener("click", async function () {
+        if (isBusy) return;
+        const taskId = btn.getAttribute("data-task-id");
+        if (!taskId) return;
+        const scale = (document.getElementById("autoModelScaleSelect") || {}).value || "yolov8m";
+        const conf = Number((document.getElementById("autoConfInput") || {}).value || 0.25);
+        setBusy(true, "Pre-labeling CVAT Task #" + taskId + "...");
+        try {
+          const res = await apiJson("/api/annotation-tasks/" + encodeURIComponent(taskId) + "/prelabel", "POST", {
+            model_scale: scale,
+            conf_threshold: conf,
+          });
+          if (!res.ok) setFeedback(res.data.error || "Task pre-label failed.", true);
+          else window.location.reload();
+        } finally {
+          setBusy(false);
+        }
+      });
+    });
+
     const importBtn = document.getElementById("cvatImportZipBtn");
     if (importBtn) {
       importBtn.addEventListener("click", async function () {
+        if (isBusy) return;
         const taskId = document.getElementById("importTaskIdSelect").value;
         const fileEl = document.getElementById("cvatImportZipInput");
         const file = fileEl && fileEl.files && fileEl.files[0];
-        if (!taskId || !file) return;
+        if (!taskId || !file) {
+          setFeedback("Select a CVAT task and choose a reviewed YOLO ZIP archive first.", true);
+          return;
+        }
         const fd = new FormData();
         fd.append("file", file);
-        const resp = await fetch("/api/annotation-tasks/" + encodeURIComponent(taskId) + "/import-cvat", {
-          method: "POST",
-          headers: { "X-CSRF-Token": getCsrfToken() },
-          body: fd,
-        });
-        const data = await resp.json().catch(() => ({}));
-        const sumEl = document.getElementById("cvatImportSummary");
-        if (sumEl) {
-          sumEl.textContent = resp.ok
-            ? "Imported " + data.labeled_frames + " frames, " + (data.quarantined || []).length + " quarantined."
-            : (data.error || "Import failed.");
+        setBusy(true, "Importing & validating CVAT YOLO ZIP...");
+        try {
+          const resp = await fetch("/api/annotation-tasks/" + encodeURIComponent(taskId) + "/import-cvat", {
+            method: "POST",
+            headers: { "X-CSRF-Token": getCsrfToken() },
+            body: fd,
+          });
+          const data = await resp.json().catch(() => ({}));
+          const sumEl = document.getElementById("cvatImportSummary");
+          if (sumEl) {
+            sumEl.textContent = resp.ok
+              ? "Imported " + data.labeled_frames + " frames, " + (data.quarantined || []).length + " quarantined."
+              : (data.error || "Import failed.");
+          }
+          await refreshFrames();
+        } finally {
+          setBusy(false);
         }
-        await refreshFrames();
       });
     }
 
+    updateStridePreview();
     renderFrameList();
     if (frames.length) selectFrame(0);
     else renderReadOnlyPreview();
