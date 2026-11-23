@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from video_analytics.common.hardware import detect_host_hardware
 from video_analytics.storage.models import Role, User
 from video_analytics.storage.session import session_scope
 
@@ -72,16 +73,22 @@ class AdminOpsServiceMixin:
             user.locked_until = None
             return {"user_id": int(user.user_id), "username": user.username, "unlocked": True}
 
+    def get_host_hardware_summary(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Return detected host GPU/CPU/RAM/precision profile for dashboard UI and API."""
+        return detect_host_hardware(force_refresh=force_refresh).to_dict()
+
     def get_system_health(self) -> dict[str, Any]:
-        """Return GPU/FP32, DB dialect, CVAT config, disk usage, and active worker health."""
+        """Return detected host GPU/CPU/precision, DB dialect, CVAT config, disk usage, and active worker health."""
         total_b, _used_b, free_b = shutil.disk_usage(self.repo_root)
         active_job = next(
             (j for j in self.list_training_jobs(limit=5) if j["status"] == "running"),
             None,
         )
+        hw = self.get_host_hardware_summary()
         return {
-            "gpu_target": "NVIDIA GeForce GTX 1080 (Pascal GP104)",
-            "precision_mode": "FP32 (amp=False, half=False)",
+            "gpu_target": hw["gpu_name"],
+            "precision_mode": hw["precision_summary"],
+            "hardware": hw,
             "db_dialect": self.engine.dialect.name,
             "cvat": {
                 "enabled": bool(self.lifecycle_config.annotation_cvat.cvat_url),

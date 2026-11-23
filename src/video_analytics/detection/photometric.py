@@ -28,11 +28,17 @@ class PhotometricPreconditioner:
         clahe_luma_threshold: float = 65.0,
         clahe_clip_limit: float = 2.0,
         tile_grid_size: tuple[int, int] = (8, 8),
+        enable_weather_dehaze: bool = False,
+        haze_contrast_threshold: float = 28.0,
+        haze_min_channel_threshold: float = 145.0,
     ) -> None:
         self.enable_low_light_clahe = bool(enable_low_light_clahe)
         self.clahe_luma_threshold = float(clahe_luma_threshold)
         self.clahe_clip_limit = max(0.5, float(clahe_clip_limit))
         self.tile_grid_size = tile_grid_size
+        self.enable_weather_dehaze = bool(enable_weather_dehaze)
+        self.haze_contrast_threshold = float(haze_contrast_threshold)
+        self.haze_min_channel_threshold = float(haze_min_channel_threshold)
         self._clahe = cv2.createCLAHE(
             clipLimit=self.clahe_clip_limit,
             tileGridSize=self.tile_grid_size,
@@ -44,31 +50,64 @@ class PhotometricPreconditioner:
             enable_low_light_clahe=cfg.enable_low_light_clahe,
             clahe_luma_threshold=cfg.clahe_luma_threshold,
             clahe_clip_limit=cfg.clahe_clip_limit,
+            enable_weather_dehaze=getattr(cfg, "enable_weather_dehaze", False),
         )
 
     @staticmethod
-    def estimate_mean_luma(frame_bgr: np.ndarray) -> float:
-        """Estimate ITU-R BT.601 luminance via `8x` spatial stride (`< 0.1 ms`)."""
+    def estimate_luma_stats(frame_bgr: np.ndarray) -> tuple[float, float, float]:
+        """Return `(mean_luma, luma_std, dark_channel_mean)` via `8x` stride (`< 0.15 ms`)."""
         sub = frame_bgr[::8, ::8]
         b = sub[:, :, 0].astype(np.float32)
         g = sub[:, :, 1].astype(np.float32)
         r = sub[:, :, 2].astype(np.float32)
-        return float((0.114 * b + 0.587 * g + 0.299 * r).mean())
+        luma = 0.114 * b + 0.587 * g + 0.299 * r
+        dark_mean = float(np.minimum(np.minimum(b, g), r).mean())
+        return float(luma.mean()), float(luma.std()), dark_mean
 
-    def apply_with_meta(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
-        """Return `(conditioned_frame, clahe_applied)` without mutating `frame_bgr`."""
-        if not self.enable_low_light_clahe:
-            return frame_bgr, False
+    @staticmethod
+    def estimate_mean_luma(frame_bgr: np.ndarray) -> float:
+        """Estimate ITU-R BT.601 luminance via `8x` spatial stride (`< 0.1 ms`)."""
+        mean_luma, _, _ = PhotometricPreconditioner.estimate_luma_stats(frame_bgr)
+        return mean_luma
 
-        mean_luma = self.estimate_mean_luma(frame_bgr)
-        if mean_luma >= self.clahe_luma_threshold:
-            return frame_bgr, False
-
+    def _apply_lab_clahe(self, frame_bgr: np.ndarray) -> np.ndarray:
         lab = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2LAB)
         l_chan, a_chan, b_chan = cv2.split(lab)
         l_enhanced = self._clahe.apply(l_chan)
         merged = cv2.merge((l_enhanced, a_chan, b_chan))
-        return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR), True
+        return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+
+    def _apply_fog_dehaze(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Fast atmospheric veil reduction + LAB-CLAHE contrast recovery for foggy/hazy scenes."""
+        dark_ch = np.min(frame_bgr, axis=2)
+        # Estimate atmospheric veil from 5th percentile of dark channel (safe against over-darkening)
+        veil = float(np.percentile(dark_ch[::4, ::4], 5)) * 0.65
+        scale = 255.0 / max(40.0, 255.0 - veil)
+        recovered = np.clip((frame_bgr.astype(np.float32) - veil) * scale, 0.0, 255.0).astype(
+            np.uint8
+        )
+        return self._apply_lab_clahe(recovered)
+
+    def apply_adaptive_weather(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, str]:
+        """Return `(conditioned_frame, mode)` where mode is `low_light_clahe`, `fog_dehaze`, or `passthrough`."""
+        mean_luma, luma_std, dark_mean = self.estimate_luma_stats(frame_bgr)
+        if self.enable_low_light_clahe and mean_luma < self.clahe_luma_threshold:
+            return self._apply_lab_clahe(frame_bgr), "low_light_clahe"
+
+        if (
+            self.enable_weather_dehaze
+            and luma_std > 1.0
+            and luma_std < self.haze_contrast_threshold
+            and dark_mean >= self.haze_min_channel_threshold
+        ):
+            return self._apply_fog_dehaze(frame_bgr), "fog_dehaze"
+
+        return frame_bgr, "passthrough"
+
+    def apply_with_meta(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
+        """Return `(conditioned_frame, enhancement_applied)` without mutating `frame_bgr`."""
+        out, mode = self.apply_adaptive_weather(frame_bgr)
+        return out, mode != "passthrough"
 
     def apply(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Apply low-light `LAB-CLAHE` if frame luminance falls below `clahe_luma_threshold`."""

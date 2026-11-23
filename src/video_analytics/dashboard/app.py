@@ -156,6 +156,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             "current_user": getattr(g, "current_user", None),
             "csrf_token": get_or_create_csrf_token,
             "show_all_studios": show_all,
+            "host_hw": runtime.get_host_hardware_summary(),
         }
 
     app.register_blueprint(views_bp)

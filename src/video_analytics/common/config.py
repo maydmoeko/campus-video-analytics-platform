@@ -132,6 +132,7 @@ class PhotometricConfig:
     enable_low_light_clahe: bool = True
     clahe_luma_threshold: float = 65.0
     clahe_clip_limit: float = 2.0
+    enable_weather_dehaze: bool = False
     min_box_area_px: float = 36.0
     max_aspect_ratio: float = 6.5
     roi_polygon_normalized: tuple[tuple[float, float], ...] = ()
@@ -533,6 +534,7 @@ def load_lifecycle_config(path: str | Path | None = None) -> LifecycleConfig:
             enable_low_light_clahe=bool(ph_raw.get("enable_low_light_clahe", True)),
             clahe_luma_threshold=float(ph_raw.get("clahe_luma_threshold", 65.0)),
             clahe_clip_limit=float(ph_raw.get("clahe_clip_limit", 2.0)),
+            enable_weather_dehaze=bool(ph_raw.get("enable_weather_dehaze", False)),
             min_box_area_px=float(ph_raw.get("min_box_area_px", 36.0)),
             max_aspect_ratio=float(ph_raw.get("max_aspect_ratio", 6.5)),
             roi_polygon_normalized=tuple(poly_pts),
@@ -584,6 +586,7 @@ def save_lifecycle_config(cfg: LifecycleConfig, path: str | Path | None = None) 
                 "enable_low_light_clahe": bool(cfg.photometric.enable_low_light_clahe),
                 "clahe_luma_threshold": float(cfg.photometric.clahe_luma_threshold),
                 "clahe_clip_limit": float(cfg.photometric.clahe_clip_limit),
+                "enable_weather_dehaze": bool(cfg.photometric.enable_weather_dehaze),
                 "min_box_area_px": float(cfg.photometric.min_box_area_px),
                 "max_aspect_ratio": float(cfg.photometric.max_aspect_ratio),
                 "roi_polygon_normalized": [

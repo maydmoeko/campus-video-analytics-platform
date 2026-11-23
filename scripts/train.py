@@ -34,6 +34,7 @@ from video_analytics.common.config import (  # noqa: E402
     ConfigValidationError,
     load_model_config,
 )
+from video_analytics.common.hardware import detect_host_hardware  # noqa: E402
 from video_analytics.common.logging import configure_logging, get_logger  # noqa: E402
 from video_analytics.common.process_lock import acquire_gpu_training_lock  # noqa: E402
 from video_analytics.storage.models import (  # noqa: E402
@@ -97,10 +98,15 @@ def build_train_kwargs(
     fliplr: float | None = None,
     amp: bool = False,
     half: bool = False,
+    allow_tensor_core_amp: bool = False,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Validate and construct Ultralytics `YOLO.train(...)` keyword arguments in FP32."""
-    if amp is not False or half is not False:
+    """Validate and construct Ultralytics `YOLO.train(...)` keyword arguments.
+
+    Enforces FP32 (`amp=False`, `half=False`) on Pascal GTX 1080 / CPU hosts while
+    unlocking Tensor-Core `amp=True` when `allow_tensor_core_amp=True` on CC >= 7.0 GPUs.
+    """
+    if (amp is not False or half is not False) and not allow_tensor_core_amp:
         raise ConfigValidationError(
             "GTX 1080 Pascal GP104 requires FP32 training (amp=False and half=False)."
         )
@@ -114,9 +120,9 @@ def build_train_kwargs(
         raise ConfigValidationError(f"imgsz must be >= 320, got {imgsz}")
     if batch <= 0:
         raise ConfigValidationError(f"batch must be > 0, got {batch}")
-    if profile is not None and profile not in {"standard", "campus_lighting"}:
+    if profile is not None and profile not in {"standard", "campus_lighting", "all_weather"}:
         raise ConfigValidationError(
-            f"Unsupported training profile {profile!r}; expected 'standard' or 'campus_lighting'."
+            f"Unsupported training profile {profile!r}; expected 'standard', 'campus_lighting', or 'all_weather'."
         )
 
     root = repo_root or REPO_ROOT
@@ -125,7 +131,7 @@ def build_train_kwargs(
     if not yaml_file.is_file():
         raise ConfigValidationError(f"Dataset YAML not found: {yaml_file}")
 
-    run_name = name or f"{scale}_campus6_fp32"
+    run_name = name or f"{scale}_campus6_{'amp' if amp else 'fp32'}"
     out: dict[str, Any] = {
         "data": str(yaml_file),
         "epochs": int(epochs),
@@ -134,8 +140,8 @@ def build_train_kwargs(
         "seed": int(seed),
         "rect": bool(rect),
         "device": str(device),
-        "amp": False,
-        "half": False,
+        "amp": bool(amp),
+        "half": bool(half),
         "project": str(root / project),
         "name": run_name,
         "exist_ok": True,
@@ -147,6 +153,17 @@ def build_train_kwargs(
                 "hsv_s": 0.65,
                 "hsv_v": 0.45,
                 "erasing": 0.25,
+                "mosaic": 1.0,
+                "fliplr": 0.5,
+            }
+        )
+    elif profile == "all_weather":
+        out.update(
+            {
+                "hsv_h": 0.02,
+                "hsv_s": 0.75,
+                "hsv_v": 0.55,
+                "erasing": 0.35,
                 "mosaic": 1.0,
                 "fliplr": 0.5,
             }
@@ -308,9 +325,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--git-commit", default=None)
     parser.add_argument(
         "--profile",
-        choices=["standard", "campus_lighting"],
+        choices=["standard", "campus_lighting", "all_weather"],
         default="campus_lighting",
         help="Photometric training augmentation preset (default: campus_lighting).",
+    )
+    parser.add_argument(
+        "--precision",
+        choices=["auto", "fp32", "amp"],
+        default="auto",
+        help="Precision policy: auto uses FP16/AMP on Tensor-Core GPUs (CC>=7.0) and FP32 on Pascal/CPU.",
     )
     parser.add_argument("--device", default=None)
     parser.add_argument(
@@ -347,13 +370,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     eff_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
 
     base_cfg = load_model_config(eff_root / "configs" / "model.yaml")
+    host_hw = detect_host_hardware()
     scale = args.scale
     epochs = args.epochs
     imgsz = args.imgsz
     batch = args.batch
     seed = args.seed
     rect = args.rect
-    device = args.device or base_cfg.device
+    raw_device = args.device or base_cfg.device
+    device = host_hw.recommended_device if str(raw_device).strip().lower() == "auto" else str(raw_device)
     rel_data_yaml = _to_repo_relative(args.data_yaml, repo_root=eff_root)
 
     resolved_dataset_id: int | None = args.dataset_id
@@ -402,9 +427,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     scale = scale or base_cfg.scale
     epochs = int(epochs) if epochs is not None else 50
     imgsz = int(imgsz) if imgsz is not None else int(base_cfg.imgsz)
-    batch = int(batch) if batch is not None else 8
+    batch = int(batch) if batch is not None else (host_hw.recommended_batch_size if host_hw.has_cuda else 8)
     seed = int(seed) if seed is not None else 42
     rect = True if rect is None else bool(rect)
+
+    prec_mode = str(getattr(args, "precision", "auto") or "auto").strip().lower()
+    if prec_mode == "amp":
+        eff_amp = True
+        allow_tc_amp = host_hw.supports_tensor_core_fp16
+    elif prec_mode == "fp32":
+        eff_amp = False
+        allow_tc_amp = False
+    else:
+        eff_amp = host_hw.supports_tensor_core_fp16
+        allow_tc_amp = host_hw.supports_tensor_core_fp16
 
     if rel_run_dir is None and args.job_id is not None:
         rel_run_dir = f"models/training/job_{int(args.job_id)}"
@@ -418,7 +454,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     git_commit = args.git_commit or resolve_git_commit(eff_root)
     project_arg = rel_run_dir if rel_run_dir is not None else "models/runs"
-    name_arg = "train" if rel_run_dir is not None else f"{scale}_campus6_fp32"
+    name_arg = "train" if rel_run_dir is not None else f"{scale}_campus6_{'amp' if eff_amp else 'fp32'}"
 
     kwargs = build_train_kwargs(
         scale=scale,
@@ -432,8 +468,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         project=project_arg,
         name=name_arg,
         profile=args.profile,
-        amp=False,
+        amp=eff_amp,
         half=False,
+        allow_tensor_core_amp=allow_tc_amp,
         repo_root=eff_root,
     )
 
@@ -447,7 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "batch": batch,
             "seed": seed,
             "rect": rect,
-            "amp": False,
+            "amp": eff_amp,
             "half": False,
             "profile": args.profile,
         }
@@ -513,12 +550,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "rect": rect,
                 "device": str(device),
                 "half": False,
-                "amp": False,
+                "amp": eff_amp,
                 "dry_run": bool(args.dry_run),
                 "git_commit": git_commit,
                 "config_hash": config_hash,
                 "weights_sha256": weights_sha256,
                 "run_dir": rel_run_dir,
+                "host_hardware": host_hw.to_dict(),
             }
             if run_root is not None:
                 (run_root / "train_summary.json").write_text(

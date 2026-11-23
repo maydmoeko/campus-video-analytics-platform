@@ -1,0 +1,17 @@
+# GPU & Full ML Training / Evaluation Overlay Dependencies (`[REQ-006-03]`)
+# Install on the NVIDIA GPU workstation (minimum GTX 1080 8 GB, or RTX 30xx/40xx)
+# AFTER installing base pinned dependencies from `requirements.lock`:
+#
+#   1) Install CUDA-enabled PyTorch matching your NVIDIA driver:
+#      pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+#   2) Install the ML training, tracking, and CVAT SDK overlay:
+#      pip install -r requirements-gpu.txt
+#
+# Kept separate from `requirements.lock` so CPU-only GitHub Actions CI stays fast and clean.
+
+torch>=2.2.0,<3.0.0
+torchvision>=0.17.0,<1.0.0
+ultralytics>=8.1.0,<9.0.0
+scipy>=1.11.0,<2.0.0
+motmetrics>=1.4.0,<2.0.0
+cvat-sdk>=2.14.0,<3.0.0

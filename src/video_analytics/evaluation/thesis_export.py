@@ -4,8 +4,21 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from collections import defaultdict
 from typing import Any, Mapping, Sequence
+
+_IPV4_RE = re.compile(r"(?<![0-9])(?:\d{1,3}\.){3}\d{1,3}(?:[:_]\d+)?(?![0-9])")
+_CRED_RE = re.compile(r"://[^/@\s]+@")
+
+
+def sanitize_clip_ref_for_export(clip_ref: str | None) -> str:
+    """Redact embedded LAN IPv4 addresses or stream credentials before thesis CSV/LaTeX export."""
+    if not clip_ref:
+        return ""
+    cleaned = _CRED_RE.sub("://", str(clip_ref).strip())
+    cleaned = _IPV4_RE.sub("cam_host", cleaned)
+    return cleaned
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -143,7 +156,7 @@ def summarize_experiment_runs(
         dataset_label = (
             f"{ds.name} ({ds.version})"
             if ds is not None
-            else (r.clip_ref or "-")
+            else (sanitize_clip_ref_for_export(r.clip_ref) or "-")
         )
         out.append(
             {

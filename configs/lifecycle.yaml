@@ -21,6 +21,7 @@ lifecycle:
     enable_low_light_clahe: true
     clahe_luma_threshold: 65.0
     clahe_clip_limit: 2.0
+    enable_weather_dehaze: true
     min_box_area_px: 36.0
     max_aspect_ratio: 6.5
     roi_polygon_normalized: []

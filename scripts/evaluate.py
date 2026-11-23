@@ -34,6 +34,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES  # noqa: E402
+from video_analytics.common.hardware import detect_host_hardware  # noqa: E402
 from video_analytics.common.logging import configure_logging, get_logger  # noqa: E402
 from video_analytics.evaluation import (  # noqa: E402
     compute_counting_accuracy,
@@ -146,7 +147,7 @@ def record_evaluation_run(
     dataset_id: int | None = None,
     split_name: str | None = None,
     training_job_id: int | None = None,
-    gpu_name: str = "NVIDIA GeForce GTX 1080 (8 GB, Pascal GP104)",
+    gpu_name: str | None = None,
     precision: float | None = None,
     recall: float | None = None,
     f1_score: float | None = None,
@@ -209,9 +210,14 @@ def record_evaluation_run(
     ):
         resolved_idf1 = compute_idf1(idtp, idfp, idfn)
 
+    host_hw = detect_host_hardware()
+    resolved_gpu = gpu_name or host_hw.gpu_name
     os_label = f"{platform.system()} {platform.release()}".strip()
     hw = AnalyticsRepository(session).get_or_create_hardware_config(
-        gpu=gpu_name,
+        gpu=resolved_gpu,
+        cpu=host_hw.cpu_name,
+        ram_gb=int(round(host_hw.ram_total_gb)),
+        cuda_version=host_hw.cuda_version,
         os=os_label,
         opencv_version=cv2.__version__,
     )
@@ -333,7 +339,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config-hash", default=None)
     parser.add_argument(
         "--gpu",
-        default="NVIDIA GeForce GTX 1080 (8 GB, Pascal GP104)",
+        default=None,
+        help="Optional GPU label override (defaults to live host hardware auto-detection).",
+    )
+    parser.add_argument(
+        "--tracking-gt",
+        default=None,
+        help="Optional CVAT MOT 1.1 gt.txt file or directory under data/tracking_gt/ for Gate T3 / E2.",
     )
     parser.add_argument("--precision", type=float, default=None)
     parser.add_argument("--recall", type=float, default=None)
@@ -440,7 +452,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             from video_analytics.common.config import load_lifecycle_config, load_model_config
             from video_analytics.detection import YOLODetector
-            from video_analytics.evaluation import GateEvaluationRunner
+            from video_analytics.evaluation.gate_runner import (
+                GateEvaluationRunner,
+                load_mot11_gt_sequence,
+            )
             from video_analytics.storage.models import Camera
 
             with session_scope(factory) as session:
@@ -459,6 +474,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 (cc.class_id, cc.direction): cc.manual_ground_truth_count
                 for cc in count_checks
             } or None
+            seq_gt_tracks = (
+                load_mot11_gt_sequence(args.tracking_gt) if args.tracking_gt else None
+            )
+            resolved_gpu = args.gpu or detect_host_hardware().gpu_name
             runner = GateEvaluationRunner(
                 session_factory=factory,
                 repo_root=REPO_ROOT,
@@ -469,10 +488,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 detector_model_id=det_id,
                 tracker_model_id=trk_id,
                 camera_id=cam_id,
+                sequence_gt_tracks=seq_gt_tracks,
                 expected_counts=expected_map,
                 clip_ref=args.clip_ref,
                 native_fps=args.native_fps,
-                gpu_name=args.gpu,
+                gpu_name=resolved_gpu,
             )
             logger.info(
                 "4-Gate Evaluation overall_passed=%s (run_id=%s, mAP50=%.4f, MOTA=%.2f%%, CountAcc=%.2f%%)",

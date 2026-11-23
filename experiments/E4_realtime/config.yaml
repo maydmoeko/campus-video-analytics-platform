@@ -3,13 +3,16 @@
 experiment:
   id: "E4_realtime"
   research_questions: ["RQ4"]
+  direct_first: true
+  relay_env_var: "PI3_RELAY_RTSP_URL"
   modes:
     - "direct_rtsp_camera_to_server"
     - "relayed_rtsp_via_raspberry_pi_3"
   pipeline_stages: ["decode", "detect", "track", "count", "store"]
   hardware:
-    edge_device: "Raspberry Pi 3 Model B+"
-    gpu_server: "NVIDIA GeForce GTX 1080 (8 GB, FP32)"
+    edge_device: "Raspberry Pi 3 Model B+ (optional via PI3_RELAY_RTSP_URL)"
+    min_gpu_baseline: "NVIDIA GeForce GTX 1080 (8 GB, FP32)"
+    gpu_server: "auto_detect_host_hardware"
   reproducibility:
     requirements_lock: "requirements.lock"
     record_package_versions: ["ultralytics", "torch", "opencv-python", "numpy", "scipy", "motmetrics"]
