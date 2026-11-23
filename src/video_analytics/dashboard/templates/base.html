@@ -40,9 +40,10 @@
       </span>
       <span class="cva-crumb-sep">/</span>
       {% endif %}
-      <span class="cva-crumb-pill">
+      <span class="cva-crumb-pill"
+        title="Detected host: {{ host_hw.gpu_name }} · {{ host_hw.cpu_cores_logical }} CPU threads · {{ host_hw.ram_total_gb }} GB RAM (Min GPU: {{ host_hw.min_gpu_baseline }})">
         <span>gateA_main</span>
-        <span class="cva-crumb-tag">FP32</span>
+        <span class="cva-crumb-tag">{{ host_hw.precision_badge }}</span>
       </span>
     </div>
 
@@ -299,10 +300,14 @@
       </div>
 
       {% if current_user and current_user.is_admin %}
-      <div class="cva-sidebar-hw-card py-2 px-3">
-        <div class="d-flex align-items-center justify-content-between">
-          <span class="small fw-semibold">GTX 1080</span>
-          <span class="cva-soft-badge cva-icon-sky">FP32</span>
+      <div class="cva-sidebar-hw-card py-2 px-3"
+        title="{{ host_hw.gpu_name }} · {{ host_hw.cpu_cores_logical }} CPU threads · {{ host_hw.ram_total_gb }} GB RAM · Min GPU baseline: {{ host_hw.min_gpu_baseline }}">
+        <div class="d-flex align-items-center justify-content-between gap-1">
+          <span class="small fw-semibold text-truncate">{{ host_hw.gpu_short_name }}</span>
+          <span class="cva-soft-badge cva-icon-sky">{{ host_hw.precision_badge }}</span>
+        </div>
+        <div class="cva-muted" style="font-size: 0.72rem;">
+          {{ host_hw.cpu_cores_logical }}T CPU · {{ host_hw.ram_total_gb|round(0)|int }} GB RAM{% if host_hw.vram_gb %} · {{ host_hw.vram_gb }} GB VRAM{% endif %}
         </div>
       </div>
       {% elif current_user and current_user.can_operate %}

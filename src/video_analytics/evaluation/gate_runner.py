@@ -101,6 +101,56 @@ def _box_area(box: tuple[float, float, float, float]) -> float:
     return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
 
 
+def load_mot11_gt_sequence(
+    gt_path: str | Path,
+    *,
+    num_frames: int | None = None,
+    one_based_class_ids: bool = True,
+) -> list[list[tuple[int, int, tuple[float, float, float, float]]]]:
+    """Parse a CVAT MOT 1.1 `gt.txt` file (or folder containing `gt/gt.txt`) into Gate T3 tracks."""
+    p = Path(gt_path)
+    if p.is_dir():
+        if (p / "gt" / "gt.txt").is_file():
+            p = p / "gt" / "gt.txt"
+        elif (p / "gt.txt").is_file():
+            p = p / "gt.txt"
+    if not p.is_file():
+        raise FileNotFoundError(f"MOT 1.1 ground-truth file not found: {p}")
+
+    by_frame: dict[int, list[tuple[int, int, tuple[float, float, float, float]]]] = defaultdict(list)
+    max_frame_idx = -1
+    for raw_line in p.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [tok.strip() for tok in line.split(",")]
+        if len(parts) < 6:
+            continue
+        frame_idx = int(float(parts[0])) - 1
+        if frame_idx < 0:
+            continue
+        track_id = int(float(parts[1]))
+        x1 = float(parts[2])
+        y1 = float(parts[3])
+        bw = float(parts[4])
+        bh = float(parts[5])
+        if bw <= 0.0 or bh <= 0.0:
+            continue
+        conf = float(parts[6]) if len(parts) >= 7 and parts[6] != "" else 1.0
+        if conf <= 0.0:
+            continue
+        raw_cls = int(float(parts[7])) if len(parts) >= 8 and parts[7] != "" else 1
+        class_id = (raw_cls - 1) if one_based_class_ids else raw_cls
+        if class_id not in EXPECTED_CAMPUS_CLASSES:
+            continue
+        by_frame[frame_idx].append((track_id, class_id, (x1, y1, x1 + bw, y1 + bh)))
+        if frame_idx > max_frame_idx:
+            max_frame_idx = frame_idx
+
+    total_len = max(int(num_frames or 0), max_frame_idx + 1)
+    return [by_frame.get(i, []) for i in range(total_len)]
+
+
 def _compute_prf1(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
     prec = float(tp) / float(tp + fp) if (tp + fp) > 0 else (1.0 if fn == 0 else 0.0)
     rec = float(tp) / float(tp + fn) if (tp + fn) > 0 else 1.0

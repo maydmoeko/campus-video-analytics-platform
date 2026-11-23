@@ -718,3 +718,11 @@ def api_admin_health() -> Response:
     runtime = current_app.extensions["dashboard_runtime"]
     return jsonify(runtime.get_system_health())
 
+
+@api_bp.get("/api/system/hardware")
+@login_required
+def api_system_hardware() -> Response:
+    """Return dynamically detected host GPU, CPU, RAM, and recommended ML precision profile."""
+    runtime = current_app.extensions["dashboard_runtime"]
+    return jsonify(runtime.get_host_hardware_summary())
+

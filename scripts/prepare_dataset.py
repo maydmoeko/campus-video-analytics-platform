@@ -410,6 +410,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_check.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root.")
 
+    p_aug = sub.add_parser(
+        "augment-weather",
+        help="Generate deterministic night/fog/rain training copies strictly inside splits/train.txt.",
+    )
+    p_aug.add_argument(
+        "--dataset-dir",
+        type=Path,
+        default=REPO_ROOT / "data" / "datasets" / "campus6",
+        help="Target dataset directory (default: data/datasets/campus6).",
+    )
+    p_aug.add_argument(
+        "--conditions",
+        default="night,fog,rain",
+        help="Comma-separated synthetic weather conditions (default: night,fog,rain).",
+    )
+    p_aug.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
+    p_aug.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root.")
+
     args = parser.parse_args(argv)
     root = Path(args.repo_root).resolve()
 
@@ -417,6 +435,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = check_local_raw_assets(root)
         print(json.dumps(res, indent=2))
         return 1 if res["errors"] else 0
+
+    if args.command == "augment-weather":
+        from video_analytics.dataset.weather_augment import augment_train_split_all_weather
+
+        conds = [c.strip() for c in str(args.conditions).split(",") if c.strip()]
+        summary = augment_train_split_all_weather(
+            args.dataset_dir,
+            repo_root=root,
+            conditions=conds,
+            seed=args.seed,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
 
     if args.command == "extract":
         if args.video is not None:
