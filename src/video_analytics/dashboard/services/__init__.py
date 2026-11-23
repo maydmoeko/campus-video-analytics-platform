@@ -8,6 +8,7 @@ from video_analytics.dashboard.services.admin_service import AdminOpsServiceMixi
 from video_analytics.dashboard.services.cvat_service import CvatAnnotationServiceMixin
 from video_analytics.dashboard.services.dataset_service import DatasetVaultServiceMixin
 from video_analytics.dashboard.services.evaluation_service import EvaluationServiceMixin
+from video_analytics.dashboard.services.monitor_service import MonitorAnalyticsServiceMixin
 from video_analytics.dashboard.services.pipeline_service import PipelineServiceMixin
 from video_analytics.dashboard.services.routing_service import ModelRoutingServiceMixin
 from video_analytics.dashboard.services.runtime import DashboardRuntime
@@ -25,6 +26,7 @@ __all__ = [
     "DatasetVaultServiceMixin",
     "EvaluationServiceMixin",
     "ModelRoutingServiceMixin",
+    "MonitorAnalyticsServiceMixin",
     "PipelineServiceMixin",
     "TrainingServiceMixin",
     "VideoSessionServiceMixin",

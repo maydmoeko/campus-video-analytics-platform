@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import csv
-import io
 import threading
 import time
 from collections.abc import Iterator
@@ -20,6 +18,7 @@ from video_analytics.capture.video_source import (
     parse_capture_target,
 )
 from video_analytics.common.config import ConfigValidationError, CountingLineSpec
+from video_analytics.common.hardware import detect_host_hardware
 from video_analytics.common.logging import get_logger
 from video_analytics.counting.virtual_line import VirtualLineCounter
 from video_analytics.pipeline.orchestrator import counting_line_row_to_spec
@@ -71,8 +70,9 @@ class PipelineServiceMixin:
             )
 
     def build_standby_jpeg(self, camera_name: str, status: str) -> bytes:
-        """Render and cache a clean 1280x720 standby frame when no live video has run yet."""
-        key = (camera_name, status)
+        """Render and cache a clean 1280x720 standby frame with dynamic host precision badge."""
+        badge = detect_host_hardware().precision_badge
+        key = (camera_name, status, badge)
         cached = self._standby_cache.get(key)
         if cached is not None:
             return cached
@@ -81,7 +81,7 @@ class PipelineServiceMixin:
         cv2.rectangle(canvas, (0, 0), (1280, 48), (15, 18, 25), -1)
         cv2.putText(
             canvas,
-            f"CAM: {camera_name}  |  STATUS: {status.upper()}  |  YOLOv8 FP32 + ByteTrack",
+            f"CAM: {camera_name}  |  STATUS: {status.upper()}  |  YOLOv8 {badge} + ByteTrack",
             (20, 31),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.65,
@@ -101,7 +101,7 @@ class PipelineServiceMixin:
         )
         cv2.putText(
             canvas,
-            "Start a recorded .mp4 clip or RTSP feed from the Operator panel",
+            "Start a recorded clip, webcam, or RTSP feed from the Operator panel",
             (315, 392),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.62,
@@ -122,10 +122,12 @@ class PipelineServiceMixin:
         single_frame: bool = False,
         fps_cap: float = 20.0,
     ) -> Iterator[bytes]:
-        """Yield `multipart/x-mixed-replace` JPEG frames without blocking GPU inference."""
-        interval = 1.0 / max(1.0, fps_cap)
+        """Yield `multipart/x-mixed-replace` JPEG frames, throttling unchanged idle standby frames to ~1 FPS."""
+        active_interval = 1.0 / max(1.0, fps_cap)
+        last_sig: tuple[str, int, Any] | None = None
         while True:
             snap = self.orchestrator.get_snapshot()
+            sig = (snap.status, snap.frame_index, snap.updated_at)
             jpeg = snap.latest_jpeg or self.build_standby_jpeg(
                 snap.camera_name, snap.status
             )
@@ -137,9 +139,24 @@ class PipelineServiceMixin:
             yield header + jpeg + b"\r\n"
             if single_frame:
                 break
-            time.sleep(interval)
+            if snap.status == "running" or sig != last_sig:
+                last_sig = sig
+                time.sleep(active_interval)
+            else:
+                # Idle/standby: wake every 100ms up to 1.0s so live start resumes immediately
+                for _ in range(10):
+                    time.sleep(0.1)
+                    nxt = self.orchestrator.get_snapshot()
+                    if (nxt.status, nxt.frame_index, nxt.updated_at) != sig:
+                        break
 
-    def build_stats_payload(self, *, camera_id: int | None = None) -> dict[str, Any]:
+    def build_stats_payload(
+        self,
+        *,
+        camera_id: int | None = None,
+        include_hourly: bool = True,
+        include_recent: bool = True,
+    ) -> dict[str, Any]:
         """Combine sub-millisecond live snapshot with 3NF DB aggregates for `/api/stats`."""
         snap = self.orchestrator.get_snapshot()
         target_cam = camera_id if camera_id is not None else snap.camera_id
@@ -147,8 +164,12 @@ class PipelineServiceMixin:
         with session_scope(self.session_factory) as session:
             repo = AnalyticsRepository(session)
             db_counts = repo.get_counts_by_class(camera_id=target_cam)
-            hourly = repo.get_hourly_counts(camera_id=target_cam)
-            recent_db = repo.list_recent_events(limit=15, camera_id=target_cam)
+            hourly = repo.get_hourly_counts(camera_id=target_cam) if include_hourly else []
+            recent_db = (
+                repo.list_recent_events(limit=15, camera_id=target_cam)
+                if include_recent
+                else []
+            )
 
         total_in = sum(v["IN"] for v in db_counts.values())
         total_out = sum(v["OUT"] for v in db_counts.values())
@@ -195,55 +216,6 @@ class PipelineServiceMixin:
             "training": train_info,
             "updated_at": snap.updated_at.isoformat(),
         }
-
-    def export_events_csv(
-        self,
-        *,
-        camera_id: int | None = None,
-        limit: int = 5000,
-    ) -> str:
-        """Render 3NF crossing events into RFC-4180 CSV text for `/api/reports/export.csv`."""
-        with session_scope(self.session_factory) as session:
-            repo = AnalyticsRepository(session)
-            events = repo.list_recent_events(limit=limit, camera_id=camera_id)
-
-        buf = io.StringIO()
-        writer = csv.writer(buf, lineterminator="\n")
-        writer.writerow(
-            [
-                "event_id",
-                "event_timestamp_utc",
-                "camera_name",
-                "line_name",
-                "class_name",
-                "direction",
-                "tracker_track_id",
-                "frame_index",
-                "video_time_s",
-                "confidence_score",
-            ]
-        )
-        for ev in reversed(events):
-            conf_str = (
-                f"{ev['confidence_score']:.4f}"
-                if ev["confidence_score"] is not None
-                else ""
-            )
-            writer.writerow(
-                [
-                    ev["event_id"],
-                    ev["event_timestamp"].isoformat(),
-                    ev["camera_name"],
-                    ev["line_name"],
-                    ev["class_name"],
-                    ev["direction"],
-                    ev["tracker_track_id"],
-                    ev["frame_index"],
-                    f"{ev['video_time_s']:.3f}",
-                    conf_str,
-                ]
-            )
-        return buf.getvalue()
 
     def start_video_stream(
         self,

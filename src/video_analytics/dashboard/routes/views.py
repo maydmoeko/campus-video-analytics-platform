@@ -112,14 +112,15 @@ def logout() -> Response:
 @views_bp.get("/")
 @login_required
 def live_dashboard() -> str:
-    """Primary Live Analytics view (MJPEG stream, KPI cards, 6-class counts, recent crossings)."""
+    """Executive Campus Overview view (KPIs, live preview, 6-class proportions, recent crossings)."""
     runtime = current_app.extensions["dashboard_runtime"]
-    stats = runtime.build_stats_payload()
+    stats = runtime.build_stats_payload(include_hourly=False)
     clips = runtime.list_available_clips()
     selected_clip = (request.args.get("clip") or "").strip()
     return render_template(
         "live.html",
         active_nav="live",
+        view_mode="overview",
         stats=stats,
         available_clips=clips,
         selected_clip=selected_clip,
@@ -131,14 +132,15 @@ def live_dashboard() -> str:
 @views_bp.get("/live")
 @login_required
 def monitor_live_view() -> str:
-    """Focused Live Gate stream & instantaneous class counters (`Viewer`/`Operator`/`Admin`)."""
+    """Focused Live Gate theater view with telemetry HUD & stream controls (`Viewer`/`Operator`/`Admin`)."""
     runtime = current_app.extensions["dashboard_runtime"]
-    stats = runtime.build_stats_payload()
+    stats = runtime.build_stats_payload(include_hourly=False)
     clips = runtime.list_available_clips()
     selected_clip = (request.args.get("clip") or "").strip()
     return render_template(
         "live.html",
         active_nav="monitor_live",
+        view_mode="live",
         stats=stats,
         available_clips=clips,
         selected_clip=selected_clip,
@@ -150,13 +152,13 @@ def monitor_live_view() -> str:
 @views_bp.get("/events")
 @login_required
 def monitor_events_view() -> str:
-    """Crossing events audit stream (`Viewer`/`Operator`/`Admin`)."""
+    """Filtered, paginated crossing events audit stream (`Viewer`/`Operator`/`Admin`, `[REQ-008-03]`)."""
     runtime = current_app.extensions["dashboard_runtime"]
-    stats = runtime.build_stats_payload()
+    events_init = runtime.query_events_page(page=1, per_page=25)
     return render_template(
         "monitor_events.html",
         active_nav="monitor_events",
-        stats=stats,
+        events_init=events_init,
         campus_classes=EXPECTED_CAMPUS_CLASSES,
     )
 
@@ -198,13 +200,14 @@ def vault_view() -> str:
 @views_bp.get("/reports")
 @login_required
 def reports_view() -> str:
-    """Historical Peak-Hour & Per-Class Chart.js Analytics + CSV Export view."""
+    """Historical Peak-Hour & Per-Class Chart.js Analytics + CSV Export view (`[REQ-008-04]`)."""
     runtime = current_app.extensions["dashboard_runtime"]
-    stats = runtime.build_stats_payload()
+    report = runtime.build_reports_summary(time_range="all")
     return render_template(
         "reports.html",
         active_nav="reports",
-        stats=stats,
+        stats=report,
+        campus_classes=EXPECTED_CAMPUS_CLASSES,
     )
 
 
