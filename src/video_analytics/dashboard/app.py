@@ -37,12 +37,40 @@ from video_analytics.storage.session import (
 )
 
 
-def _resolve_secret_key(explicit: str | None = None) -> str:
+def _is_production_mode(cfg: dict[str, Any]) -> bool:
+    """Return True when running outside tests/debug with production mode enabled."""
+    if bool(cfg.get("TESTING", False)) or bool(cfg.get("DEBUG", False)):
+        return False
+    env_mode = (
+        os.environ.get("CVA_ENV", "").strip()
+        or os.environ.get("FLASK_ENV", "").strip()
+    ).lower()
+    return env_mode == "production"
+
+
+def _resolve_cookie_secure(cfg: dict[str, Any], *, is_prod: bool) -> bool:
+    """Resolve `SESSION_COOKIE_SECURE` cleanly from config/env (defaults True in prod)."""
+    if "SESSION_COOKIE_SECURE" in cfg:
+        return bool(cfg["SESSION_COOKIE_SECURE"])
+    raw = os.environ.get("SESSION_COOKIE_SECURE", "").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return is_prod
+
+
+def _resolve_secret_key(explicit: str | None = None, *, is_prod: bool = False) -> str:
+    """Resolve Flask signing key; fail fast in production if missing or placeholder."""
     if explicit and explicit.strip():
         return decrypt_if_encrypted(explicit.strip())
     env_key = os.environ.get("FLASK_SECRET_KEY", "").strip()
     if env_key and not env_key.upper().startswith("CHANGE_ME"):
         return decrypt_if_encrypted(env_key)
+    if is_prod:
+        raise RuntimeError(
+            "FLASK_SECRET_KEY must be configured in production mode (cannot auto-generate per worker)."
+        )
     return secrets.token_hex(32)
 
 
@@ -50,9 +78,12 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     """Build and configure the Flask Dual Light/Dark Dashboard application."""
     configure_logging()
     pkg_dir = Path(__file__).resolve().parent
-    repo_root = pkg_dir.parents[2]
 
     cfg = dict(test_config or {})
+    is_prod = _is_production_mode(cfg)
+    secret_key = _resolve_secret_key(cfg.get("SECRET_KEY"), is_prod=is_prod)
+    cookie_secure = _resolve_cookie_secure(cfg, is_prod=is_prod)
+
     repo_root = (
         Path(cfg["REPO_ROOT"]).resolve()
         if cfg.get("REPO_ROOT")
@@ -67,8 +98,9 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
 
     max_upload_mb = int(cfg.get("MAX_UPLOAD_MB") or os.environ.get("MAX_UPLOAD_MB", "512"))
     app.config.from_mapping(
-        SECRET_KEY=_resolve_secret_key(cfg.get("SECRET_KEY")),
+        SECRET_KEY=secret_key,
         SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SECURE=cookie_secure,
         SESSION_COOKIE_SAMESITE="Lax",
         JSON_SORT_KEYS=False,
         MAX_UPLOAD_MB=max_upload_mb,

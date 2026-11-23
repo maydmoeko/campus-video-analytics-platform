@@ -958,13 +958,12 @@ class DashboardRuntime:
             str(profile),
             "--repo-root",
             str(self.repo_root),
-            "--database-url",
-            self.database_url,
         ]
         if dry_run:
             cmd.append("--dry-run")
 
         env = os.environ.copy()
+        env["DATABASE_URL"] = self.database_url
         real_src_dir = str(Path(__file__).resolve().parents[3] / "src")
         existing_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = (

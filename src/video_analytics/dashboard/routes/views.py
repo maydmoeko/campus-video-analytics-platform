@@ -33,11 +33,22 @@ views_bp = Blueprint("views", __name__)
 
 
 def _safe_next_url(raw_next: str | None) -> str:
-    """Prevent open redirects by allowing only local relative paths."""
+    """Prevent open redirects by allowing only strictly local single-slash relative paths."""
     if not raw_next:
         return url_for("views.live_dashboard")
+    if any(ch in raw_next for ch in ("\\", "\r", "\n", "\t", "\x00")):
+        return url_for("views.live_dashboard")
+    if "%5c" in raw_next.lower():
+        return url_for("views.live_dashboard")
     parts = urlsplit(raw_next)
-    if parts.scheme or parts.netloc or not raw_next.startswith("/") or raw_next.startswith("//"):
+    if (
+        parts.scheme
+        or parts.netloc
+        or not raw_next.startswith("/")
+        or raw_next.startswith("//")
+        or not parts.path.startswith("/")
+        or parts.path.startswith("//")
+    ):
         return url_for("views.live_dashboard")
     return raw_next
 
@@ -64,6 +75,7 @@ def login() -> Response | str:
                 db_session,
                 username=username,
                 password_plaintext=password,
+                client_ip=(request.remote_addr or "").strip() or None,
             )
 
         if retry_after is not None:

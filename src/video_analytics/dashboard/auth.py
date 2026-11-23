@@ -12,9 +12,11 @@ import functools
 import hmac
 import os
 import secrets
+import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from flask import (
@@ -157,7 +159,92 @@ def bootstrap_users_from_env(db_session: Session) -> int:
 
 
 MAX_FAILED_LOGIN_ATTEMPTS = 5
+MAX_IP_FAILED_ATTEMPTS = 15
 LOCKOUT_DURATION_SECONDS = 900
+_MAX_TRACKED_OFFENDER_KEYS = 2048
+
+
+class _BoundedAuthThrottle:
+    """Thread-safe LRU-bounded tracker isolating login lockouts by source IP."""
+
+    def __init__(self, max_entries: int = _MAX_TRACKED_OFFENDER_KEYS) -> None:
+        self._max_entries = max(64, int(max_entries))
+        self._lock = threading.Lock()
+        self._ip_failures: OrderedDict[str, tuple[int, datetime | None, datetime]] = OrderedDict()
+        self._user_offenders: OrderedDict[int, set[str]] = OrderedDict()
+
+    def is_ip_rate_limited(self, client_ip: str | None, now: datetime) -> int | None:
+        if not client_ip:
+            return None
+        with self._lock:
+            rec = self._ip_failures.get(client_ip)
+            if rec is None:
+                return None
+            count, locked_until, updated_at = rec
+            if locked_until is not None:
+                rem = int((locked_until - now).total_seconds())
+                if rem > 0:
+                    self._ip_failures.move_to_end(client_ip)
+                    return max(1, rem)
+                del self._ip_failures[client_ip]
+                return None
+            if (now - updated_at).total_seconds() > LOCKOUT_DURATION_SECONDS:
+                del self._ip_failures[client_ip]
+                return None
+            return None
+
+    def record_ip_failure(self, client_ip: str | None, now: datetime, lockout_seconds: int) -> int | None:
+        if not client_ip:
+            return None
+        with self._lock:
+            rec = self._ip_failures.get(client_ip)
+            if rec is not None and (now - rec[2]).total_seconds() <= LOCKOUT_DURATION_SECONDS:
+                count = rec[0] + 1
+            else:
+                count = 1
+            locked_until = None
+            retry_after = None
+            if count >= MAX_IP_FAILED_ATTEMPTS:
+                locked_until = now + timedelta(seconds=lockout_seconds)
+                retry_after = int(lockout_seconds)
+            self._ip_failures[client_ip] = (count, locked_until, now)
+            self._ip_failures.move_to_end(client_ip)
+            while len(self._ip_failures) > self._max_entries:
+                self._ip_failures.popitem(last=False)
+            return retry_after
+
+    def clear_ip(self, client_ip: str | None) -> None:
+        if not client_ip:
+            return
+        with self._lock:
+            self._ip_failures.pop(client_ip, None)
+
+    def mark_user_offender(self, user_id: int, client_ip: str | None) -> None:
+        if not client_ip:
+            return
+        with self._lock:
+            ips = self._user_offenders.get(user_id)
+            if ips is None:
+                ips = set()
+                self._user_offenders[user_id] = ips
+            ips.add(client_ip)
+            self._user_offenders.move_to_end(user_id)
+            while len(self._user_offenders) > self._max_entries:
+                self._user_offenders.popitem(last=False)
+
+    def is_user_locked_for_ip(self, user_id: int, client_ip: str | None) -> bool:
+        if not client_ip:
+            return True
+        with self._lock:
+            ips = self._user_offenders.get(user_id)
+            return bool(ips and client_ip in ips)
+
+    def clear_user(self, user_id: int) -> None:
+        with self._lock:
+            self._user_offenders.pop(user_id, None)
+
+
+_AUTH_THROTTLE = _BoundedAuthThrottle()
 
 
 def authenticate_login_attempt(
@@ -165,13 +252,19 @@ def authenticate_login_attempt(
     *,
     username: str,
     password_plaintext: str,
+    client_ip: str | None = None,
     max_attempts: int = MAX_FAILED_LOGIN_ATTEMPTS,
     lockout_seconds: int = LOCKOUT_DURATION_SECONDS,
 ) -> tuple[AuthenticatedUser | None, int | None]:
-    """Verify credentials with persistent brute-force lockout and `last_login_at` audit."""
+    """Verify credentials with IP-scoped HTTP 429 throttling, persistent audit lockout, and `last_login_at`."""
     clean_user = username.strip()
     if not clean_user or not password_plaintext:
         return None, None
+
+    now = utcnow()
+    ip_retry = _AUTH_THROTTLE.is_ip_rate_limited(client_ip, now)
+    if ip_retry is not None:
+        return None, ip_retry
 
     stmt = (
         select(User, Role.role_name)
@@ -184,23 +277,30 @@ def authenticate_login_attempt(
     )
     row = db_session.execute(stmt).first()
     if row is None:
-        return None, None
+        return None, _AUTH_THROTTLE.record_ip_failure(client_ip, now, lockout_seconds)
 
     user_obj, role_name = row
-    now = utcnow()
-    if user_obj.locked_until is not None:
+    uid = int(user_obj.user_id)
+    if user_obj.locked_until is None:
+        _AUTH_THROTTLE.clear_user(uid)
+    else:
         remaining = int((user_obj.locked_until - now).total_seconds())
         if remaining > 0:
-            return None, max(1, remaining)
-        user_obj.failed_login_attempts = 0
-        user_obj.locked_until = None
+            if _AUTH_THROTTLE.is_user_locked_for_ip(uid, client_ip):
+                return None, max(1, remaining)
+        else:
+            user_obj.failed_login_attempts = 0
+            user_obj.locked_until = None
+            _AUTH_THROTTLE.clear_user(uid)
 
     if not check_password_hash(user_obj.password_hash, password_plaintext):
         attempts = int(user_obj.failed_login_attempts or 0) + 1
         user_obj.failed_login_attempts = attempts
-        retry_after: int | None = None
+        ip_retry_after = _AUTH_THROTTLE.record_ip_failure(client_ip, now, lockout_seconds)
+        retry_after: int | None = ip_retry_after
         if attempts >= max_attempts:
             user_obj.locked_until = now + timedelta(seconds=lockout_seconds)
+            _AUTH_THROTTLE.mark_user_offender(uid, client_ip)
             retry_after = int(lockout_seconds)
         db_session.flush()
         return None, retry_after
@@ -208,10 +308,12 @@ def authenticate_login_attempt(
     user_obj.last_login_at = now
     user_obj.failed_login_attempts = 0
     user_obj.locked_until = None
+    _AUTH_THROTTLE.clear_user(uid)
+    _AUTH_THROTTLE.clear_ip(client_ip)
     db_session.flush()
     return (
         AuthenticatedUser(
-            user_id=int(user_obj.user_id),
+            user_id=uid,
             username=user_obj.username,
             email=user_obj.email,
             role_name=str(role_name),
