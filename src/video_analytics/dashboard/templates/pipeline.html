@@ -26,15 +26,15 @@
       <div class="col-md-3">
         <label class="form-label small fw-semibold mb-1" for="plInDirSelect">IN Direction</label>
         <select id="plInDirSelect" class="form-select form-select-sm">
-          <option value="negative" {% if line0.in_direction == 'negative' %}selected{% endif %}>negative (↑ A → B)</option>
-          <option value="positive" {% if line0.in_direction == 'positive' %}selected{% endif %}>positive (↓ A → B)</option>
+          <option value="negative" {% if line0.in_direction == 'negative' %}selected{% endif %}>negative (upward across gate)</option>
+          <option value="positive" {% if line0.in_direction == 'positive' %}selected{% endif %}>positive (downward across gate)</option>
         </select>
       </div>
-      <div class="col-md-2"><label class="form-label small mb-1">A.x</label><input id="plX1" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[0].x }}"></div>
-      <div class="col-md-2"><label class="form-label small mb-1">A.y</label><input id="plY1" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[0].y }}"></div>
-      <div class="col-md-2"><label class="form-label small mb-1">B.x</label><input id="plX2" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[1].x }}"></div>
-      <div class="col-md-2"><label class="form-label small mb-1">B.y</label><input id="plY2" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[1].y }}"></div>
-      <div class="col-md-1 d-grid"><button type="submit" class="cva-btn-charcoal justify-content-center">{{ icon('save', 14) }}</button></div>
+      <div class="col-md-2"><label for="plX1" class="form-label small mb-1">A.x</label><input id="plX1" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[0].x }}"></div>
+      <div class="col-md-2"><label for="plY1" class="form-label small mb-1">A.y</label><input id="plY1" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[0].y }}"></div>
+      <div class="col-md-2"><label for="plX2" class="form-label small mb-1">B.x</label><input id="plX2" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[1].x }}"></div>
+      <div class="col-md-2"><label for="plY2" class="form-label small mb-1">B.y</label><input id="plY2" type="number" class="form-control form-control-sm" value="{{ line0.coordinates[1].y }}"></div>
+      <div class="col-md-1 d-grid"><button type="submit" class="cva-btn-charcoal justify-content-center" aria-label="Save counting line">{{ icon('save', 14) }} <span>Save</span></button></div>
     </form>
   </div>
 </div>
@@ -56,7 +56,7 @@
       {% for c in available_clips[:20] %}
       <li class="list-group-item px-0 py-1 d-flex justify-content-between">
         <code>{{ c }}</code>
-        <a href="{{ url_for('views.live_dashboard', clip=c) }}" class="cva-btn-ghost py-0 px-2">Load →</a>
+        <a href="{{ url_for('views.live_dashboard', clip=c) }}" class="cva-btn-ghost py-0 px-2">Load clip</a>
       </li>
       {% else %}
       <li class="list-group-item px-0 cva-muted">—</li>

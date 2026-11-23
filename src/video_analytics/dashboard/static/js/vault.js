@@ -204,7 +204,7 @@
             "</span>" +
             '<a class="cva-icon-action" href="' +
             targetHref +
-            '" title="Open">→</a>' +
+            '" title="Open" aria-label="Open asset tool">Open</a>' +
             "</div>" +
             "</div>"
           );

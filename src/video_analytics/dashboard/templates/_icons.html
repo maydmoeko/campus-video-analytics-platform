@@ -51,6 +51,20 @@
     <polyline points="20 6 9 17 4 12"/>
   {%- elif name == 'home' -%}
     <path d="M3 9.5L12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1V9.5z"/>
+  {%- elif name == 'menu' -%}
+    <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
+  {%- elif name == 'moon' -%}
+    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+  {%- elif name == 'zap' -%}
+    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+  {%- elif name == 'arrow-down' -%}
+    <line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/>
+  {%- elif name == 'arrow-up' -%}
+    <line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>
+  {%- elif name == 'arrow-left' -%}
+    <line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>
+  {%- elif name == 'arrow-right' -%}
+    <line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>
   {%- else -%}
     <circle cx="12" cy="12" r="8"/>
   {%- endif -%}

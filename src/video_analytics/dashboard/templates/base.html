@@ -18,13 +18,18 @@
       } catch (_e) { }
     })();
   </script>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link href="{{ url_for('static', filename='vendor/bootstrap.min.css') }}" rel="stylesheet">
   <link href="{{ url_for('static', filename='css/theme.css') }}" rel="stylesheet">
 </head>
 
 <body class="cva-app-body">
+  {% from "_icons.html" import icon %}
   <header class="cva-topbar">
     <div class="cva-breadcrumb-bar">
+      <button type="button" id="sidebarToggleBtn" class="cva-btn-ghost d-inline-flex d-lg-none py-1 px-2"
+        aria-label="Toggle navigation menu" aria-controls="cvaSidebar" aria-expanded="false">
+        {{ icon('menu', 16) }}
+      </button>
       <a class="cva-brand-monogram" href="{{ url_for('views.live_dashboard') }}"
         title="UCSY Campus Video Analytics">U</a>
       <span class="cva-crumb-sep">/</span>
@@ -46,7 +51,7 @@
         <span class="cva-status-dot"></span>
         <span>All OK</span>
       </span>
-      <button type="button" id="themeToggleBtn" class="cva-theme-btn">🌙 Dark</button>
+      <button type="button" id="themeToggleBtn" class="cva-theme-btn" aria-label="Switch to dark mode">Dark mode</button>
       {% if current_user %}
       <form method="post" action="{{ url_for('views.logout') }}" class="m-0">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -69,7 +74,66 @@
           <span class="cva-kbd-slash">/</span>
         </div>
 
-        {% from "_icons.html" import icon %}
+        {% if not show_all_studios %}
+        <div class="cva-nav-group-label">Monitor</div>
+        <ul class="cva-nav-list">
+          <li data-nav-item data-nav-keywords="overview live view stream camera gate mjpeg">
+            <a class="cva-nav-link {% if active_nav in ('live', 'monitor_live') %}active{% endif %}"
+              href="{{ url_for('views.live_dashboard') }}">
+              {{ icon('cctv', 16) }}
+              <span>Live view</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="events crossings history audit">
+            <a class="cva-nav-link {% if active_nav == 'monitor_events' %}active{% endif %}"
+              href="{{ url_for('views.monitor_events_view') }}">
+              {{ icon('eye', 16) }}
+              <span>Events</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="traffic reports peak hour modal csv chart">
+            <a class="cva-nav-link {% if active_nav == 'reports' %}active{% endif %}"
+              href="{{ url_for('views.reports_view') }}">
+              {{ icon('chart', 16) }}
+              <span>Reports</span>
+            </a>
+          </li>
+          {% if current_user and current_user.can_operate %}
+          <li data-nav-item data-nav-keywords="pipeline runs counting lines virtual gate sources">
+            <a class="cva-nav-link {% if active_nav.startswith('pipeline_') %}active{% endif %}"
+              href="{{ url_for('views.pipeline_runs_view') }}">
+              {{ icon('play', 16) }}
+              <span>Pipeline &amp; Lines</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="experiments e1 e2 e3 e4 latex csv export thesis">
+            <a class="cva-nav-link {% if active_nav == 'experiments' %}active{% endif %}"
+              href="{{ url_for('views.experiments_view') }}">
+              {{ icon('sparkles', 16) }}
+              <span>E1–E4 Benchmarks</span>
+            </a>
+          </li>
+          {% endif %}
+          {% if current_user and current_user.is_admin %}
+          <li data-nav-item data-nav-keywords="admin users roles settings thresholds health system">
+            <a class="cva-nav-link {% if active_nav in ('admin_users', 'settings', 'admin_health') %}active{% endif %}"
+              href="{{ url_for('views.admin_users_view') }}">
+              {{ icon('shield', 16) }}
+              <span>Admin</span>
+            </a>
+          </li>
+          {% endif %}
+        </ul>
+        {% if current_user and current_user.is_admin %}
+        <div class="mt-2 pt-2" style="border-top: 1px solid var(--cva-border-soft);">
+          <a class="cva-btn-ghost py-1 px-2 w-100 justify-content-center small" href="?studios=all"
+            title="Expand data, annotation and training studios">
+            {{ icon('layers', 14) }}
+            <span>Show all studios</span>
+          </a>
+        </div>
+        {% endif %}
+        {% else %}
         <div class="cva-nav-group-label">Monitor</div>
         <ul class="cva-nav-list">
           <li data-nav-item data-nav-keywords="overview summary kpi campus">
@@ -224,6 +288,13 @@
             </a>
           </li>
         </ul>
+        <div class="mt-2 pt-2" style="border-top: 1px solid var(--cva-border-soft);">
+          <a class="cva-btn-ghost py-1 px-2 w-100 justify-content-center small" href="?studios=compact"
+            title="Switch to Seminar 2 compact sidebar">
+            <span>Compact sidebar</span>
+          </a>
+        </div>
+        {% endif %}
         {% endif %}
       </div>
 
@@ -256,7 +327,7 @@
     </main>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+  <script src="{{ url_for('static', filename='vendor/bootstrap.bundle.min.js') }}"></script>
   {% block extra_scripts %}{% endblock %}
   <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
 </body>

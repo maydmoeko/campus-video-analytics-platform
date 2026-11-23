@@ -14,7 +14,7 @@
       <a href="{{ url_for('views.vault_view') }}" class="cva-btn-ghost" title="Data Vault">
         {{ icon('vault', 15) }} <span>Vault</span>
       </a>
-      <a href="{{ url_for('views.annotate_studio_view') }}" class="cva-btn-charcoal" title="Annotation Studio">
+      <a href="{{ url_for('views.annotate_studio_view') }}" class="cva-btn-ghost" title="Annotation Studio">
         {{ icon('annotate', 15) }} <span>Annotation Studio</span>
       </a>
       {% endif %}
@@ -32,7 +32,7 @@
     <div class="row g-3 align-items-center">
       <div class="col-6 col-xl-3 cva-kpi-divider">
         <div class="cva-kpi-cell" title="Total Entered (IN)">
-          <span class="cva-pastel-icon cva-icon-mint">↓</span>
+          <span class="cva-pastel-icon cva-icon-mint">{{ icon('arrow-down', 16) }}</span>
           <div>
             <div class="cva-kpi-label">IN</div>
             <div id="kpiTotalIn" class="cva-kpi-value">{{ stats.total_in }}</div>
@@ -41,7 +41,7 @@
       </div>
       <div class="col-6 col-xl-3 cva-kpi-divider">
         <div class="cva-kpi-cell" title="Total Exited (OUT)">
-          <span class="cva-pastel-icon cva-icon-peach">↑</span>
+          <span class="cva-pastel-icon cva-icon-peach">{{ icon('arrow-up', 16) }}</span>
           <div>
             <div class="cva-kpi-label">OUT</div>
             <div id="kpiTotalOut" class="cva-kpi-value">{{ stats.total_out }}</div>
@@ -50,7 +50,7 @@
       </div>
       <div class="col-6 col-xl-3 cva-kpi-divider">
         <div class="cva-kpi-cell" title="Estimated On Campus">
-          <span class="cva-pastel-icon cva-icon-lavender">◎</span>
+          <span class="cva-pastel-icon cva-icon-lavender">{{ icon('eye', 16) }}</span>
           <div>
             <div class="cva-kpi-label">Inside</div>
             <div id="kpiActiveInside" class="cva-kpi-value">{{ stats.active_inside }}</div>
@@ -59,7 +59,7 @@
       </div>
       <div class="col-6 col-xl-3">
         <div class="cva-kpi-cell" title="Pipeline Throughput &amp; Inference Latency">
-          <span class="cva-pastel-icon cva-icon-sky">⚡</span>
+          <span class="cva-pastel-icon cva-icon-sky">{{ icon('zap', 16) }}</span>
           <div>
             <div class="cva-kpi-label">FPS</div>
             <div class="d-flex align-items-baseline gap-2">
@@ -107,7 +107,9 @@
           </div>
           <form id="startStreamForm" class="row g-2 align-items-center">
             <div class="col-md-8">
+              <label for="videoSourceInput" class="visually-hidden">Video source path or stream URI</label>
               <input id="videoSourceInput" list="clipSuggestions" class="form-control form-control-sm"
+                     aria-label="Video source path or stream URI"
                      placeholder="data/raw/... | rtsp://... | webcam:0 | http://<phone-ip>:8080/video"
                      value="{{ selected_clip or (available_clips[0] if available_clips else '') }}" required>
               <datalist id="clipSuggestions">
@@ -120,7 +122,7 @@
               <button type="submit" class="cva-btn-charcoal flex-grow-1 justify-content-center" title="Start live detection &amp; counting">
                 {{ icon('play', 14) }} <span>Stream</span>
               </button>
-              <button type="button" id="stopStreamBtn" class="cva-btn-ghost" title="Stop stream">
+              <button type="button" id="stopStreamBtn" class="cva-btn-ghost" title="Stop stream" aria-label="Stop live stream">
                 {{ icon('stop', 14) }}
               </button>
             </div>
