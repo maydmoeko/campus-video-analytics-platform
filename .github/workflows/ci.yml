@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [master]
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -35,9 +38,13 @@ jobs:
       - name: Check clean-clone test suite
         run: pytest -v
 
-      - name: Verify zero committed secrets
+      - name: Verify zero committed secrets and media assets
         run: |
-          if grep -rnE "rtsp://[^[:space:]$]*:[^[:space:]$]*@|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY" src scripts configs tests docker .env.example; then
+          if grep -rnE "rtsp://[^[:space:]$]*:[^[:space:]$]*@|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY" src scripts configs tests docker .env.example .github; then
             echo "Secret pattern detected!"
+            exit 1
+          fi
+          if git ls-files | grep -iE '\.(jpg|jpeg|png|mp4|mov|avi|mkv|pt|onnx|engine|db|sqlite3|env)$'; then
+            echo "Tracked binary media, model weights, DB, or .env detected!"
             exit 1
           fi

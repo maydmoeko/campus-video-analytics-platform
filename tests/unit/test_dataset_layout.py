@@ -9,6 +9,7 @@ Verifies:
 """
 
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 
@@ -117,6 +118,63 @@ class TestPlatformStructureAndDataset(unittest.TestCase):
             name for name, items in splits.items() if clip01_frames.intersection(items)
         ]
         self.assertEqual(len(splits_containing_clip01), 1, "All frames from clip01 must stay in a single split")
+
+    def test_req_rep_02_clean_clone_gitignore_placeholders_and_ci_least_privilege(self) -> None:
+        """`[REQ-REP-02]` Materialize empty campus6 dirs via .gitkeep while keeping all media/labels ignored and CI least-privileged."""
+        gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        for expected in (
+            "data/datasets/**/images/*",
+            "!data/datasets/**/images/.gitkeep",
+            "data/datasets/**/labels/*",
+            "!data/datasets/**/labels/.gitkeep",
+        ):
+            self.assertIn(expected, gitignore_text)
+        self.assertNotIn("data/datasets/**/images/\n", gitignore_text)
+        self.assertNotIn("data/datasets/**/labels/\n", gitignore_text)
+
+        self.assertTrue((REPO_ROOT / "data" / "datasets" / "campus6" / "images" / ".gitkeep").is_file())
+        self.assertTrue((REPO_ROOT / "data" / "datasets" / "campus6" / "labels" / ".gitkeep").is_file())
+
+        # Unignore only .gitkeep placeholders so clean clones create images/ and labels/ dirs
+        for keep_rel in (
+            "data/datasets/campus6/images/.gitkeep",
+            "data/datasets/campus6/labels/.gitkeep",
+        ):
+            res = subprocess.run(
+                ["git", "check-ignore", "-q", keep_rel],
+                cwd=str(REPO_ROOT),
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, f"Placeholder must not be gitignored: {keep_rel}")
+
+        # Negative security invariant: actual campus frames, nested subdirs, and labels stay strictly ignored
+        for ignored_rel in (
+            "data/datasets/campus6/images/sample.jpg",
+            "data/datasets/campus6/images/nested/frame.png",
+            "data/datasets/campus6/labels/sample.txt",
+        ):
+            res = subprocess.run(
+                ["git", "check-ignore", "-q", ignored_rel],
+                cwd=str(REPO_ROOT),
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"Campus media/label file must remain ignored: {ignored_rel}")
+
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "data/"],
+            cwd=str(REPO_ROOT),
+            text=True,
+        ).splitlines()
+        forbidden_suffixes = {".jpg", ".jpeg", ".png", ".mp4", ".mov", ".avi", ".mkv", ".pt", ".onnx", ".engine", ".db", ".sqlite3"}
+        for rel in tracked:
+            self.assertNotIn(Path(rel).suffix.lower(), forbidden_suffixes, f"Forbidden asset tracked in git: {rel}")
+
+        import yaml  # noqa: PLC0415
+
+        ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        ci_cfg = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+        self.assertEqual(ci_cfg.get("permissions"), {"contents": "read"})
+        self.assertIn("git ls-files", ci_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

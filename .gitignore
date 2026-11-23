@@ -16,8 +16,10 @@ models/training/
 data/annotations/
 data/raw/
 data/interim/
-data/datasets/**/images/
-data/datasets/**/labels/
+data/datasets/**/images/*
+!data/datasets/**/images/.gitkeep
+data/datasets/**/labels/*
+!data/datasets/**/labels/.gitkeep
 data/datasets/**/annotations_meta.json
 data/datasets/**/profile_report.json
 *.mp4

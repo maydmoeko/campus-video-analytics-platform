@@ -290,6 +290,8 @@ def write_split_manifests(
     splits: Dict[str, Iterable[str]],
 ) -> None:
     """Write `splits/train.txt`, `splits/val.txt`, and `splits/test.txt` under `dataset_dir`."""
+    (dataset_dir / "images").mkdir(parents=True, exist_ok=True)
+    (dataset_dir / "labels").mkdir(parents=True, exist_ok=True)
     splits_dir = dataset_dir / "splits"
     splits_dir.mkdir(parents=True, exist_ok=True)
     for split_name in ("train", "val", "test"):
@@ -483,6 +485,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     images_dir = (Path(args.images_dir) if args.images_dir is not None else (Path(args.dataset_dir) / "images")).resolve()
+    images_dir.mkdir(parents=True, exist_ok=True)
     image_files = sorted(
         p.resolve().relative_to(root).as_posix()
         for ext in ("*.jpg", "*.jpeg", "*.png")
