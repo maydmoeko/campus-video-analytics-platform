@@ -1371,7 +1371,440 @@
     });
   }
 
+  function initCustomSelects() {
+    const selects = Array.from(
+      document.querySelectorAll("select.form-select:not([multiple]):not([size]):not([data-native-select])")
+    );
+    if (!selects.length) return;
+
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    const valueDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+    const indexDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "selectedIndex");
+    let activeController = null;
+    let uidCounter = 0;
+
+    function createSvgIcon(pathD, className) {
+      const svg = document.createElementNS(SVG_NS, "svg");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("stroke", "currentColor");
+      svg.setAttribute("stroke-width", "2.2");
+      svg.setAttribute("stroke-linecap", "round");
+      svg.setAttribute("stroke-linejoin", "round");
+      svg.setAttribute("aria-hidden", "true");
+      svg.setAttribute("class", className);
+      const path = document.createElementNS(SVG_NS, "path");
+      path.setAttribute("d", pathD);
+      svg.appendChild(path);
+      return svg;
+    }
+
+    function closeActive(restoreFocus) {
+      if (activeController) {
+        activeController.close(Boolean(restoreFocus));
+      }
+    }
+
+    document.addEventListener("pointerdown", function (ev) {
+      if (!activeController) return;
+      if (
+        activeController.trigger.contains(ev.target) ||
+        activeController.menu.contains(ev.target)
+      ) {
+        return;
+      }
+      closeActive(false);
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && activeController) {
+        ev.preventDefault();
+        closeActive(true);
+      }
+    });
+
+    window.addEventListener("resize", function () {
+      if (activeController) activeController.position();
+    });
+
+    window.addEventListener(
+      "scroll",
+      function (ev) {
+        if (!activeController) return;
+        if (ev.target === activeController.menu || activeController.menu.contains(ev.target)) {
+          return;
+        }
+        const rect = activeController.trigger.getBoundingClientRect();
+        const ws = activeController.trigger.closest("#cvaWorkspace");
+        const bounds = ws
+          ? ws.getBoundingClientRect()
+          : { top: 0, bottom: window.innerHeight };
+        if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) {
+          closeActive(false);
+          return;
+        }
+        activeController.position();
+      },
+      true
+    );
+
+    selects.forEach(function (select) {
+      if (select.dataset.cvaSelectEnhanced === "1") return;
+      select.dataset.cvaSelectEnhanced = "1";
+
+      uidCounter += 1;
+      const baseId = select.id || "cvaSelect" + uidCounter;
+      const menuId = "cva-select-menu-" + baseId;
+      const isAutoWidth = select.style.width === "auto";
+
+      const wrapper = document.createElement("div");
+      wrapper.className = "cva-select" + (isAutoWidth ? " cva-select-auto" : "");
+      select.parentNode.insertBefore(wrapper, select);
+      wrapper.appendChild(select);
+
+      select.classList.add("cva-select-native");
+      select.tabIndex = -1;
+      select.setAttribute("aria-hidden", "true");
+
+      const trigger = document.createElement("button");
+      trigger.type = "button";
+      const sizeClasses = ["cva-select-trigger", "form-select"];
+      if (select.classList.contains("form-select-sm")) sizeClasses.push("form-select-sm");
+      if (select.classList.contains("form-select-lg")) sizeClasses.push("form-select-lg");
+      trigger.className = sizeClasses.join(" ");
+      trigger.setAttribute("aria-haspopup", "listbox");
+      trigger.setAttribute("aria-expanded", "false");
+      trigger.setAttribute("aria-controls", menuId);
+
+      const valueSpan = document.createElement("span");
+      valueSpan.className = "cva-select-value";
+      trigger.appendChild(valueSpan);
+      trigger.appendChild(createSvgIcon("M6 9l6 6 6-6", "cva-select-chevron"));
+      wrapper.appendChild(trigger);
+
+      const menu = document.createElement("div");
+      menu.id = menuId;
+      menu.className = "cva-select-menu";
+      menu.setAttribute("role", "listbox");
+      menu.hidden = true;
+      document.body.appendChild(menu);
+
+      // Wire accessible naming from <label for="..."> or aria-label
+      const associatedLabel = select.id
+        ? document.querySelector('label[for="' + CSS.escape(select.id) + '"]')
+        : null;
+      if (associatedLabel) {
+        if (!associatedLabel.id) associatedLabel.id = "cva-lbl-" + baseId;
+        trigger.setAttribute("aria-labelledby", associatedLabel.id);
+        menu.setAttribute("aria-labelledby", associatedLabel.id);
+        associatedLabel.addEventListener("click", function (ev) {
+          ev.preventDefault();
+          if (!trigger.disabled) trigger.focus();
+        });
+      } else if (select.getAttribute("aria-label")) {
+        const ariaText = select.getAttribute("aria-label");
+        trigger.setAttribute("aria-label", ariaText);
+        menu.setAttribute("aria-label", ariaText);
+      } else if (select.getAttribute("aria-labelledby")) {
+        const labelledBy = select.getAttribute("aria-labelledby");
+        trigger.setAttribute("aria-labelledby", labelledBy);
+        menu.setAttribute("aria-labelledby", labelledBy);
+      }
+
+      let optionButtons = [];
+      let activeIdx = -1;
+      let isOpen = false;
+      let typeAheadBuf = "";
+      let typeAheadTimer = null;
+
+      function setActiveIndex(idx) {
+        optionButtons.forEach(function (btn, i) {
+          btn.classList.toggle("is-active", i === idx);
+        });
+        activeIdx = idx;
+        if (idx >= 0 && optionButtons[idx]) {
+          optionButtons[idx].scrollIntoView({ block: "nearest" });
+        }
+      }
+
+      function findEnabledIndex(startIdx, step) {
+        const len = optionButtons.length;
+        if (!len) return -1;
+        let idx = startIdx;
+        for (let count = 0; count < len; count += 1) {
+          if (idx < 0) idx = len - 1;
+          if (idx >= len) idx = 0;
+          if (!optionButtons[idx].disabled) return idx;
+          idx += step;
+        }
+        return -1;
+      }
+
+      function syncDisplay() {
+        const selectedOpt = select.options[select.selectedIndex] || select.options[0] || null;
+        const labelText = selectedOpt ? selectedOpt.textContent.trim() : "";
+        valueSpan.textContent = labelText;
+        trigger.title = labelText;
+        trigger.disabled = Boolean(select.disabled);
+        optionButtons.forEach(function (btn) {
+          const isSelected = Number(btn.dataset.optionIndex) === select.selectedIndex;
+          btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+        });
+      }
+
+      function selectByIndex(optIndex, closeAfter) {
+        const target = select.options[optIndex];
+        if (!target || target.disabled) return;
+        const changed = select.selectedIndex !== optIndex;
+        if (indexDesc && indexDesc.set) {
+          indexDesc.set.call(select, optIndex);
+        } else {
+          select.selectedIndex = optIndex;
+        }
+        syncDisplay();
+        if (closeAfter) controller.close(true);
+        if (changed) {
+          select.dispatchEvent(new Event("input", { bubbles: true }));
+          select.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+
+      function appendOptionBtn(opt, optIndex) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cva-select-option";
+        btn.setAttribute("role", "option");
+        btn.dataset.optionIndex = String(optIndex);
+        btn.disabled = Boolean(opt.disabled);
+
+        const lbl = document.createElement("span");
+        lbl.className = "cva-select-option-label";
+        lbl.textContent = opt.textContent.trim();
+        btn.appendChild(lbl);
+        btn.appendChild(createSvgIcon("M5 13l4 4L19 7", "cva-select-check"));
+
+        const btnPos = optionButtons.length;
+        btn.addEventListener("mouseenter", function () {
+          if (!btn.disabled) setActiveIndex(btnPos);
+        });
+        btn.addEventListener("click", function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          selectByIndex(optIndex, true);
+        });
+        menu.appendChild(btn);
+        optionButtons.push(btn);
+      }
+
+      function rebuildOptions() {
+        menu.textContent = "";
+        optionButtons = [];
+        let runningIdx = 0;
+        Array.from(select.children).forEach(function (child) {
+          if (child.tagName === "OPTGROUP") {
+            if (child.label) {
+              const hdr = document.createElement("div");
+              hdr.className = "cva-select-group-label";
+              hdr.textContent = child.label;
+              menu.appendChild(hdr);
+            }
+            Array.from(child.children).forEach(function (opt) {
+              if (opt.tagName === "OPTION") {
+                appendOptionBtn(opt, runningIdx);
+                runningIdx += 1;
+              }
+            });
+          } else if (child.tagName === "OPTION") {
+            appendOptionBtn(child, runningIdx);
+            runningIdx += 1;
+          }
+        });
+        syncDisplay();
+      }
+
+      function positionMenu() {
+        if (!isOpen) return;
+        const rect = trigger.getBoundingClientRect();
+        const gap = 4;
+        const margin = 12;
+        const maxCap = 260;
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+
+        menu.style.minWidth = Math.round(rect.width) + "px";
+        menu.style.maxWidth = Math.max(Math.round(rect.width), Math.min(380, vw - margin * 2)) + "px";
+        menu.style.maxHeight = maxCap + "px";
+
+        const measured = menu.getBoundingClientRect();
+        let left = rect.left;
+        if (left + measured.width > vw - margin) {
+          left = Math.max(margin, rect.right - measured.width);
+        }
+        if (left < margin) left = margin;
+
+        const spaceBelow = vh - rect.bottom - gap - margin;
+        const spaceAbove = rect.top - gap - margin;
+        const naturalH = Math.min(menu.scrollHeight || measured.height, maxCap);
+
+        // Strictly place below trigger (or flip strictly above when near viewport bottom) — never overlapping input
+        if (spaceBelow >= Math.min(naturalH, 140) || spaceBelow >= spaceAbove) {
+          const allowedH = Math.max(88, Math.min(maxCap, spaceBelow));
+          menu.style.maxHeight = Math.floor(allowedH) + "px";
+          menu.style.top = Math.round(rect.bottom + gap) + "px";
+          menu.dataset.placement = "bottom";
+        } else {
+          const allowedH = Math.max(88, Math.min(maxCap, spaceAbove));
+          menu.style.maxHeight = Math.floor(allowedH) + "px";
+          const actualH = Math.min(menu.scrollHeight || measured.height, allowedH);
+          menu.style.top = Math.round(Math.max(margin, rect.top - gap - actualH)) + "px";
+          menu.dataset.placement = "top";
+        }
+        menu.style.left = Math.round(left) + "px";
+      }
+
+      const controller = {
+        trigger: trigger,
+        menu: menu,
+        position: positionMenu,
+        open: function (initialStep) {
+          if (trigger.disabled || !optionButtons.length) return;
+          if (activeController && activeController !== controller) {
+            activeController.close(false);
+          }
+          isOpen = true;
+          activeController = controller;
+          menu.hidden = false;
+          menu.style.visibility = "hidden";
+          positionMenu();
+          menu.style.visibility = "";
+          trigger.setAttribute("aria-expanded", "true");
+
+          const selectedPos = optionButtons.findIndex(function (b) {
+            return Number(b.dataset.optionIndex) === select.selectedIndex;
+          });
+          let targetIdx = selectedPos >= 0 ? selectedPos : findEnabledIndex(0, 1);
+          if (typeof initialStep === "number" && initialStep !== 0 && targetIdx >= 0) {
+            targetIdx = findEnabledIndex(targetIdx + initialStep, initialStep);
+          }
+          setActiveIndex(targetIdx);
+        },
+        close: function (restoreFocus) {
+          if (!isOpen) return;
+          isOpen = false;
+          menu.hidden = true;
+          trigger.setAttribute("aria-expanded", "false");
+          if (activeController === controller) activeController = null;
+          if (restoreFocus) trigger.focus();
+        },
+      };
+
+      trigger.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        if (isOpen) {
+          controller.close(false);
+        } else {
+          controller.open(0);
+        }
+      });
+
+      trigger.addEventListener("keydown", function (ev) {
+        if (trigger.disabled) return;
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          if (!isOpen) controller.open(0);
+          else setActiveIndex(findEnabledIndex(activeIdx + 1, 1));
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          if (!isOpen) controller.open(0);
+          else setActiveIndex(findEnabledIndex(activeIdx - 1, -1));
+        } else if (ev.key === "Home" && isOpen) {
+          ev.preventDefault();
+          setActiveIndex(findEnabledIndex(0, 1));
+        } else if (ev.key === "End" && isOpen) {
+          ev.preventDefault();
+          setActiveIndex(findEnabledIndex(optionButtons.length - 1, -1));
+        } else if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          if (!isOpen) {
+            controller.open(0);
+          } else if (activeIdx >= 0 && optionButtons[activeIdx]) {
+            selectByIndex(Number(optionButtons[activeIdx].dataset.optionIndex), true);
+          }
+        } else if (ev.key === "Escape" && isOpen) {
+          ev.preventDefault();
+          controller.close(true);
+        } else if (ev.key === "Tab" && isOpen) {
+          controller.close(false);
+        } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+          clearTimeout(typeAheadTimer);
+          typeAheadBuf += ev.key.toLowerCase();
+          typeAheadTimer = setTimeout(function () {
+            typeAheadBuf = "";
+          }, 550);
+          const foundIdx = optionButtons.findIndex(function (b) {
+            return !b.disabled && b.textContent.trim().toLowerCase().startsWith(typeAheadBuf);
+          });
+          if (foundIdx >= 0) {
+            if (isOpen) setActiveIndex(foundIdx);
+            else selectByIndex(Number(optionButtons[foundIdx].dataset.optionIndex), false);
+          }
+        }
+      });
+
+      // Keep custom trigger synchronized with programmatic JS updates (e.g., Reset filters / clip picker)
+      if (valueDesc && valueDesc.get && valueDesc.set) {
+        Object.defineProperty(select, "value", {
+          configurable: true,
+          get: function () {
+            return valueDesc.get.call(select);
+          },
+          set: function (val) {
+            valueDesc.set.call(select, val);
+            syncDisplay();
+          },
+        });
+      }
+      if (indexDesc && indexDesc.get && indexDesc.set) {
+        Object.defineProperty(select, "selectedIndex", {
+          configurable: true,
+          get: function () {
+            return indexDesc.get.call(select);
+          },
+          set: function (idx) {
+            indexDesc.set.call(select, idx);
+            syncDisplay();
+          },
+        });
+      }
+
+      select.addEventListener("change", syncDisplay);
+      select.addEventListener("focus", function () {
+        if (!trigger.disabled) trigger.focus();
+      });
+      if (select.form) {
+        select.form.addEventListener("reset", function () {
+          requestAnimationFrame(syncDisplay);
+        });
+      }
+
+      if (typeof MutationObserver !== "undefined") {
+        const observer = new MutationObserver(function () {
+          rebuildOptions();
+        });
+        observer.observe(select, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["disabled", "selected", "label"],
+        });
+      }
+
+      rebuildOptions();
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
+    initCustomSelects();
     bindThemeToggle();
     bindSidebarSearch();
     bindMobileSidebarDrawer();

@@ -337,3 +337,47 @@ class TestPhase3OfflineUIAndSeminarSidebar:
         assert running_row["frames_processed"] is None
         assert running_row["avg_fps"] is None
         assert running_row["finished_at"] is None
+
+    def test_req_ui_05_custom_select_dropdowns_never_cover_inputs(self, ui_app) -> None:
+        """`[REQ-UI-05]` Every screen's `<select>` uses `.form-select` enhanced by a floating non-overlapping dropdown."""
+        client = ui_app.test_client()
+        _login_admin(client)
+
+        select_count = 0
+        for route in _ADMIN_PAGES:
+            html = client.get(route).get_data(as_text=True)
+            parser = _DomA11yParser()
+            parser.feed(html)
+            for tag, attrs in parser.controls:
+                if tag != "select":
+                    continue
+                select_count += 1
+                classes = set((attrs.get("class") or "").split())
+                assert "form-select" in classes, (
+                    f"<select> in {route} missing 'form-select' class required for global dropdown enhancement: {attrs}"
+                )
+        assert select_count >= 20, f"Expected >=20 <select> controls across screens, found {select_count}"
+
+        css = client.get("/static/css/theme.css").get_data(as_text=True)
+        for token in (
+            ".cva-select",
+            ".cva-select-native",
+            ".cva-select-trigger",
+            ".cva-select-menu",
+            ".cva-select-option",
+            "position: fixed",
+        ):
+            assert token in css, f"Missing custom select style token {token!r} in theme.css"
+
+        dash_js = client.get("/static/js/dashboard.js").get_data(as_text=True)
+        for token in (
+            "initCustomSelects",
+            "cva-select-trigger",
+            "cva-select-menu",
+            "cva-select-option",
+            'role", "listbox"',
+            "rect.bottom +",
+            "rect.top -",
+        ):
+            assert token in dash_js, f"Missing custom select JS implementation token {token!r} in dashboard.js"
+
