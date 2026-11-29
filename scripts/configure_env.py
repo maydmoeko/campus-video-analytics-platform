@@ -20,7 +20,7 @@ def main() -> int:
     print("Configure local PostgreSQL connection for campus-video-analytics-platform")
     host = input("PostgreSQL host [localhost]: ").strip() or "localhost"
     port = input("PostgreSQL port [5432]: ").strip() or "5432"
-    dbname = input("Database name [campus_analytics]: ").strip() or "campus_analytics"
+    dbname = input("Database name [campus_monitoring_system]: ").strip() or "campus_monitoring_system"
     user = input("PostgreSQL username [postgres]: ").strip() or "postgres"
     password = getpass.getpass("PostgreSQL password (typing hidden): ")
 

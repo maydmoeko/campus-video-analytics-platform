@@ -5,7 +5,7 @@ the default YOLOv8 FP32 detector, ByteTrack tracker, virtual/RTSP camera, and co
 
 Usage:
     python scripts/seed_db.py --ensure-db
-    python scripts/seed_db.py --create-tables --database-url sqlite:///data/campus_analytics.db
+    python scripts/seed_db.py --create-tables --database-url sqlite:///data/campus_monitoring_system.db
 """
 
 from __future__ import annotations

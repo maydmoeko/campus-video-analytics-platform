@@ -1,7 +1,7 @@
 """Alembic environment for campus-video-analytics-platform.
 
 Database URL: set DATABASE_URL in .env or environment (e.g.
-postgresql+psycopg2://user:pass@localhost:5432/campus_analytics)
+postgresql+psycopg2://user:pass@localhost:5432/campus_monitoring_system)
 or fill sqlalchemy.url in alembic.ini. The password never lives in the repo.
 """
 

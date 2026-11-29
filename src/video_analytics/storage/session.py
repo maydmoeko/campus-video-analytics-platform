@@ -22,7 +22,7 @@ from video_analytics.common.security import decrypt_secret, is_encrypted_secret
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _SAFE_DB_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_DEFAULT_DB_URL = "sqlite:///data/campus_analytics.db"
+_DEFAULT_DB_URL = "sqlite:///data/campus_monitoring_system.db"
 
 
 def _expand_env_placeholders(raw: str) -> str:
