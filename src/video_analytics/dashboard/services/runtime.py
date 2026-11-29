@@ -26,6 +26,9 @@ from video_analytics.dashboard.services.monitor_service import MonitorAnalyticsS
 from video_analytics.dashboard.services.pipeline_service import PipelineServiceMixin
 from video_analytics.dashboard.services.routing_service import ModelRoutingServiceMixin
 from video_analytics.dashboard.services.session_service import VideoSessionServiceMixin
+from video_analytics.dashboard.services.training_observability import (
+    TrainingObservabilityMixin,
+)
 from video_analytics.dashboard.services.training_service import TrainingServiceMixin
 from video_analytics.dataset.annotator import AnnotationStudioService
 from video_analytics.dataset.vault import DataVaultService
@@ -39,6 +42,7 @@ from video_analytics.tracking.bytetrack_wrapper import ByteTrackerWrapper
 class DashboardRuntime(
     PipelineServiceMixin,
     MonitorAnalyticsServiceMixin,
+    TrainingObservabilityMixin,
     TrainingServiceMixin,
     ModelRoutingServiceMixin,
     EvaluationServiceMixin,
@@ -125,6 +129,7 @@ class DashboardRuntime(
         self._stream_thread: threading.Thread | None = None
         self._training_thread: threading.Thread | None = None
         self._training_proc: subprocess.Popen[str] | None = None
+        self._cancelled_job_ids: set[int] = set()
         self._training_state: dict[str, Any] = {
             "status": "idle",
             "job_id": None,

@@ -209,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
         print("\nEncrypted token (paste into .env):")
         print(token)
         print("\nExample DATABASE_URL entry in .env:")
-        print(f"DATABASE_URL=postgresql+psycopg2://postgres:{token}@127.0.0.1:5445/campus_analytics")
+        print(f"DATABASE_URL=postgresql+psycopg2://postgres:{token}@127.0.0.1:5445/campus_monitoring_system")
         return 0
     except (ValueError, SecretDecryptionError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

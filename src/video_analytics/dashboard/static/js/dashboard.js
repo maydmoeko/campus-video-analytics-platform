@@ -669,6 +669,7 @@
       trainForm.addEventListener("submit", async function (ev) {
         ev.preventDefault();
         const profEl = document.getElementById("trainProfileSelect");
+        const precEl = document.getElementById("trainPrecisionSelect");
         const dsEl = document.getElementById("trainDatasetSelect");
         const imgszEl = document.getElementById("trainImgszInput");
         const seedEl = document.getElementById("trainSeedInput");
@@ -676,6 +677,7 @@
         const payload = {
           scale: document.getElementById("trainScaleSelect").value,
           profile: profEl ? profEl.value : "campus_lighting",
+          precision: precEl ? precEl.value : "auto",
           epochs: parseInt(document.getElementById("trainEpochsInput").value, 10),
           batch: parseInt(document.getElementById("trainBatchInput").value, 10),
           imgsz: imgszEl ? parseInt(imgszEl.value, 10) : 640,
@@ -689,8 +691,16 @@
         const res = await postJson("/api/train", payload);
         if (trainMsg) {
           trainMsg.textContent = res.ok
-            ? "Job #" + (res.data.job_id || "—") + " (" + res.data.status + "): " + payload.scale + " · FP32"
+            ? "Job #" + (res.data.job_id || "—") + " (" + res.data.status + "): " + payload.scale + " · " + payload.precision.toUpperCase()
             : "Error (" + res.status + "): " + (res.data.error || "Busy");
+        }
+        if (res.ok && (res.data.status === "started" || res.data.status === "running")) {
+          const badge = document.getElementById("trainStatusBadge");
+          if (badge) {
+            badge.textContent = "RUNNING";
+            badge.setAttribute("data-training-status", "running");
+          }
+          startTrainingJobPolling();
         }
       });
     }
@@ -825,43 +835,190 @@
     }
 
     let curvesChart = null;
-    document.querySelectorAll(".js-load-curves").forEach(function (btn) {
-      btn.addEventListener("click", async function () {
-        const jobId = btn.getAttribute("data-job-id");
-        const sumEl = document.getElementById("trainingCurvesSummary");
-        const canvas = document.getElementById("trainingCurvesCanvas");
-        try {
-          const resp = await fetch("/api/training/jobs/" + jobId + "/curves");
-          const data = await resp.json();
-          if (!resp.ok) {
-            if (sumEl) sumEl.textContent = "Curves error: " + (data.error || resp.status);
-            return;
-          }
-          const lastIdx = (data.epochs || []).length - 1;
-          if (sumEl) {
-            sumEl.textContent =
-              lastIdx >= 0
-                ? "Job #" + jobId + " · Epoch " + data.epochs[lastIdx] + " · mAP50=" + (data.map50[lastIdx] ?? "—") + " · box_loss=" + (data.box_loss[lastIdx] ?? "—")
-                : "Job #" + jobId + " · No epochs logged yet.";
-          }
-          if (canvas && typeof Chart !== "undefined" && (data.epochs || []).length) {
-            if (curvesChart) curvesChart.destroy();
-            curvesChart = new Chart(canvas, {
-              type: "line",
-              data: {
-                labels: data.epochs,
-                datasets: [
-                  { label: "mAP@50", data: data.map50, borderColor: "#0284c7", tension: 0.2 },
-                  { label: "box_loss", data: data.box_loss, borderColor: "#ea580c", tension: 0.2 },
-                ],
-              },
-              options: { responsive: true, plugins: { legend: { position: "bottom" } } },
-            });
-          }
-        } catch (err) {
-          if (sumEl) sumEl.textContent = "Curves error: " + String(err);
+    async function loadJobCurves(jobId) {
+      const sumEl = document.getElementById("trainingCurvesSummary");
+      const canvas = document.getElementById("trainingCurvesCanvas");
+      try {
+        const resp = await fetch("/api/training/jobs/" + encodeURIComponent(jobId) + "/curves");
+        const data = await resp.json();
+        if (!resp.ok) {
+          if (sumEl) sumEl.textContent = "Curves error: " + (data.error || resp.status);
+          return;
         }
+        const epochs = data.epochs || [];
+        const lastIdx = epochs.length - 1;
+        if (sumEl) {
+          sumEl.textContent =
+            lastIdx >= 0
+              ? "Job #" + jobId + " · Epoch " + epochs[lastIdx] + " · mAP50=" + (data.map50[lastIdx] ?? "—") + " · mAP50-95=" + ((data.map50_95 || [])[lastIdx] ?? "—") + " · box_loss=" + (data.box_loss[lastIdx] ?? "—")
+              : "Job #" + jobId + " · No epochs logged yet.";
+        }
+        if (canvas && typeof Chart !== "undefined" && epochs.length) {
+          const c = chartColors();
+          if (curvesChart) curvesChart.destroy();
+          const datasets = [
+            { label: "mAP@50", data: data.map50 || [], borderColor: "#0284c7", yAxisID: "yMap", tension: 0.2 },
+            { label: "mAP@50-95", data: data.map50_95 || [], borderColor: "#10b981", yAxisID: "yMap", borderDash: [4, 3], tension: 0.2 },
+            { label: "box_loss", data: data.box_loss || [], borderColor: "#ea580c", yAxisID: "yLoss", tension: 0.2 },
+            { label: "cls_loss", data: data.cls_loss || [], borderColor: "#8b5cf6", yAxisID: "yLoss", borderDash: [4, 3], tension: 0.2 },
+          ];
+          curvesChart = new Chart(canvas, {
+            type: "line",
+            data: { labels: epochs, datasets: datasets },
+            options: {
+              responsive: true,
+              interaction: { mode: "index", intersect: false },
+              plugins: { legend: { position: "bottom", labels: { color: c.text } } },
+              scales: {
+                x: { ticks: { color: c.muted }, grid: { color: c.grid } },
+                yMap: {
+                  type: "linear",
+                  position: "left",
+                  min: 0,
+                  max: 1,
+                  title: { display: true, text: "mAP", color: c.muted },
+                  ticks: { color: c.muted },
+                  grid: { color: c.grid },
+                },
+                yLoss: {
+                  type: "linear",
+                  position: "right",
+                  beginAtZero: true,
+                  title: { display: true, text: "Loss", color: c.muted },
+                  ticks: { color: c.muted },
+                  grid: { drawOnChartArea: false },
+                },
+              },
+            },
+          });
+        }
+      } catch (err) {
+        if (sumEl) sumEl.textContent = "Curves error: " + String(err);
+      }
+    }
+
+    let activeLogJobId = null;
+    async function loadJobLogs(jobId) {
+      const outEl = document.getElementById("trainingLogOutput");
+      const titleEl = document.getElementById("trainingLogTitle");
+      const refBtn = document.getElementById("refreshTrainingLogBtn");
+      activeLogJobId = jobId;
+      if (refBtn) refBtn.disabled = false;
+      if (titleEl) titleEl.textContent = "Training Log · Job #" + jobId;
+      if (outEl) outEl.textContent = "Loading train.log for Job #" + jobId + "...";
+      try {
+        const resp = await fetch("/api/training/jobs/" + encodeURIComponent(jobId) + "/log?tail=200");
+        const data = await resp.json();
+        if (!resp.ok) {
+          if (outEl) outEl.textContent = "Log error: " + (data.error || resp.status);
+          return;
+        }
+        if (outEl) {
+          outEl.textContent = data.exists && data.text
+            ? data.text
+            : (data.error_message ? "Error: " + data.error_message : "No train.log output yet for Job #" + jobId + ".");
+          outEl.scrollTop = outEl.scrollHeight;
+        }
+      } catch (err) {
+        if (outEl) outEl.textContent = "Log error: " + String(err);
+      }
+    }
+
+    const refLogBtn = document.getElementById("refreshTrainingLogBtn");
+    if (refLogBtn) {
+      refLogBtn.addEventListener("click", function () {
+        if (activeLogJobId) loadJobLogs(activeLogJobId);
       });
+    }
+    const clearLogBtn = document.getElementById("clearTrainingLogBtn");
+    if (clearLogBtn) {
+      clearLogBtn.addEventListener("click", function () {
+        activeLogJobId = null;
+        if (refLogBtn) refLogBtn.disabled = true;
+        const titleEl = document.getElementById("trainingLogTitle");
+        const outEl = document.getElementById("trainingLogOutput");
+        if (titleEl) titleEl.textContent = "Training Log";
+        if (outEl) outEl.textContent = "Select a training job below and click Logs to inspect bounded train.log output.";
+      });
+    }
+
+    function bindJobTableActions(root) {
+      (root || document).querySelectorAll(".js-load-curves").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          loadJobCurves(btn.getAttribute("data-job-id"));
+        });
+      });
+      (root || document).querySelectorAll(".js-view-logs").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          loadJobLogs(btn.getAttribute("data-job-id"));
+        });
+      });
+      (root || document).querySelectorAll(".js-cancel-job").forEach(function (btn) {
+        btn.addEventListener("click", async function () {
+          const jid = btn.getAttribute("data-job-id");
+          btn.disabled = true;
+          const res = await postJson("/api/training/jobs/" + encodeURIComponent(jid) + "/cancel", {});
+          if (trainMsg) {
+            trainMsg.textContent = res.ok
+              ? "Cancelled Job #" + jid + "."
+              : "Cancel error: " + (res.data.error || res.status);
+          }
+          if (res.ok) setTimeout(() => window.location.reload(), 450);
+          else btn.disabled = false;
+        });
+      });
+    }
+    bindJobTableActions(document);
+
+    let trainPollTimer = null;
+    function startTrainingJobPolling() {
+      if (trainPollTimer || !document.getElementById("trainingJobsTableBody")) return;
+      async function pollJobs() {
+        if (document.hidden) {
+          trainPollTimer = setTimeout(pollJobs, 5000);
+          return;
+        }
+        try {
+          const resp = await fetch("/api/training/jobs", { headers: { Accept: "application/json" } });
+          if (!resp.ok) return;
+          const payload = await resp.json();
+          const st = (payload.training_state || {}).status || "idle";
+          const badge = document.getElementById("trainStatusBadge");
+          if (badge) {
+            badge.textContent = String(st).toUpperCase();
+            badge.setAttribute("data-training-status", st);
+          }
+          const anyRunning = st === "running" || (payload.jobs || []).some((j) => j.status === "running");
+          if (activeLogJobId && anyRunning) loadJobLogs(activeLogJobId);
+          if (anyRunning) {
+            trainPollTimer = setTimeout(pollJobs, 3000);
+          } else {
+            trainPollTimer = null;
+            window.location.reload();
+          }
+        } catch (_err) {
+          trainPollTimer = setTimeout(pollJobs, 5000);
+        }
+      }
+      trainPollTimer = setTimeout(pollJobs, 3000);
+    }
+    const initTrainBadge = document.getElementById("trainStatusBadge");
+    if (initTrainBadge && initTrainBadge.getAttribute("data-training-status") === "running") {
+      startTrainingJobPolling();
+    }
+
+    window.addEventListener("cva:themechange", function () {
+      if (!curvesChart) return;
+      const next = chartColors();
+      curvesChart.options.plugins.legend.labels.color = next.text;
+      curvesChart.options.scales.x.ticks.color = next.muted;
+      curvesChart.options.scales.x.grid.color = next.grid;
+      curvesChart.options.scales.yMap.ticks.color = next.muted;
+      curvesChart.options.scales.yMap.grid.color = next.grid;
+      curvesChart.options.scales.yMap.title.color = next.muted;
+      curvesChart.options.scales.yLoss.ticks.color = next.muted;
+      curvesChart.options.scales.yLoss.title.color = next.muted;
+      curvesChart.update();
     });
 
     const routingForm = document.getElementById("modelRoutingForm");
@@ -947,34 +1104,34 @@
           const fpsVal = t3.avg_fps ?? t4.avg_fps ?? 0;
           gateResBox.innerHTML =
             '<div class="cva-gate-row"><span><strong>T1</strong> · Dataset Hygiene &amp; Split Leakage (' +
-            (t1.session_split_overlaps || 0) +
+            escHtml(t1.session_split_overlaps || 0) +
             ")</span>" +
             badge(t1.passed) +
             "</div>" +
             '<div class="cva-gate-row"><span><strong>T2</strong> · Stratified mAP@0.5 (' +
-            Number(map50Val).toFixed(3) +
+            escHtml(Number(map50Val).toFixed(3)) +
             ") · Hard-Neg FP (" +
-            hardNegFp +
+            escHtml(hardNegFp) +
             ")</span>" +
             badge(t2.passed) +
             "</div>" +
             '<div class="cva-gate-row"><span><strong>T3</strong> · ByteTrack MOTA (' +
-            Number(t3.mota || 0).toFixed(1) +
+            escHtml(Number(t3.mota || 0).toFixed(1)) +
             "%) · IDF1 (" +
-            Number(t3.idf1 || 0).toFixed(1) +
+            escHtml(Number(t3.idf1 || 0).toFixed(1)) +
             "%)</span>" +
             badge(t3.passed) +
             "</div>" +
             '<div class="cva-gate-row"><span><strong>T4</strong> · Gate Count Acc (' +
-            Number(countAcc).toFixed(1) +
+            escHtml(Number(countAcc).toFixed(1)) +
             "%) · " +
-            Number(fpsVal).toFixed(1) +
+            escHtml(Number(fpsVal).toFixed(1)) +
             " FPS</span>" +
             badge(t4.passed) +
             "</div>" +
             (d.overall_passed
               ? '<button type="button" id="promoteCertifiedBtn" class="cva-btn-charcoal w-100 justify-content-center mt-2">Promote Certified Model #' +
-              candId +
+              escHtml(candId) +
               " to Live CCTV</button>"
               : "");
 
@@ -996,6 +1153,112 @@
         }
       });
     }
+
+    const evalFilterBtns = Array.from(document.querySelectorAll(".js-eval-filter"));
+    const evalRowsBody = document.getElementById("evalRunsTableBody");
+    const evalCountBadge = document.getElementById("evalRunsCountBadge");
+    if (evalFilterBtns.length && evalRowsBody) {
+      evalFilterBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const target = (btn.getAttribute("data-eval-filter") || "ALL").toUpperCase();
+          evalFilterBtns.forEach((b) => b.classList.toggle("active", b === btn));
+          let visible = 0;
+          evalRowsBody.querySelectorAll("tr[data-exp-code]").forEach(function (tr) {
+            const code = (tr.getAttribute("data-exp-code") || "").toUpperCase();
+            const show = target === "ALL" || code === target;
+            tr.classList.toggle("d-none", !show);
+            if (show) visible += 1;
+          });
+          if (evalCountBadge) evalCountBadge.textContent = String(visible);
+        });
+      });
+    }
+
+    const regFilterBtns = Array.from(document.querySelectorAll(".js-registry-filter"));
+    const regSearch = document.getElementById("registrySearchInput");
+    const regBody = document.getElementById("registryTableBody");
+    const regCount = document.getElementById("registryCountBadge");
+    const regFeedback = document.getElementById("registryActionFeedback");
+    let activeRegKind = "all";
+
+    function applyRegistryFilter() {
+      if (!regBody) return;
+      const q = ((regSearch && regSearch.value) || "").trim().toLowerCase();
+      let visible = 0;
+      regBody.querySelectorAll("tr[data-model-kind]").forEach(function (tr) {
+        const kind = (tr.getAttribute("data-model-kind") || "").toLowerCase();
+        const hay = (tr.getAttribute("data-model-search") || "").toLowerCase();
+        const matchKind = activeRegKind === "all" || kind === activeRegKind;
+        const matchText = !q || hay.includes(q);
+        const show = matchKind && matchText;
+        tr.classList.toggle("d-none", !show);
+        if (show) visible += 1;
+      });
+      if (regCount) regCount.textContent = String(visible);
+    }
+
+    if (regFilterBtns.length) {
+      regFilterBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          activeRegKind = (btn.getAttribute("data-registry-kind") || "all").toLowerCase();
+          regFilterBtns.forEach((b) => b.classList.toggle("active", b === btn));
+          applyRegistryFilter();
+        });
+      });
+    }
+    if (regSearch) {
+      regSearch.addEventListener("input", applyRegistryFilter);
+    }
+
+    function showRegistryMessage(text, isError, linkToEval) {
+      if (!regFeedback) return;
+      regFeedback.classList.remove("d-none");
+      regFeedback.style.color = isError ? "#dc2626" : "";
+      regFeedback.innerHTML = escHtml(text) + (linkToEval
+        ? ' <a href="/models/evaluation" class="fw-semibold text-decoration-underline ms-1">Open Evaluation &amp; 4-Gates</a>'
+        : "");
+    }
+
+    document.querySelectorAll(".js-set-eval-model").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const mid = parseInt(btn.getAttribute("data-model-id") || "", 10);
+        if (!mid) return;
+        btn.disabled = true;
+        const res = await postJson("/api/models/routing", {
+          evaluation_candidate_model_id: mid,
+        });
+        if (res.ok) {
+          showRegistryMessage("Assigned Model #" + mid + " as the Evaluation Candidate.", false, false);
+          setTimeout(() => window.location.reload(), 400);
+        } else {
+          showRegistryMessage("Error: " + (res.data.error || res.status), true, false);
+          btn.disabled = false;
+        }
+      });
+    });
+
+    document.querySelectorAll(".js-promote-live-model").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        const mid = parseInt(btn.getAttribute("data-model-id") || "", 10);
+        if (!mid) return;
+        btn.disabled = true;
+        const res = await postJson("/api/models/routing", {
+          active_live_detector_model_id: mid,
+          force_promote: false,
+        });
+        if (res.ok) {
+          showRegistryMessage("Promoted Model #" + mid + " to Active Live Detector.", false, false);
+          setTimeout(() => window.location.reload(), 400);
+        } else {
+          showRegistryMessage(
+            "Promotion blocked: " + (res.data.error || "Run 4-Gate Certification first."),
+            true,
+            true
+          );
+          btn.disabled = false;
+        }
+      });
+    });
 
     const userForm = document.getElementById("createRbacUserForm");
     const userMsg = document.getElementById("adminUsersFeedback");

@@ -1,17 +1,42 @@
 {% extends "base.html" %}
 {% from "_icons.html" import icon %}
-{% block title %}Evaluation · UCSY Campus Video Analytics{% endblock %}
+{% block title %}Evaluation &amp; 4-Gates · UCSY Campus Video Analytics{% endblock %}
 
 {% block content %}
-{% set rctx = bench.routing_ctx %}
+{% set rctx = eval_ctx.routing_ctx %}
+{% set gates = rctx.promotion_gates %}
 <div class="cva-page-header align-items-center">
   <div class="d-flex align-items-center gap-2">
     <span class="cva-pastel-icon cva-icon-lavender">{{ icon('shield', 18) }}</span>
     <h1 class="cva-page-title m-0">Evaluation &amp; 4-Gates</h1>
   </div>
-  <div class="d-flex gap-2">
+  <div class="d-flex flex-wrap gap-2">
+    <a href="{{ url_for('views.training_view') }}" class="cva-btn-ghost">{{ icon('cpu', 15) }} <span>Training</span></a>
     <a href="{{ url_for('views.experiments_view') }}" class="cva-btn-ghost">{{ icon('sparkles', 15) }} <span>Experiments</span></a>
     <a href="{{ url_for('views.models_registry_view') }}" class="cva-btn-charcoal">{{ icon('layers', 15) }} <span>Registry</span></a>
+  </div>
+</div>
+
+<div id="evalGateThresholds" class="cva-threshold-strip mb-4">
+  <div class="cva-threshold-pill">
+    <span class="cva-muted">T1 Hygiene</span>
+    <strong>0 Split Overlaps</strong>
+  </div>
+  <div class="cva-threshold-pill">
+    <span class="cva-muted">T2 Detection</span>
+    <strong>mAP@0.5 &ge; {{ "%.2f"|format(gates.min_map50) }}</strong>
+  </div>
+  <div class="cva-threshold-pill">
+    <span class="cva-muted">T3 Tracking</span>
+    <strong>FPS &ge; {{ "%.1f"|format(gates.min_live_fps) }}</strong>
+  </div>
+  <div class="cva-threshold-pill">
+    <span class="cva-muted">T4 Counting</span>
+    <strong>Acc &ge; {{ "%.1f%%"|format(gates.min_counting_accuracy_pct) }}</strong>
+  </div>
+  <div class="cva-threshold-pill">
+    <span class="cva-muted">Promotion Guard</span>
+    <strong>{{ "Enforced" if gates.require_passing_gate else "Advisory" }}</strong>
   </div>
 </div>
 
@@ -20,26 +45,36 @@
     <div class="cva-card">
       <div class="cva-card-header d-flex justify-content-between align-items-center">
         <span class="d-inline-flex align-items-center gap-2">{{ icon('shield', 15) }} <span>Run Gates T1–T4</span></span>
-        <span class="cva-soft-badge cva-icon-sky">FP32</span>
+        <span class="cva-soft-badge cva-icon-sky">{{ host_hw.precision_badge }}</span>
       </div>
       <div class="p-3">
         <form id="gateEvalForm">
           <div class="mb-2">
-            <label for="evalCandidateSelect" class="form-label small fw-semibold mb-1">Detector</label>
+            <label for="evalCandidateSelect" class="cva-field-label">Candidate Detector</label>
             <select id="evalCandidateSelect" class="form-select form-select-sm">
               {% for dm in rctx.detector_models %}
-                <option value="{{ dm.model_id }}">#{{ dm.model_id }} · {{ dm.name }} ({{ dm.version }})</option>
+              <option value="{{ dm.model_id }}"
+                {% if dm.model_id == (rctx.routing.evaluation_candidate_model_id or rctx.routing.active_live_detector_model_id) %}selected{% endif %}>
+                #{{ dm.model_id }} · {{ dm.name }} ({{ dm.version }}){% if dm.gate_certified %} [Certified]{% endif %}{% if dm.model_id == rctx.routing.active_live_detector_model_id %} [Live]{% endif %}
+              </option>
               {% endfor %}
             </select>
           </div>
           <div class="row g-2 mb-3">
             <div class="col-8">
-              <label for="evalClipInput" class="form-label small fw-semibold mb-1">Clip</label>
-              <input id="evalClipInput" class="form-control form-control-sm" value="{{ bench.available_clips[0] if bench.available_clips else '' }}">
+              <label for="evalClipInput" class="cva-field-label">Evaluation Clip</label>
+              <input id="evalClipInput" list="evalClipSuggestions" class="form-control form-control-sm"
+                placeholder="data/raw/..." value="{{ eval_ctx.available_clips[0] if eval_ctx.available_clips else '' }}">
+              <datalist id="evalClipSuggestions">
+                {% for clip in eval_ctx.available_clips %}
+                <option value="{{ clip }}"></option>
+                {% endfor %}
+              </datalist>
             </div>
             <div class="col-4">
-              <label for="evalNativeFpsInput" class="form-label small fw-semibold mb-1">FPS</label>
-              <input id="evalNativeFpsInput" type="number" step="0.5" min="1" max="120" value="{{ rctx.fps_profile.native_fps }}" class="form-control form-control-sm">
+              <label for="evalNativeFpsInput" class="cva-field-label">Native FPS</label>
+              <input id="evalNativeFpsInput" type="number" step="0.5" min="1" max="120"
+                value="{{ rctx.fps_profile.native_fps }}" class="form-control form-control-sm">
             </div>
           </div>
           <button type="submit" class="cva-btn-charcoal w-100 justify-content-center">{{ icon('shield', 14) }} <span>Run T1–T4</span></button>
@@ -52,29 +87,57 @@
 
   <div class="col-lg-8">
     <div class="cva-card">
-      <div class="cva-card-header d-flex justify-content-between align-items-center">
+      <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
         <span class="d-inline-flex align-items-center gap-2">{{ icon('chart', 15) }} <span>Recent Evaluation Runs</span></span>
-        <span class="cva-soft-badge cva-icon-mint">{{ experiments|length }}</span>
+        <div class="d-flex flex-wrap align-items-center gap-1">
+          <button type="button" class="cva-source-pill active js-eval-filter" data-eval-filter="ALL">All</button>
+          <button type="button" class="cva-source-pill js-eval-filter" data-eval-filter="E1">E1</button>
+          <button type="button" class="cva-source-pill js-eval-filter" data-eval-filter="E2">E2</button>
+          <button type="button" class="cva-source-pill js-eval-filter" data-eval-filter="E3">E3</button>
+          <button type="button" class="cva-source-pill js-eval-filter" data-eval-filter="E4">E4</button>
+          <span id="evalRunsCountBadge" class="cva-soft-badge cva-icon-mint ms-1">{{ experiments|length }}</span>
+        </div>
       </div>
       <div class="table-responsive px-3 py-2">
         <table class="table table-sm align-middle mb-0">
           <thead>
-            <tr><th>#</th><th>Exp</th><th>Model</th><th>mAP@0.5</th><th>MOTA</th><th>IDF1</th><th>Count%</th><th>FPS</th></tr>
-          </thead>
-          <tbody>
-            {% for r in experiments %}
             <tr>
+              <th>#</th>
+              <th>Exp</th>
+              <th>Model</th>
+              <th>mAP@0.5</th>
+              <th>MOTA</th>
+              <th>IDF1</th>
+              <th>Count%</th>
+              <th>FPS</th>
+              <th>Gate</th>
+            </tr>
+          </thead>
+          <tbody id="evalRunsTableBody">
+            {% for r in experiments %}
+            {% set pass_map = (r.map_50 is not none and r.map_50 >= gates.min_map50) %}
+            {% set pass_cnt = (r.counting_accuracy_pct is not none and r.counting_accuracy_pct >= gates.min_counting_accuracy_pct) %}
+            <tr data-exp-code="{{ (r.experiment_code or '')|upper }}">
               <td>#{{ r.run_id }}</td>
               <td><span class="cva-soft-badge cva-icon-lavender">{{ r.experiment_code }}</span></td>
-              <td>{{ r.model_name }} ({{ r.model_version }})</td>
-              <td>{{ "%.3f"|format(r.map_50) if r.map_50 is not none else "—" }}</td>
+              <td class="small">{{ r.model_name }} <span class="cva-muted">({{ r.model_version }})</span></td>
+              <td class="fw-medium">{{ "%.3f"|format(r.map_50) if r.map_50 is not none else "—" }}</td>
               <td>{{ "%.1f%%"|format(r.mota) if r.mota is not none else "—" }}</td>
               <td>{{ "%.1f%%"|format(r.idf1) if r.idf1 is not none else "—" }}</td>
               <td>{{ "%.1f%%"|format(r.counting_accuracy_pct) if r.counting_accuracy_pct is not none else "—" }}</td>
               <td>{{ "%.1f"|format(r.avg_fps) if r.avg_fps is not none else "—" }}</td>
+              <td>
+                {% if r.map_50 is none and r.counting_accuracy_pct is none %}
+                  <span class="cva-soft-badge cva-icon-sky">LOGGED</span>
+                {% elif pass_map and (r.counting_accuracy_pct is none or pass_cnt) %}
+                  <span class="cva-soft-badge cva-icon-mint">PASS</span>
+                {% else %}
+                  <span class="cva-soft-badge cva-icon-peach">REVIEW</span>
+                {% endif %}
+              </td>
             </tr>
             {% else %}
-            <tr><td colspan="8" class="text-center cva-muted py-3">—</td></tr>
+            <tr data-empty-row="true"><td colspan="9" class="text-center cva-muted py-3">No evaluation runs recorded yet.</td></tr>
             {% endfor %}
           </tbody>
         </table>
@@ -83,4 +146,3 @@
   </div>
 </div>
 {% endblock %}
-

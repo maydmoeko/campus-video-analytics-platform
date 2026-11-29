@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import os
 import sys
 import threading
@@ -12,6 +11,8 @@ from typing import Any
 
 from sqlalchemy import select
 
+from video_analytics.common.config import ConfigValidationError
+from video_analytics.common.hardware import detect_host_hardware
 from video_analytics.common.logging import get_logger
 from video_analytics.common.process_lock import is_pid_running as _is_pid_running
 from video_analytics.storage.models import Dataset, TrainingJob, utcnow
@@ -19,6 +20,8 @@ from video_analytics.storage.repository import AnalyticsRepository
 from video_analytics.storage.session import session_scope
 
 logger = get_logger("dashboard.services.training")
+
+VALID_PRECISION_MODES = frozenset({"auto", "fp32", "amp"})
 
 _SCALE_TO_SHORT = {
     "n": "n",
@@ -65,100 +68,47 @@ class TrainingServiceMixin:
 
     def list_training_jobs(self, *, limit: int = 25) -> list[dict[str, Any]]:
         """Return recent Domain 3 `TrainingJob` records for Models -> Training UI."""
+        now = utcnow()
         with session_scope(self.session_factory) as session:
             jobs = session.scalars(
                 select(TrainingJob).order_by(TrainingJob.job_id.desc()).limit(limit)
             ).all()
-            return [
-                {
-                    "job_id": int(j.job_id),
-                    "dataset_id": int(j.dataset_id),
-                    "scale": j.scale,
-                    "yolo_scale": _SCALE_TO_YOLO.get(j.scale, f"yolov8{j.scale}"),
-                    "epochs": int(j.epochs),
-                    "imgsz": int(j.imgsz),
-                    "batch": int(j.batch),
-                    "seed": int(j.seed),
-                    "rect": bool(j.rect),
-                    "amp": bool(j.amp),
-                    "half": bool(j.half),
-                    "status": j.status,
-                    "pid": j.pid,
-                    "run_dir": j.run_dir,
-                    "results_csv_path": j.results_csv_path,
-                    "git_commit": j.git_commit,
-                    "config_hash": j.config_hash,
-                    "started_at": j.started_at.isoformat() if j.started_at else None,
-                    "finished_at": j.finished_at.isoformat() if j.finished_at else None,
-                    "error_message": j.error_message,
-                }
-                for j in jobs
-            ]
-
-    def get_training_curves(self, job_id: int) -> dict[str, Any]:
-        """Parse Ultralytics `results.csv` into loss & mAP epoch curves for `job_id`."""
-        with session_scope(self.session_factory) as session:
-            job = session.get(TrainingJob, int(job_id))
-            if job is None:
-                raise ValueError(f"TrainingJob job_id={job_id} not found.")
-            status = job.status
-            run_dir = job.run_dir
-            csv_rel = job.results_csv_path or f"{run_dir}/results.csv"
-
-        csv_path = (self.repo_root / csv_rel).resolve()
-        epochs_list: list[int] = []
-        box_loss_list: list[float] = []
-        cls_loss_list: list[float] = []
-        dfl_loss_list: list[float] = []
-        map50_list: list[float] = []
-        map50_95_list: list[float] = []
-        precision_list: list[float] = []
-        recall_list: list[float] = []
-
-        if csv_path.is_file():
-            with csv_path.open("r", encoding="utf-8", newline="") as handle:
-                reader = csv.DictReader(handle)
-                for row in reader:
-                    cleaned = {
-                        str(k).strip(): str(v).strip()
-                        for k, v in row.items()
-                        if k is not None and v is not None
+            out: list[dict[str, Any]] = []
+            for j in jobs:
+                dur: float | None = None
+                if j.started_at is not None:
+                    end_dt = j.finished_at or (now if j.status == "running" else None)
+                    if end_dt is not None:
+                        start_naive = j.started_at.replace(tzinfo=None)
+                        end_naive = end_dt.replace(tzinfo=None)
+                        dur = max(0.0, round((end_naive - start_naive).total_seconds(), 1))
+                out.append(
+                    {
+                        "job_id": int(j.job_id),
+                        "dataset_id": int(j.dataset_id),
+                        "scale": j.scale,
+                        "yolo_scale": _SCALE_TO_YOLO.get(j.scale, f"yolov8{j.scale}"),
+                        "epochs": int(j.epochs),
+                        "imgsz": int(j.imgsz),
+                        "batch": int(j.batch),
+                        "seed": int(j.seed),
+                        "rect": bool(j.rect),
+                        "amp": bool(j.amp),
+                        "half": bool(j.half),
+                        "precision_label": "FP16/AMP" if j.amp else "FP32",
+                        "status": j.status,
+                        "pid": j.pid,
+                        "run_dir": j.run_dir,
+                        "results_csv_path": j.results_csv_path,
+                        "git_commit": j.git_commit,
+                        "config_hash": j.config_hash,
+                        "started_at": j.started_at.isoformat() if j.started_at else None,
+                        "finished_at": j.finished_at.isoformat() if j.finished_at else None,
+                        "duration_seconds": dur,
+                        "error_message": j.error_message,
                     }
-                    if not cleaned.get("epoch"):
-                        continue
-                    try:
-                        epochs_list.append(int(float(cleaned["epoch"])))
-                    except ValueError:
-                        continue
-                    for key, target in (
-                        ("train/box_loss", box_loss_list),
-                        ("train/cls_loss", cls_loss_list),
-                        ("train/dfl_loss", dfl_loss_list),
-                        ("metrics/mAP50(B)", map50_list),
-                        ("metrics/mAP50-95(B)", map50_95_list),
-                        ("metrics/precision(B)", precision_list),
-                        ("metrics/recall(B)", recall_list),
-                    ):
-                        if key in cleaned and cleaned[key] != "":
-                            try:
-                                target.append(float(cleaned[key]))
-                            except ValueError:
-                                pass
-
-        return {
-            "job_id": int(job_id),
-            "status": status,
-            "run_dir": run_dir,
-            "results_csv_path": csv_rel,
-            "epochs": epochs_list,
-            "box_loss": box_loss_list,
-            "cls_loss": cls_loss_list,
-            "dfl_loss": dfl_loss_list,
-            "map50": map50_list,
-            "map50_95": map50_95_list,
-            "precision": precision_list,
-            "recall": recall_list,
-        }
+                )
+            return out
 
     def trigger_training(
         self,
@@ -170,13 +120,14 @@ class TrainingServiceMixin:
         seed: int = 42,
         rect: bool = True,
         profile: str = "campus_lighting",
+        precision: str = "auto",
         dataset_id: int | None = None,
         base_model_id: int | None = None,
         created_by: int | None = None,
         dry_run: bool = False,
         synchronous: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
-        """Acquire GTX 1080 GPU mutex (`409` if busy) and launch isolated `FP32` (`amp=False`) training."""
+        """Acquire training mutex (`409` if busy) and launch hardware-safe YOLOv8 training."""
         import train as train_cli
         import video_analytics.dashboard.services as services_pkg
 
@@ -185,12 +136,31 @@ class TrainingServiceMixin:
         if short_scale is None or yolo_scale is None:
             raise ValueError(f"Unsupported YOLOv8 scale {scale!r}; expected n/s/m or yolov8n/s/m.")
 
+        prec_mode = str(precision or "auto").strip().lower()
+        if prec_mode not in VALID_PRECISION_MODES:
+            raise ConfigValidationError(
+                f"Unsupported precision mode {precision!r}; expected one of {sorted(VALID_PRECISION_MODES)}."
+            )
+
+        host_hw = detect_host_hardware()
+        if prec_mode == "amp":
+            eff_amp = True
+            allow_tc_amp = bool(host_hw.supports_tensor_core_fp16)
+        elif prec_mode == "fp32":
+            eff_amp = False
+            allow_tc_amp = False
+        else:
+            eff_amp = bool(host_hw.supports_tensor_core_fp16)
+            allow_tc_amp = bool(host_hw.supports_tensor_core_fp16)
+
+        host_device_name = host_hw.gpu_name if host_hw.has_cuda else host_hw.cpu_short_name
+
         if not self.training_lock.acquire(blocking=False):
             return (
                 False,
                 {
                     "status": "busy",
-                    "error": "A GPU training job is already running on GTX 1080.",
+                    "error": f"A training job is already running on {host_device_name}.",
                 },
             )
 
@@ -205,8 +175,9 @@ class TrainingServiceMixin:
                     seed=int(seed),
                     rect=bool(rect),
                     profile=profile,
-                    amp=False,
+                    amp=eff_amp,
                     half=False,
+                    allow_tensor_core_amp=allow_tc_amp,
                     repo_root=self.repo_root,
                 )
             except Exception:
@@ -227,6 +198,8 @@ class TrainingServiceMixin:
                 "--rect" if rect else "--no-rect",
                 "--profile",
                 str(profile),
+                "--precision",
+                prec_mode,
                 "--repo-root",
                 str(self.repo_root),
                 "--database-url",
@@ -306,7 +279,7 @@ class TrainingServiceMixin:
                         False,
                         {
                             "status": "busy",
-                            "error": f"Training job {active_id} is already running on GTX 1080.",
+                            "error": f"Training job {active_id} is already running on {host_device_name}.",
                         },
                     )
                 ds = session.get(Dataset, int(dataset_id))
@@ -328,8 +301,9 @@ class TrainingServiceMixin:
                     seed=int(seed),
                     rect=bool(rect),
                     profile=profile,
-                    amp=False,
+                    amp=eff_amp,
                     half=False,
+                    allow_tensor_core_amp=allow_tc_amp,
                     repo_root=self.repo_root,
                 )
                 config_hash = train_cli.compute_training_config_hash(
@@ -342,9 +316,10 @@ class TrainingServiceMixin:
                         "batch": int(batch),
                         "seed": int(seed),
                         "rect": bool(rect),
-                        "amp": False,
+                        "amp": eff_amp,
                         "half": False,
                         "profile": profile,
+                        "precision": prec_mode,
                     }
                 )
                 git_commit = train_cli.resolve_git_commit(self.repo_root)
@@ -359,7 +334,7 @@ class TrainingServiceMixin:
                     batch=int(batch),
                     seed=int(seed),
                     rect=bool(rect),
-                    amp=False,
+                    amp=eff_amp,
                     half=False,
                     status="running",
                     run_dir=f"models/training/pending_{uuid.uuid4().hex[:12]}",
@@ -405,6 +380,8 @@ class TrainingServiceMixin:
             git_commit,
             "--profile",
             str(profile),
+            "--precision",
+            prec_mode,
             "--repo-root",
             str(self.repo_root),
         ]
@@ -459,17 +436,37 @@ class TrainingServiceMixin:
 
         def _finalize_subprocess() -> None:
             rc = -1
-            output_text = ""
+            tail_chunks: list[str] = []
+            tail_chars = 0
+            log_file = run_root / "train.log"
             try:
-                stdout_data, _ = proc.communicate()
-                output_text = stdout_data or ""
-                rc = int(proc.returncode or 0)
-                try:
-                    (run_root / "train.log").write_text(output_text, encoding="utf-8")
-                except OSError:
-                    pass
+                stream = getattr(proc, "stdout", None)
+                if stream is not None and hasattr(stream, "readline"):
+                    with log_file.open("w", encoding="utf-8", errors="replace") as log_fh:
+                        for line in stream:
+                            log_fh.write(line)
+                            log_fh.flush()
+                            tail_chunks.append(line)
+                            tail_chars += len(line)
+                            while tail_chars > 4096 and len(tail_chunks) > 1:
+                                tail_chars -= len(tail_chunks.pop(0))
+                    proc.wait()
+                else:
+                    stdout_data, _ = proc.communicate()
+                    output_text = stdout_data or ""
+                    try:
+                        log_file.write_text(output_text, encoding="utf-8")
+                    except OSError:
+                        pass
+                    tail_chunks = [output_text[-4096:]]
 
-                err_tail = output_text.strip()[-1000:] if output_text.strip() else None
+                rc = int(proc.returncode or 0)
+                if job_id in self._cancelled_job_ids:
+                    self._cancelled_job_ids.discard(job_id)
+                    return
+
+                joined_tail = "".join(tail_chunks).strip()
+                err_tail = joined_tail[-1000:] if joined_tail else None
                 with session_scope(self.session_factory) as session:
                     repo = AnalyticsRepository(session)
                     jr = session.get(TrainingJob, job_id)
@@ -504,6 +501,9 @@ class TrainingServiceMixin:
                         "error": None if rc == 0 else (err_tail or f"Exit code {rc}"),
                     }
             except Exception as exc:
+                if job_id in self._cancelled_job_ids:
+                    self._cancelled_job_ids.discard(job_id)
+                    return
                 logger.error("Subprocess training monitor error: %s", exc)
                 with session_scope(self.session_factory) as session:
                     jr = session.get(TrainingJob, job_id)
@@ -525,7 +525,10 @@ class TrainingServiceMixin:
             finally:
                 self._training_proc = None
                 if self.training_lock.locked():
-                    self.training_lock.release()
+                    try:
+                        self.training_lock.release()
+                    except RuntimeError:
+                        pass
 
         if synchronous:
             _finalize_subprocess()

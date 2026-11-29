@@ -1,220 +1,121 @@
 {% extends "base.html" %}
 {% from "_icons.html" import icon %}
-{% block title %}Benchmarks &amp; FP32 Training · UCSY Campus Video Analytics{% endblock %}
+{% block title %}Training Studio · UCSY Campus Video Analytics{% endblock %}
 
 {% block content %}
 <div class="cva-page-header align-items-center">
   <div class="d-flex align-items-center gap-2">
     <span class="cva-pastel-icon cva-icon-lavender">{{ icon('cpu', 18) }}</span>
-    <h1 class="cva-page-title m-0">Train &amp; Gates</h1>
+    <h1 class="cva-page-title m-0">Training Studio</h1>
   </div>
   <div class="d-flex flex-wrap gap-2">
-    {% if current_user and current_user.is_admin %}
-    <a href="{{ url_for('views.vault_view') }}" class="cva-btn-ghost" title="Data Vault">
-      {{ icon('vault', 15) }} <span>Vault</span>
-    </a>
-    <a href="{{ url_for('views.annotate_studio_view') }}" class="cva-btn-ghost" title="Annotation Studio">
-      {{ icon('annotate', 15) }} <span>Annotate</span>
-    </a>
-    {% endif %}
     <a href="{{ url_for('views.dataset_studio_view') }}" class="cva-btn-ghost" title="Dataset Studio">
-      {{ icon('dataset', 15) }} <span>Dataset</span>
+      {{ icon('dataset', 15) }} <span>Datasets</span>
+    </a>
+    <a href="{{ url_for('views.models_evaluation_view') }}" class="cva-btn-ghost"
+      title="Evaluation & 4-Gate Certification">
+      {{ icon('shield', 15) }} <span>Evaluation</span>
+    </a>
+    <a href="{{ url_for('views.models_registry_view') }}" class="cva-btn-ghost" title="Model Registry">
+      {{ icon('layers', 15) }} <span>Registry</span>
+    </a>
+    <a href="{{ url_for('views.experiments_view') }}" class="cva-btn-charcoal" title="E1-E4 Thesis Benchmarks">
+      {{ icon('sparkles', 15) }} <span>Benchmarks</span>
     </a>
   </div>
 </div>
 
-<div class="row g-4">
-  <div class="col-lg-8">
-    <div class="cva-card mb-4">
-      <div class="cva-card-header d-flex justify-content-between align-items-center">
-        <span class="d-inline-flex align-items-center gap-2">{{ icon('chart', 15) }} <span>Benchmarks
-            (E1–E4)</span></span>
-        <span class="cva-soft-badge cva-icon-sky">GTX 1080 · FP32</span>
-      </div>
-      <div class="table-responsive px-3 py-2">
-        <table class="table table-sm align-middle mb-0">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Exp</th>
-              <th>mAP50</th>
-              <th>MOTA</th>
-              <th>IDF1</th>
-              <th>IDSW</th>
-              <th>FPS</th>
-              <th>ms</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for r in bench.eval_runs %}
-            <tr>
-              <td>#{{ r.run_id }}</td>
-              <td><span class="cva-soft-badge cva-icon-lavender">{{ r.experiment_code }}</span></td>
-              <td class="fw-medium">{{ "%.3f"|format(r.map_50) if r.map_50 is not none else "—" }}</td>
-              <td>{{ "%.1f%%"|format(r.mota) if r.mota is not none else "—" }}</td>
-              <td>{{ "%.1f%%"|format(r.idf1) if r.idf1 is not none else "—" }}</td>
-              <td>{{ "%.2f%%"|format(r.id_switch_rate) if r.id_switch_rate is not none else "—" }}</td>
-              <td>{{ "%.1f"|format(r.avg_fps) if r.avg_fps is not none else "—" }}</td>
-              <td>{{ "%.1f"|format(r.latency_ms) if r.latency_ms is not none else "—" }}</td>
-            </tr>
-            {% else %}
-            <tr>
-              <td colspan="8" class="text-center cva-muted py-3">—</td>
-            </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="cva-card mb-4">
-      <div class="cva-card-header d-flex justify-content-between align-items-center">
-        <span class="d-inline-flex align-items-center gap-2">{{ icon('cpu', 15) }} <span>Training Jobs &amp;
-            Curves</span></span>
-        <span class="cva-soft-badge cva-icon-mint">{{ jobs|length }} jobs</span>
-      </div>
-      <div class="table-responsive px-3 py-2">
-        <table class="table table-sm align-middle mb-0">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Scale</th>
-              <th>DS</th>
-              <th>Epochs</th>
-              <th>imgsz</th>
-              <th>Seed</th>
-              <th>Status</th>
-              <th class="text-end">Curves</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for j in jobs %}
-            <tr>
-              <td>#{{ j.job_id }}</td>
-              <td><code>{{ j.yolo_scale }}</code></td>
-              <td>#{{ j.dataset_id }}</td>
-              <td>{{ j.epochs }}</td>
-              <td>{{ j.imgsz }}</td>
-              <td>{{ j.seed }}</td>
-              <td><span
-                  class="cva-soft-badge {% if j.status == 'completed' %}cva-icon-sky{% elif j.status == 'failed' %}cva-icon-peach{% else %}cva-icon-mint{% endif %}">{{
-                  j.status }}</span></td>
-              <td class="text-end">
-                <button type="button" class="cva-btn-ghost py-0 px-2 js-load-curves" data-job-id="{{ j.job_id }}">{{
-                  icon('chart', 12) }} <span>Plot</span></button>
-              </td>
-            </tr>
-            {% else %}
-            <tr>
-              <td colspan="8" class="text-center cva-muted py-3">—</td>
-            </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      </div>
-      <div class="px-3 pb-3">
-        <canvas id="trainingCurvesCanvas" height="110"></canvas>
-        <div id="trainingCurvesSummary" class="small cva-muted mt-1"></div>
-      </div>
-    </div>
-
-    <div class="cva-card">
-      <div class="cva-card-header d-flex align-items-center gap-2">
-        {{ icon('check', 15) }} <span>Count Accuracy</span>
-      </div>
-      <div class="table-responsive px-3 py-2">
-        <table class="table table-sm align-middle mb-0">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Class</th>
-              <th>Dir</th>
-              <th class="text-end">GT</th>
-              <th class="text-end">Sys</th>
-              <th class="text-end">Acc</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for v in bench.count_validations %}
-            <tr>
-              <td>#{{ v.run_id }}</td>
-              <td class="text-capitalize">{{ campus_classes.get(v.class_id, v.class_id) }}</td>
-              <td>{{ v.direction }}</td>
-              <td class="text-end">{{ v.manual_ground_truth_count }}</td>
-              <td class="text-end">{{ v.system_output_count }}</td>
-              <td class="text-end fw-semibold">{{ "%.1f%%"|format(v.accuracy_pct) if v.accuracy_pct is not none else "—"
-                }}</td>
-            </tr>
-            {% else %}
-            <tr>
-              <td colspan="6" class="text-center cva-muted py-3">—</td>
-            </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      </div>
-    </div>
+{% if not frozen_datasets %}
+<div id="frozenDatasetAlert" class="cva-info-banner">
+  <div class="small">
+    <strong>No frozen dataset snapshot yet.</strong>
+    Freeze a reproducible dataset version before launching isolated GPU/CPU training (dry-run validation remains
+    available).
   </div>
+  <a href="{{ url_for('views.dataset_studio_view') }}#dsTabVersions" class="cva-btn-charcoal py-1 px-3">
+    {{ icon('dataset', 14) }} <span>Freeze Dataset</span>
+  </a>
+</div>
+{% endif %}
 
+<div class="row g-4 mb-4">
   <div class="col-lg-4">
-    <div class="cva-card mb-4">
+    <div class="cva-card h-100">
       <div class="cva-card-header d-flex justify-content-between align-items-center">
-        <span class="d-inline-flex align-items-center gap-2" title="Pascal GP104 FP32 (amp=False, half=False)">
-          {{ icon('cpu', 15) }} <span>FP32 Train</span>
+        <span class="d-inline-flex align-items-center gap-2" title="{{ host_hw.precision_summary }}">
+          {{ icon('cpu', 15) }} <span>Launch Training</span>
         </span>
-        <span class="cva-soft-badge cva-icon-mint">{{ training_state.status|upper }}</span>
+        <span class="d-inline-flex align-items-center gap-1">
+          <span class="cva-soft-badge cva-icon-sky">{{ host_hw.precision_badge }}</span>
+          <span id="trainStatusBadge"
+            class="cva-soft-badge {% if training_state.status == 'running' %}cva-icon-mint{% elif training_state.status == 'failed' %}cva-icon-peach{% else %}cva-icon-lavender{% endif %}"
+            data-training-status="{{ training_state.status }}">{{ training_state.status|upper }}</span>
+        </span>
       </div>
       <div class="p-3">
         {% if current_user and current_user.is_admin %}
-        {% set rctx = bench.routing_ctx %}
         <form id="trainForm">
           <div class="mb-2">
-            <label for="trainScaleSelect" class="form-label small fw-semibold mb-1">Scale</label>
+            <label for="trainScaleSelect" class="cva-field-label">Model Scale</label>
             <select id="trainScaleSelect" class="form-select form-select-sm">
-              <option value="yolov8n" {% if rctx.routing.training_base_scale=='yolov8n' %}selected{% endif %}>yolov8n ·
-                Speed</option>
-              <option value="yolov8s" {% if rctx.routing.training_base_scale=='yolov8s' %}selected{% endif %}>yolov8s ·
-                Balanced</option>
-              <option value="yolov8m" {% if rctx.routing.training_base_scale=='yolov8m' %}selected{% endif %}>yolov8m ·
-                Accuracy</option>
+              <option value="yolov8n" {% if training_base_scale=='yolov8n' %}selected{% endif %}>yolov8n · Speed
+              </option>
+              <option value="yolov8s" {% if training_base_scale=='yolov8s' %}selected{% endif %}>yolov8s · Balanced
+              </option>
+              <option value="yolov8m" {% if training_base_scale=='yolov8m' %}selected{% endif %}>yolov8m · Accuracy
+              </option>
             </select>
           </div>
           <div class="mb-2">
-            <label for="trainDatasetSelect" class="form-label small fw-semibold mb-1">Dataset</label>
+            <label for="trainDatasetSelect" class="cva-field-label">Dataset Snapshot</label>
             <select id="trainDatasetSelect" class="form-select form-select-sm">
               {% for ds in datasets %}
               <option value="{{ ds.dataset_id }}" {% if ds.status=='frozen' %}selected{% endif %}>
                 #{{ ds.dataset_id }} · {{ ds.name }} ({{ ds.version }}) [{{ ds.status }}]
               </option>
+              {% else %}
+              <option value="">Campus6 default (dry-run only)</option>
               {% endfor %}
-            </select>
-          </div>
-          <div class="mb-2">
-            <label for="trainProfileSelect" class="form-label small fw-semibold mb-1">Profile</label>
-            <select id="trainProfileSelect" class="form-select form-select-sm">
-              <option value="campus_lighting" selected>campus_lighting · Glare/Night</option>
-              <option value="standard">standard · Minimal</option>
             </select>
           </div>
           <div class="row g-2 mb-2">
             <div class="col-6">
-              <label for="trainEpochsInput" class="form-label small fw-semibold mb-1">Epochs</label>
+              <label for="trainProfileSelect" class="cva-field-label">Augmentation Profile</label>
+              <select id="trainProfileSelect" class="form-select form-select-sm">
+                <option value="campus_lighting" selected>campus_lighting · Glare/Night</option>
+                <option value="all_weather">all_weather · Rain/Haze/Dusk</option>
+                <option value="standard">standard · Minimal</option>
+              </select>
+            </div>
+            <div class="col-6">
+              <label for="trainPrecisionSelect" class="cva-field-label">Precision Policy</label>
+              <select id="trainPrecisionSelect" class="form-select form-select-sm">
+                <option value="auto" selected>Auto (Hardware-Safe)</option>
+                <option value="fp32">FP32 Strict</option>
+                <option value="amp">FP16 / AMP (CC &ge; 7.0)</option>
+              </select>
+            </div>
+          </div>
+          <div class="row g-2 mb-2">
+            <div class="col-6">
+              <label for="trainEpochsInput" class="cva-field-label">Epochs</label>
               <input id="trainEpochsInput" type="number" min="1" max="300" value="50"
                 class="form-control form-control-sm">
             </div>
             <div class="col-6">
-              <label for="trainBatchInput" class="form-label small fw-semibold mb-1">Batch</label>
-              <input id="trainBatchInput" type="number" min="1" max="64" value="8" class="form-control form-control-sm">
+              <label for="trainBatchInput" class="cva-field-label">Batch Size</label>
+              <input id="trainBatchInput" type="number" min="1" max="64"
+                value="{{ host_hw.recommended_batch_size or 8 }}" class="form-control form-control-sm">
             </div>
           </div>
           <div class="row g-2 mb-2">
             <div class="col-6">
-              <label for="trainImgszInput" class="form-label small fw-semibold mb-1">imgsz</label>
+              <label for="trainImgszInput" class="cva-field-label">Image Size (px)</label>
               <input id="trainImgszInput" type="number" min="320" max="1280" step="32" value="640"
                 class="form-control form-control-sm">
             </div>
             <div class="col-6">
-              <label for="trainSeedInput" class="form-label small fw-semibold mb-1">Seed</label>
+              <label for="trainSeedInput" class="cva-field-label">Random Seed</label>
               <input id="trainSeedInput" type="number" min="0" value="42" class="form-control form-control-sm">
             </div>
           </div>
@@ -225,12 +126,12 @@
             </div>
             <div class="form-check">
               <input id="trainRectCheck" class="form-check-input" type="checkbox" checked>
-              <label class="form-check-label small" for="trainRectCheck">rect</label>
+              <label class="form-check-label small" for="trainRectCheck">Rectangular</label>
             </div>
           </div>
           <button type="submit" class="cva-btn-charcoal w-100 justify-content-center"
-            title="Start GTX 1080 FP32 Training">
-            {{ icon('play', 14) }} <span>Train FP32</span>
+            title="Start isolated YOLOv8 training job">
+            {{ icon('play', 14) }} <span>Start Training ({{ host_hw.precision_badge }})</span>
           </button>
         </form>
         <div id="trainFeedback" class="small cva-muted mt-2"></div>
@@ -239,76 +140,109 @@
         {% endif %}
       </div>
     </div>
+  </div>
 
-    {% if current_user and current_user.is_admin %}
-    {% set rctx = bench.routing_ctx %}
-    <div class="cva-card mb-4">
-      <div class="cva-card-header d-flex justify-content-between align-items-center">
-        <span class="d-inline-flex align-items-center gap-2" title="Pre-Live 4-Gate Certification">
-          {{ icon('shield', 15) }} <span>Gates T1–T4</span>
-        </span>
-        <span class="cva-soft-badge cva-icon-lavender">Certify</span>
-      </div>
-      <div class="p-3">
-        <form id="gateEvalForm">
-          <div class="mb-2">
-            <label for="evalCandidateSelect" class="form-label small fw-semibold mb-1">Model</label>
-            <select id="evalCandidateSelect" class="form-select form-select-sm">
-              {% for dm in rctx.detector_models %}
-              <option value="{{ dm.model_id }}" {% if dm.model_id==(rctx.routing.evaluation_candidate_model_id or
-                rctx.routing.active_live_detector_model_id) %}selected{% endif %}>
-                #{{ dm.model_id }} · {{ dm.name }} ({{ dm.version }}) {% if dm.gate_certified %}✓{% endif %}
-              </option>
-              {% endfor %}
-            </select>
-          </div>
-          <div class="row g-2 mb-3">
-            <div class="col-8">
-              <label for="evalClipInput" class="form-label small fw-semibold mb-1">Clip</label>
-              <input id="evalClipInput" list="evalClipSuggestions" class="form-control form-control-sm"
-                placeholder="data/raw/..." value="{{ bench.available_clips[0] if bench.available_clips else '' }}">
-              <datalist id="evalClipSuggestions">
-                {% for clip in bench.available_clips %}
-                <option value="{{ clip }}"></option>
-                {% endfor %}
-              </datalist>
-            </div>
-            <div class="col-4">
-              <label for="evalNativeFpsInput" class="form-label small fw-semibold mb-1">FPS</label>
-              <input id="evalNativeFpsInput" type="number" step="0.5" min="1" max="120"
-                value="{{ rctx.fps_profile.native_fps }}" class="form-control form-control-sm">
-            </div>
-          </div>
-          <button type="submit" class="cva-btn-charcoal w-100 justify-content-center"
-            title="Run T1 Hygiene, T2 Stratified mAP, T3 MOTA, T4 Count Gates">
-            {{ icon('shield', 14) }} <span>Run T1–T4</span>
-          </button>
-        </form>
-        <div id="gateEvalFeedback" class="small cva-muted mt-2"></div>
-        <div id="gateEvalResults" class="mt-3 d-none"></div>
-      </div>
-    </div>
-    {% endif %}
-
+  <div class="col-lg-8 d-flex flex-column gap-4">
     <div class="cva-card">
-      <div class="cva-card-header d-flex align-items-center gap-2">
-        {{ icon('layers', 15) }} <span>Models</span>
+      <div class="cva-card-header d-flex justify-content-between align-items-center">
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('chart', 15) }} <span>Epoch Curves
+            (Dual-Axis)</span></span>
+        <span class="cva-soft-badge cva-icon-sky">mAP &amp; Loss</span>
       </div>
       <div class="p-3">
-        {% for m in bench.models %}
-        <div class="cva-resource-item {% if loop.last %}mb-0{% endif %}">
-          <span class="cva-pastel-icon cva-icon-lavender">{{ icon('cpu', 15) }}</span>
-          <div class="flex-grow-1">
-            <div class="d-flex justify-content-between align-items-center">
-              <span class="fw-semibold small">{{ m.name }} <span class="cva-muted">({{ m.version }})</span></span>
-              <span class="cva-soft-badge cva-icon-sky">{{ m.kind }}</span>
-            </div>
-            <div class="cva-muted" style="font-size:0.74rem;">{{ m.weights_path or "tracker" }}</div>
-          </div>
+        <canvas id="trainingCurvesCanvas" height="115"></canvas>
+        <div id="trainingCurvesSummary" class="small cva-muted mt-2">
+          Select a training job below and click Plot to visualize mAP@50, mAP@50-95, box loss, and cls loss.
         </div>
-        {% endfor %}
       </div>
     </div>
+
+    <div class="cva-card" id="trainingLogCard">
+      <div class="cva-card-header d-flex justify-content-between align-items-center">
+        <span class="d-inline-flex align-items-center gap-2">
+          {{ icon('list', 15) }} <span id="trainingLogTitle">Training Log</span>
+        </span>
+        <div class="d-flex gap-1">
+          <button type="button" id="refreshTrainingLogBtn" class="cva-action-pill" disabled>
+            <span>Refresh</span>
+          </button>
+          <button type="button" id="clearTrainingLogBtn" class="cva-action-pill">
+            <span>Clear</span>
+          </button>
+        </div>
+      </div>
+      <div class="p-3">
+        <pre id="trainingLogOutput"
+          class="cva-log-viewer mb-0">Select a training job below and click Logs to inspect bounded train.log output.</pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="cva-card">
+  <div class="cva-card-header d-flex justify-content-between align-items-center">
+    <span class="d-inline-flex align-items-center gap-2">{{ icon('cpu', 15) }} <span>Training Jobs</span></span>
+    <span id="trainingJobsCountBadge" class="cva-soft-badge cva-icon-mint">{{ jobs|length }} jobs</span>
+  </div>
+  <div class="table-responsive px-3 py-2">
+    <table class="table table-sm align-middle mb-0">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Scale</th>
+          <th>DS</th>
+          <th>Config</th>
+          <th>Duration</th>
+          <th>Status</th>
+          <th class="text-end">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="trainingJobsTableBody">
+        {% for j in jobs %}
+        <tr data-job-id="{{ j.job_id }}" data-job-status="{{ j.status }}">
+          <td class="fw-semibold">#{{ j.job_id }}</td>
+          <td>
+            <code>{{ j.yolo_scale }}</code>
+            <span class="cva-soft-badge cva-icon-sky ms-1">{{ j.precision_label }}</span>
+          </td>
+          <td>#{{ j.dataset_id }}</td>
+          <td class="small cva-muted">{{ j.epochs }}ep · b{{ j.batch }} · {{ j.imgsz }}px · s{{ j.seed }}</td>
+          <td class="small cva-muted">
+            {% if j.duration_seconds is not none %}{{ "%.1fs"|format(j.duration_seconds) }}{% else %}—{% endif %}
+          </td>
+          <td>
+            <span
+              class="cva-soft-badge {% if j.status == 'completed' %}cva-icon-sky{% elif j.status == 'failed' %}cva-icon-peach{% elif j.status == 'cancelled' %}cva-icon-lavender{% else %}cva-icon-mint{% endif %}"
+              {% if j.error_message %}title="{{ j.error_message }}" {% endif %}>{{ j.status }}</span>
+            {% if j.error_message %}
+            <div class="small cva-muted text-truncate" style="max-width:210px;" title="{{ j.error_message }}">{{
+              j.error_message }}</div>
+            {% endif %}
+          </td>
+          <td class="text-end">
+            <div class="d-inline-flex gap-1">
+              <button type="button" class="cva-action-pill js-load-curves" data-job-id="{{ j.job_id }}">
+                {{ icon('chart', 12) }} <span>Plot</span>
+              </button>
+              <button type="button" class="cva-action-pill js-view-logs" data-job-id="{{ j.job_id }}">
+                {{ icon('list', 12) }} <span>Logs</span>
+              </button>
+              {% if j.status == 'running' %}
+              <button type="button" class="cva-action-pill js-cancel-job" data-job-id="{{ j.job_id }}">
+                {{ icon('stop', 12) }} <span>Cancel</span>
+              </button>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="7" class="text-center cva-muted py-3">No training jobs yet — launch a dry-run or full run above.
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
   </div>
 </div>
 {% endblock %}
