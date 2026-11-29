@@ -12,7 +12,8 @@
     <a href="{{ url_for('views.dataset_studio_view') }}" class="cva-btn-ghost" title="Dataset Studio">
       {{ icon('dataset', 15) }} <span>Datasets</span>
     </a>
-    <a href="{{ url_for('views.models_evaluation_view') }}" class="cva-btn-ghost" title="Evaluation & 4-Gate Certification">
+    <a href="{{ url_for('views.models_evaluation_view') }}" class="cva-btn-ghost"
+      title="Evaluation & 4-Gate Certification">
       {{ icon('shield', 15) }} <span>Evaluation</span>
     </a>
     <a href="{{ url_for('views.models_registry_view') }}" class="cva-btn-ghost" title="Model Registry">
@@ -28,7 +29,8 @@
 <div id="frozenDatasetAlert" class="cva-info-banner">
   <div class="small">
     <strong>No frozen dataset snapshot yet.</strong>
-    Freeze a reproducible dataset version before launching isolated GPU/CPU training (dry-run validation remains available).
+    Freeze a reproducible dataset version before launching isolated GPU/CPU training (dry-run validation remains
+    available).
   </div>
   <a href="{{ url_for('views.dataset_studio_view') }}#dsTabVersions" class="cva-btn-charcoal py-1 px-3">
     {{ icon('dataset', 14) }} <span>Freeze Dataset</span>
@@ -56,16 +58,19 @@
           <div class="mb-2">
             <label for="trainScaleSelect" class="cva-field-label">Model Scale</label>
             <select id="trainScaleSelect" class="form-select form-select-sm">
-              <option value="yolov8n" {% if training_base_scale == 'yolov8n' %}selected{% endif %}>yolov8n · Speed</option>
-              <option value="yolov8s" {% if training_base_scale == 'yolov8s' %}selected{% endif %}>yolov8s · Balanced</option>
-              <option value="yolov8m" {% if training_base_scale == 'yolov8m' %}selected{% endif %}>yolov8m · Accuracy</option>
+              <option value="yolov8n" {% if training_base_scale=='yolov8n' %}selected{% endif %}>yolov8n · Speed
+              </option>
+              <option value="yolov8s" {% if training_base_scale=='yolov8s' %}selected{% endif %}>yolov8s · Balanced
+              </option>
+              <option value="yolov8m" {% if training_base_scale=='yolov8m' %}selected{% endif %}>yolov8m · Accuracy
+              </option>
             </select>
           </div>
           <div class="mb-2">
             <label for="trainDatasetSelect" class="cva-field-label">Dataset Snapshot</label>
             <select id="trainDatasetSelect" class="form-select form-select-sm">
               {% for ds in datasets %}
-              <option value="{{ ds.dataset_id }}" {% if ds.status == 'frozen' %}selected{% endif %}>
+              <option value="{{ ds.dataset_id }}" {% if ds.status=='frozen' %}selected{% endif %}>
                 #{{ ds.dataset_id }} · {{ ds.name }} ({{ ds.version }}) [{{ ds.status }}]
               </option>
               {% else %}
@@ -140,7 +145,8 @@
   <div class="col-lg-8 d-flex flex-column gap-4">
     <div class="cva-card">
       <div class="cva-card-header d-flex justify-content-between align-items-center">
-        <span class="d-inline-flex align-items-center gap-2">{{ icon('chart', 15) }} <span>Epoch Curves (Dual-Axis)</span></span>
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('chart', 15) }} <span>Epoch Curves
+            (Dual-Axis)</span></span>
         <span class="cva-soft-badge cva-icon-sky">mAP &amp; Loss</span>
       </div>
       <div class="p-3">
@@ -166,7 +172,8 @@
         </div>
       </div>
       <div class="p-3">
-        <pre id="trainingLogOutput" class="cva-log-viewer mb-0">Select a training job below and click Logs to inspect bounded train.log output.</pre>
+        <pre id="trainingLogOutput"
+          class="cva-log-viewer mb-0">Select a training job below and click Logs to inspect bounded train.log output.</pre>
       </div>
     </div>
   </div>
@@ -204,10 +211,12 @@
             {% if j.duration_seconds is not none %}{{ "%.1fs"|format(j.duration_seconds) }}{% else %}—{% endif %}
           </td>
           <td>
-            <span class="cva-soft-badge {% if j.status == 'completed' %}cva-icon-sky{% elif j.status == 'failed' %}cva-icon-peach{% elif j.status == 'cancelled' %}cva-icon-lavender{% else %}cva-icon-mint{% endif %}"
-              {% if j.error_message %}title="{{ j.error_message }}"{% endif %}>{{ j.status }}</span>
+            <span
+              class="cva-soft-badge {% if j.status == 'completed' %}cva-icon-sky{% elif j.status == 'failed' %}cva-icon-peach{% elif j.status == 'cancelled' %}cva-icon-lavender{% else %}cva-icon-mint{% endif %}"
+              {% if j.error_message %}title="{{ j.error_message }}" {% endif %}>{{ j.status }}</span>
             {% if j.error_message %}
-            <div class="small cva-muted text-truncate" style="max-width:210px;" title="{{ j.error_message }}">{{ j.error_message }}</div>
+            <div class="small cva-muted text-truncate" style="max-width:210px;" title="{{ j.error_message }}">{{
+              j.error_message }}</div>
             {% endif %}
           </td>
           <td class="text-end">
@@ -228,7 +237,8 @@
         </tr>
         {% else %}
         <tr>
-          <td colspan="7" class="text-center cva-muted py-3">No training jobs yet — launch a dry-run or full run above.</td>
+          <td colspan="7" class="text-center cva-muted py-3">No training jobs yet — launch a dry-run or full run above.
+          </td>
         </tr>
         {% endfor %}
       </tbody>
