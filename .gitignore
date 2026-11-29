@@ -32,4 +32,5 @@ data/datasets/**/profile_report.json
 *.db
 *.sqlite3
 note.txt
+LOCAL_RUN_NOTE.md
 
