@@ -20,6 +20,7 @@ from typing import Any
 import yaml
 from dotenv import load_dotenv
 
+from video_analytics.common.paths import get_repo_root, lifecycle_override_path
 from video_analytics.common.security import decrypt_if_encrypted
 
 EXPECTED_CAMPUS_CLASSES: dict[int, str] = {
@@ -174,7 +175,17 @@ class LifecycleConfig:
 
 
 def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[3]
+    return get_repo_root()
+
+
+def _deep_merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = dict(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dict(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
 
 
 def _is_relative_path(value: str) -> bool:
@@ -468,10 +479,23 @@ def _normalize_yolo_scale(raw_scale: str, field_name: str) -> str:
     return cleaned
 
 
-def load_lifecycle_config(path: str | Path | None = None) -> LifecycleConfig:
-    """Load `configs/lifecycle.yaml` (returning safe defaults if the file does not exist yet)."""
+def load_lifecycle_config(
+    path: str | Path | None = None,
+    *,
+    override_path: str | Path | None = None,
+) -> LifecycleConfig:
+    """Load `configs/lifecycle.yaml` merged with optional `data/runtime/lifecycle.override.yaml`."""
     cfg_path = Path(path) if path is not None else (_repo_root() / "configs" / "lifecycle.yaml")
-    if not cfg_path.is_file():
+    resolved_cfg = cfg_path.resolve()
+    eff_override: Path | None = None
+    if override_path is not None:
+        eff_override = Path(override_path)
+    elif resolved_cfg.name == "lifecycle.yaml" and resolved_cfg.parent.name == "configs":
+        eff_override = lifecycle_override_path(resolved_cfg.parent.parent)
+
+    has_base = cfg_path.is_file()
+    has_override = bool(eff_override is not None and eff_override.is_file())
+    if not has_base and not has_override:
         return LifecycleConfig(
             model_routing=ModelRoutingConfig(),
             fps_profile=FPSProfileConfig(),
@@ -479,9 +503,18 @@ def load_lifecycle_config(path: str | Path | None = None) -> LifecycleConfig:
             promotion_gates=PromotionGateConfig(),
         )
 
-    raw_lc = load_yaml_config(cfg_path).get("lifecycle") or {}
-    if not isinstance(raw_lc, dict):
-        raise ConfigValidationError(f"Invalid 'lifecycle' mapping in {cfg_path}")
+    raw_lc: dict[str, Any] = {}
+    if has_base:
+        base_lc = load_yaml_config(cfg_path).get("lifecycle") or {}
+        if not isinstance(base_lc, dict):
+            raise ConfigValidationError(f"Invalid 'lifecycle' mapping in {cfg_path}")
+        raw_lc = dict(base_lc)
+
+    if has_override and eff_override is not None:
+        ovr_lc = load_yaml_config(eff_override).get("lifecycle") or {}
+        if not isinstance(ovr_lc, dict):
+            raise ConfigValidationError(f"Invalid 'lifecycle' mapping in {eff_override}")
+        raw_lc = _deep_merge_dict(raw_lc, ovr_lc)
 
     aug_raw = raw_lc.get("training_augmentation") or {}
     if aug_raw.get("amp", False) is not False or aug_raw.get("half", False) is not False:
@@ -558,15 +591,19 @@ def load_lifecycle_config(path: str | Path | None = None) -> LifecycleConfig:
     )
 
 
-def save_lifecycle_config(cfg: LifecycleConfig, path: str | Path | None = None) -> None:
-    """Persist validated `LifecycleConfig` to `configs/lifecycle.yaml` (`FP32` enforced)."""
-    cfg_path = Path(path) if path is not None else (_repo_root() / "configs" / "lifecycle.yaml")
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-
+def save_lifecycle_config(cfg: LifecycleConfig, path: str | Path | None = None) -> Path:
+    """Persist validated `LifecycleConfig` (defaults to `data/runtime/lifecycle.override.yaml`)."""
     pre_ann = _normalize_yolo_scale(cfg.model_routing.pre_annotation_model, "pre_annotation_model")
     train_scale = _normalize_yolo_scale(
         cfg.model_routing.training_base_scale, "training_base_scale"
     )
+    native_fps = float(cfg.fps_profile.native_fps)
+    sample_fps = float(cfg.fps_profile.sample_fps)
+    if native_fps <= 0.0 or sample_fps <= 0.0:
+        raise ConfigValidationError("native_fps and sample_fps must be positive.")
+
+    cfg_path = Path(path) if path is not None else lifecycle_override_path(_repo_root())
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "lifecycle": {
             "model_routing": {
@@ -625,3 +662,4 @@ def save_lifecycle_config(cfg: LifecycleConfig, path: str | Path | None = None) 
         }
     }
     cfg_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    return cfg_path

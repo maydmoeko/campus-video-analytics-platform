@@ -20,7 +20,7 @@ import getpass
 import hashlib
 import os
 import sys
-from pathlib import Path
+from video_analytics.common.paths import get_repo_root
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -140,8 +140,8 @@ def decrypt_if_encrypted(value: str, master_key: str | None = None) -> str:
     return value
 
 
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[3]
+def _repo_root():
+    return get_repo_root()
 
 
 def _resolve_or_prompt_master_key(*, confirm: bool) -> str:
@@ -218,4 +218,17 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+__all__ = [
+    "ENC_PREFIX",
+    "ENC_SUFFIX",
+    "MASTER_KEY_ENV_VAR",
+    "SecretDecryptionError",
+    "decrypt_if_encrypted",
+    "decrypt_secret",
+    "encrypt_secret",
+    "is_encrypted_secret",
+    "main",
+]
 
