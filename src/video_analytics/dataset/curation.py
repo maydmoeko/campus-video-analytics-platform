@@ -26,6 +26,7 @@ import numpy as np
 import yaml
 
 from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES
+from video_analytics.common.paths import resolve_dataset_roots
 
 _NAME_TO_CAMPUS_ID: dict[str, int] = {
     name: cid for cid, name in EXPECTED_CAMPUS_CLASSES.items()
@@ -283,8 +284,7 @@ def ingest_yolo_export(
 ) -> dict[str, Any]:
     """Ingest a Roboflow/YOLOv8 export, remap classes to Campus6 `0..5`, and rebuild splits."""
     exp_root = Path(export_dir).resolve()
-    dst_root = Path(dataset_dir).resolve()
-    root = (Path(repo_root) if repo_root is not None else dst_root.parents[2]).resolve()
+    dst_root, root = resolve_dataset_roots(dataset_dir, repo_root)
 
     yaml_path = exp_root / "data.yaml"
     if not yaml_path.is_file():
@@ -437,8 +437,7 @@ def profile_dataset(
     max_hamming: int = 4,
 ) -> dict[str, Any]:
     """Execute the single-pass 6-Point Dataset Health Check (`[REQ-CVA-13]`, `[REQ-PERF-01]`)."""
-    ds_root = Path(dataset_dir).resolve()
-    root = (Path(repo_root) if repo_root is not None else ds_root.parents[2]).resolve()
+    ds_root, root = resolve_dataset_roots(dataset_dir, repo_root)
     labels_dir = ds_root / "labels"
     splits_dir = ds_root / "splits"
 
@@ -943,8 +942,7 @@ def freeze_dataset_version(
     expected_resolution: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Validate anti-leakage (`time_block` + `dHash <= 4`) and freeze a deterministic `manifest_sha256`."""
-    ds_root = Path(dataset_dir).resolve()
-    root = (Path(repo_root) if repo_root is not None else ds_root.parents[2]).resolve()
+    ds_root, root = resolve_dataset_roots(dataset_dir, repo_root)
     splits_dir = ds_root / "splits"
     labels_dir = ds_root / "labels"
 
