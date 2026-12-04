@@ -1,23 +1,33 @@
-"""YOLOv8 FP32 training job orchestration, orphan recovery, and 4-slot routing service mixin."""
+"""YOLOv8 hardware-safe training job orchestration, orphan recovery, and cancellation service."""
 
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import threading
-import uuid
-from pathlib import Path
 from typing import Any
-
-from sqlalchemy import select
+import uuid
 
 from video_analytics.common.config import ConfigValidationError
 from video_analytics.common.hardware import detect_host_hardware
 from video_analytics.common.logging import get_logger
+from video_analytics.common.paths import get_repo_root
 from video_analytics.common.process_lock import is_pid_running as _is_pid_running
-from video_analytics.storage.models import Dataset, TrainingJob, utcnow
-from video_analytics.storage.repository import AnalyticsRepository
+from video_analytics.dashboard.services.context import ServiceContext
+from video_analytics.dashboard.services.training_observability import (
+    TrainingObservabilityService,
+)
+from video_analytics.storage.models import utcnow
+from video_analytics.storage.repositories import AnalyticsRepository
 from video_analytics.storage.session import session_scope
+from video_analytics.training import (
+    build_train_kwargs,
+    compute_training_config_hash,
+    invoke_train_script_in_process,
+    resolve_git_commit,
+    resolve_train_script_path,
+)
 
 logger = get_logger("dashboard.services.training")
 
@@ -41,27 +51,55 @@ _SCALE_TO_YOLO = {
 }
 
 
-class TrainingServiceMixin:
-    """Service methods for GTX 1080 FP32 training job scheduling & loss curves."""
+class TrainingService:
+    """Typed service for YOLOv8 training job scheduling, cancellation, and state tracking."""
+
+    def __init__(
+        self, ctx: ServiceContext, observability: TrainingObservabilityService
+    ) -> None:
+        self.ctx = ctx
+        self.observability = observability
+        self._training_thread: threading.Thread | None = None
+        self._training_proc: subprocess.Popen[str] | None = None
+        self._cancelled_job_ids: set[int] = set()
+        self._training_state: dict[str, Any] = {
+            "status": "idle",
+            "job_id": None,
+            "run_dir": None,
+            "scale": None,
+            "epochs": None,
+            "dry_run": None,
+            "updated_at": utcnow().isoformat(),
+            "error": None,
+        }
+
+    def get_training_state(self) -> dict[str, Any]:
+        """Return thread-safe snapshot of in-memory training status with zero DB queries."""
+        with self.ctx.state_lock:
+            return dict(self._training_state)
+
+    def get_training_curves(self, job_id: int) -> dict[str, Any]:
+        return self.observability.get_training_curves(job_id)
+
+    def get_training_log(self, job_id: int, *, tail: int = 200) -> dict[str, Any]:
+        return self.observability.get_training_log(job_id, tail=tail)
 
     def recover_orphaned_training_jobs(self) -> list[int]:
         """Mark stale `running` TrainingJobs whose OS PID is dead as `failed` on startup."""
         recovered: list[int] = []
-        with session_scope(self.session_factory) as session:
-            running_jobs = session.scalars(
-                select(TrainingJob).where(TrainingJob.status == "running")
-            ).all()
+        with session_scope(self.ctx.session_factory) as session:
             repo = AnalyticsRepository(session)
-            for job in running_jobs:
-                if not _is_pid_running(job.pid):
+            running_rows = repo.list_running_training_job_pids()
+            for j_id, j_pid in running_rows:
+                if not _is_pid_running(j_pid):
                     repo.transition_training_job(
-                        int(job.job_id),
+                        int(j_id),
                         status="failed",
                         error_message=(
-                            f"Orphaned training job (pid={job.pid}) recovered as failed on startup."
+                            f"Orphaned training job (pid={j_pid}) recovered as failed on startup."
                         ),
                     )
-                    recovered.append(int(job.job_id))
+                    recovered.append(int(j_id))
         if recovered:
             logger.warning("Recovered orphaned training jobs on startup: %s", recovered)
         return recovered
@@ -69,46 +107,44 @@ class TrainingServiceMixin:
     def list_training_jobs(self, *, limit: int = 25) -> list[dict[str, Any]]:
         """Return recent Domain 3 `TrainingJob` records for Models -> Training UI."""
         now = utcnow()
-        with session_scope(self.session_factory) as session:
-            jobs = session.scalars(
-                select(TrainingJob).order_by(TrainingJob.job_id.desc()).limit(limit)
-            ).all()
-            out: list[dict[str, Any]] = []
-            for j in jobs:
-                dur: float | None = None
-                if j.started_at is not None:
-                    end_dt = j.finished_at or (now if j.status == "running" else None)
-                    if end_dt is not None:
-                        start_naive = j.started_at.replace(tzinfo=None)
-                        end_naive = end_dt.replace(tzinfo=None)
-                        dur = max(0.0, round((end_naive - start_naive).total_seconds(), 1))
-                out.append(
-                    {
-                        "job_id": int(j.job_id),
-                        "dataset_id": int(j.dataset_id),
-                        "scale": j.scale,
-                        "yolo_scale": _SCALE_TO_YOLO.get(j.scale, f"yolov8{j.scale}"),
-                        "epochs": int(j.epochs),
-                        "imgsz": int(j.imgsz),
-                        "batch": int(j.batch),
-                        "seed": int(j.seed),
-                        "rect": bool(j.rect),
-                        "amp": bool(j.amp),
-                        "half": bool(j.half),
-                        "precision_label": "FP16/AMP" if j.amp else "FP32",
-                        "status": j.status,
-                        "pid": j.pid,
-                        "run_dir": j.run_dir,
-                        "results_csv_path": j.results_csv_path,
-                        "git_commit": j.git_commit,
-                        "config_hash": j.config_hash,
-                        "started_at": j.started_at.isoformat() if j.started_at else None,
-                        "finished_at": j.finished_at.isoformat() if j.finished_at else None,
-                        "duration_seconds": dur,
-                        "error_message": j.error_message,
-                    }
-                )
-            return out
+        with self.ctx.db_scope() as session:
+            jobs = AnalyticsRepository(session).list_training_jobs(limit=limit)
+        out: list[dict[str, Any]] = []
+        for j in jobs:
+            dur: float | None = None
+            if j.started_at is not None:
+                end_dt = j.finished_at or (now if j.status == "running" else None)
+                if end_dt is not None:
+                    start_naive = j.started_at.replace(tzinfo=None)
+                    end_naive = end_dt.replace(tzinfo=None)
+                    dur = max(0.0, round((end_naive - start_naive).total_seconds(), 1))
+            out.append(
+                {
+                    "job_id": int(j.job_id),
+                    "dataset_id": int(j.dataset_id),
+                    "scale": j.scale,
+                    "yolo_scale": _SCALE_TO_YOLO.get(j.scale, f"yolov8{j.scale}"),
+                    "epochs": int(j.epochs),
+                    "imgsz": int(j.imgsz),
+                    "batch": int(j.batch),
+                    "seed": int(j.seed),
+                    "rect": bool(j.rect),
+                    "amp": bool(j.amp),
+                    "half": bool(j.half),
+                    "precision_label": "FP16/AMP" if j.amp else "FP32",
+                    "status": j.status,
+                    "pid": j.pid,
+                    "run_dir": j.run_dir,
+                    "results_csv_path": j.results_csv_path,
+                    "git_commit": j.git_commit,
+                    "config_hash": j.config_hash,
+                    "started_at": j.started_at.isoformat() if j.started_at else None,
+                    "finished_at": j.finished_at.isoformat() if j.finished_at else None,
+                    "duration_seconds": dur,
+                    "error_message": j.error_message,
+                }
+            )
+        return out
 
     def trigger_training(
         self,
@@ -128,13 +164,14 @@ class TrainingServiceMixin:
         synchronous: bool = False,
     ) -> tuple[bool, dict[str, Any]]:
         """Acquire training mutex (`409` if busy) and launch hardware-safe YOLOv8 training."""
-        import train as train_cli
         import video_analytics.dashboard.services as services_pkg
 
         short_scale = _SCALE_TO_SHORT.get(scale)
         yolo_scale = _SCALE_TO_YOLO.get(scale)
         if short_scale is None or yolo_scale is None:
-            raise ValueError(f"Unsupported YOLOv8 scale {scale!r}; expected n/s/m or yolov8n/s/m.")
+            raise ValueError(
+                f"Unsupported YOLOv8 scale {scale!r}; expected n/s/m or yolov8n/s/m."
+            )
 
         prec_mode = str(precision or "auto").strip().lower()
         if prec_mode not in VALID_PRECISION_MODES:
@@ -153,9 +190,11 @@ class TrainingServiceMixin:
             eff_amp = bool(host_hw.supports_tensor_core_fp16)
             allow_tc_amp = bool(host_hw.supports_tensor_core_fp16)
 
-        host_device_name = host_hw.gpu_name if host_hw.has_cuda else host_hw.cpu_short_name
+        host_device_name = (
+            host_hw.gpu_name if host_hw.has_cuda else host_hw.cpu_short_name
+        )
 
-        if not self.training_lock.acquire(blocking=False):
+        if not self.ctx.training_lock.acquire(blocking=False):
             return (
                 False,
                 {
@@ -164,9 +203,11 @@ class TrainingServiceMixin:
                 },
             )
 
+        script_path = resolve_train_script_path(self.ctx.repo_root)
+
         if dataset_id is None:
             try:
-                train_cli.build_train_kwargs(
+                build_train_kwargs(
                     scale=yolo_scale,
                     data_yaml="data/datasets/campus6/data.yaml",
                     epochs=int(epochs),
@@ -178,12 +219,13 @@ class TrainingServiceMixin:
                     amp=eff_amp,
                     half=False,
                     allow_tensor_core_amp=allow_tc_amp,
-                    repo_root=self.repo_root,
+                    repo_root=self.ctx.repo_root,
                 )
             except Exception:
-                self.training_lock.release()
+                self.ctx.training_lock.release()
                 raise
 
+            # Note: zero `--database-url` in cli_args (`[REQ-010-09]`)
             cli_args = [
                 "--scale",
                 yolo_scale,
@@ -201,14 +243,12 @@ class TrainingServiceMixin:
                 "--precision",
                 prec_mode,
                 "--repo-root",
-                str(self.repo_root),
-                "--database-url",
-                self.database_url,
+                str(self.ctx.repo_root),
             ]
             if dry_run:
                 cli_args.append("--dry-run")
 
-            with self._state_lock:
+            with self.ctx.state_lock:
                 self._training_state = {
                     "status": "running",
                     "job_id": None,
@@ -222,8 +262,10 @@ class TrainingServiceMixin:
 
             def _run_legacy_job() -> None:
                 try:
-                    train_cli.main(cli_args)
-                    with self._state_lock:
+                    invoke_train_script_in_process(
+                        script_path, cli_args, self.ctx.database_url
+                    )
+                    with self.ctx.state_lock:
                         self._training_state = {
                             "status": "completed",
                             "job_id": None,
@@ -236,7 +278,7 @@ class TrainingServiceMixin:
                         }
                 except Exception as exc:
                     logger.error("Training job failed: %s", exc)
-                    with self._state_lock:
+                    with self.ctx.state_lock:
                         self._training_state = {
                             "status": "failed",
                             "job_id": None,
@@ -248,14 +290,16 @@ class TrainingServiceMixin:
                             "error": str(exc),
                         }
                 finally:
-                    self.training_lock.release()
+                    self.ctx.training_lock.release()
 
             if synchronous:
                 _run_legacy_job()
-                with self._state_lock:
+                with self.ctx.state_lock:
                     return True, dict(self._training_state)
 
-            t = threading.Thread(target=_run_legacy_job, name="cva-train-worker", daemon=True)
+            t = threading.Thread(
+                target=_run_legacy_job, name="cva-train-worker", daemon=True
+            )
             self._training_thread = t
             t.start()
             return (
@@ -269,12 +313,11 @@ class TrainingServiceMixin:
             )
 
         try:
-            with session_scope(self.session_factory) as session:
-                active_id = session.scalar(
-                    select(TrainingJob.job_id).where(TrainingJob.status == "running")
-                )
+            with self.ctx.db_scope() as session:
+                repo = AnalyticsRepository(session)
+                active_id = repo.get_running_training_job_id()
                 if active_id is not None:
-                    self.training_lock.release()
+                    self.ctx.training_lock.release()
                     return (
                         False,
                         {
@@ -282,8 +325,8 @@ class TrainingServiceMixin:
                             "error": f"Training job {active_id} is already running on {host_device_name}.",
                         },
                     )
-                ds = session.get(Dataset, int(dataset_id))
-                if ds is None or ds.deleted_at is not None:
+                ds = repo.get_active_dataset(int(dataset_id))
+                if ds is None:
                     raise ValueError(f"dataset_id={dataset_id} not found")
                 if ds.status != "frozen":
                     raise ValueError(
@@ -292,7 +335,7 @@ class TrainingServiceMixin:
                 rel_data_yaml = ds.data_yaml_path
                 manifest_sha256 = ds.manifest_sha256
 
-                train_cli.build_train_kwargs(
+                build_train_kwargs(
                     scale=yolo_scale,
                     data_yaml=rel_data_yaml,
                     epochs=int(epochs),
@@ -304,9 +347,9 @@ class TrainingServiceMixin:
                     amp=eff_amp,
                     half=False,
                     allow_tensor_core_amp=allow_tc_amp,
-                    repo_root=self.repo_root,
+                    repo_root=self.ctx.repo_root,
                 )
-                config_hash = train_cli.compute_training_config_hash(
+                config_hash = compute_training_config_hash(
                     {
                         "scale": yolo_scale,
                         "data_yaml": rel_data_yaml,
@@ -322,7 +365,7 @@ class TrainingServiceMixin:
                         "precision": prec_mode,
                     }
                 )
-                git_commit = train_cli.resolve_git_commit(self.repo_root)
+                git_commit = resolve_git_commit(self.ctx.repo_root)
                 repo = AnalyticsRepository(session)
                 job = repo.create_training_job(
                     dataset_id=int(dataset_id),
@@ -335,6 +378,7 @@ class TrainingServiceMixin:
                     seed=int(seed),
                     rect=bool(rect),
                     amp=eff_amp,
+                    allow_tensor_core_amp=allow_tc_amp,
                     half=False,
                     status="running",
                     run_dir=f"models/training/pending_{uuid.uuid4().hex[:12]}",
@@ -346,15 +390,12 @@ class TrainingServiceMixin:
                 job_id = int(job.job_id)
                 run_dir = job.run_dir
         except Exception:
-            if self.training_lock.locked():
-                self.training_lock.release()
+            if self.ctx.training_lock.locked():
+                self.ctx.training_lock.release()
             raise
 
-        run_root = self.repo_root / run_dir
+        run_root = self.ctx.repo_root / run_dir
         run_root.mkdir(parents=True, exist_ok=True)
-        script_path = self.repo_root / "scripts" / "train.py"
-        if not script_path.is_file():
-            script_path = Path(__file__).resolve().parents[4] / "scripts" / "train.py"
 
         cmd = [
             sys.executable,
@@ -383,14 +424,14 @@ class TrainingServiceMixin:
             "--precision",
             prec_mode,
             "--repo-root",
-            str(self.repo_root),
+            str(self.ctx.repo_root),
         ]
         if dry_run:
             cmd.append("--dry-run")
 
         env = os.environ.copy()
-        env["DATABASE_URL"] = self.database_url
-        real_src_dir = str(Path(__file__).resolve().parents[4] / "src")
+        env["DATABASE_URL"] = self.ctx.database_url
+        real_src_dir = str(get_repo_root() / "src")
         existing_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = (
             f"{real_src_dir}{os.pathsep}{existing_pp}" if existing_pp else real_src_dir
@@ -399,29 +440,23 @@ class TrainingServiceMixin:
         try:
             proc = services_pkg.subprocess.Popen(
                 cmd,
-                cwd=str(self.repo_root),
+                cwd=str(self.ctx.repo_root),
                 env=env,
                 stdout=services_pkg.subprocess.PIPE,
                 stderr=services_pkg.subprocess.STDOUT,
                 text=True,
             )
             self._training_proc = proc
-            with session_scope(self.session_factory) as session:
-                jr = session.get(TrainingJob, job_id)
-                if jr is not None:
-                    jr.pid = int(proc.pid)
+            with self.ctx.db_scope() as session:
+                AnalyticsRepository(session).set_training_job_pid(job_id, int(proc.pid))
         except Exception as exc:
-            with session_scope(self.session_factory) as session:
-                jr = session.get(TrainingJob, job_id)
-                if jr is not None and jr.status == "running":
-                    jr.status = "failed"
-                    jr.error_message = str(exc)
-                    jr.finished_at = utcnow()
+            with self.ctx.db_scope() as session:
+                AnalyticsRepository(session).fail_running_training_job(job_id, str(exc))
             self._training_proc = None
-            self.training_lock.release()
+            self.ctx.training_lock.release()
             raise
 
-        with self._state_lock:
+        with self.ctx.state_lock:
             self._training_state = {
                 "status": "running",
                 "job_id": job_id,
@@ -467,9 +502,9 @@ class TrainingServiceMixin:
 
                 joined_tail = "".join(tail_chunks).strip()
                 err_tail = joined_tail[-1000:] if joined_tail else None
-                with session_scope(self.session_factory) as session:
-                    repo = AnalyticsRepository(session)
-                    jr = session.get(TrainingJob, job_id)
+                with session_scope(self.ctx.session_factory) as worker_sess:
+                    repo = AnalyticsRepository(worker_sess)
+                    jr = repo.get_training_job(job_id)
                     if jr is not None and jr.status == "running":
                         if rc == 0:
                             repo.transition_training_job(
@@ -488,7 +523,7 @@ class TrainingServiceMixin:
                                 error_message=err_tail or f"train.py exited with code {rc}",
                             )
 
-                with self._state_lock:
+                with self.ctx.state_lock:
                     self._training_state = {
                         "status": "completed" if rc == 0 else "failed",
                         "job_id": job_id,
@@ -505,13 +540,11 @@ class TrainingServiceMixin:
                     self._cancelled_job_ids.discard(job_id)
                     return
                 logger.error("Subprocess training monitor error: %s", exc)
-                with session_scope(self.session_factory) as session:
-                    jr = session.get(TrainingJob, job_id)
-                    if jr is not None and jr.status == "running":
-                        jr.status = "failed"
-                        jr.error_message = str(exc)
-                        jr.finished_at = utcnow()
-                with self._state_lock:
+                with session_scope(self.ctx.session_factory) as worker_sess:
+                    AnalyticsRepository(worker_sess).fail_running_training_job(
+                        job_id, str(exc)
+                    )
+                with self.ctx.state_lock:
                     self._training_state = {
                         "status": "failed",
                         "job_id": job_id,
@@ -524,19 +557,21 @@ class TrainingServiceMixin:
                     }
             finally:
                 self._training_proc = None
-                if self.training_lock.locked():
+                if self.ctx.training_lock.locked():
                     try:
-                        self.training_lock.release()
+                        self.ctx.training_lock.release()
                     except RuntimeError:
                         pass
 
         if synchronous:
             _finalize_subprocess()
-            with self._state_lock:
+            with self.ctx.state_lock:
                 state = dict(self._training_state)
             return state["status"] == "completed", state
 
-        t = threading.Thread(target=_finalize_subprocess, name="cva-train-worker", daemon=True)
+        t = threading.Thread(
+            target=_finalize_subprocess, name="cva-train-worker", daemon=True
+        )
         self._training_thread = t
         t.start()
         return (
@@ -552,3 +587,25 @@ class TrainingServiceMixin:
             },
         )
 
+    def cancel_training_job(self, job_id: int) -> dict[str, Any]:
+        """Delegate cancellation to `TrainingObservabilityService`."""
+        return self.observability.cancel_job(self, job_id)
+
+    def shutdown(self) -> None:
+        """Stop active training subprocess and monitor thread cleanly."""
+        proc = self._training_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        t_train = self._training_thread
+        if t_train is not None and t_train.is_alive():
+            t_train.join(timeout=2.0)
+
+
+TrainingServiceMixin = TrainingService

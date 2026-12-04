@@ -1,15 +1,15 @@
-"""Monitor events filtering, Traffic Reports aggregation, and formula-safe CSV export service mixin."""
+"""Monitor events filtering, Traffic Reports aggregation, and formula-safe CSV export service."""
 
 from __future__ import annotations
 
 import csv
-import io
 from datetime import datetime, timedelta, timezone
+import io
 from typing import Any
 
+from video_analytics.dashboard.services.context import ServiceContext
 from video_analytics.storage.models import utcnow
 from video_analytics.storage.repository import AnalyticsRepository
-from video_analytics.storage.session import session_scope
 
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _RANGE_DELTAS: dict[str, timedelta] = {
@@ -56,8 +56,11 @@ def _resolve_time_bounds(
     return st, et, rng
 
 
-class MonitorAnalyticsServiceMixin:
-    """Service methods for filtered Crossing Events, Traffic Reports summaries, and CSV exports."""
+class MonitorAnalyticsService:
+    """Typed service for filtered Crossing Events, Traffic Reports summaries, and CSV exports."""
+
+    def __init__(self, ctx: ServiceContext) -> None:
+        self.ctx = ctx
 
     def query_events_page(
         self,
@@ -73,9 +76,9 @@ class MonitorAnalyticsServiceMixin:
         per_page: int = 25,
     ) -> dict[str, Any]:
         """Return filtered, paginated 3NF crossing events with IN/OUT summary counts."""
-        snap = self.orchestrator.get_snapshot()
+        snap = self.ctx.orchestrator.get_snapshot()
         st, et, rng = _resolve_time_bounds(time_range, start_time, end_time)
-        with session_scope(self.session_factory) as session:
+        with self.ctx.db_scope() as session:
             repo = AnalyticsRepository(session)
             res = repo.query_crossing_events(
                 camera_id=camera_id,
@@ -113,12 +116,12 @@ class MonitorAnalyticsServiceMixin:
         start_time: str | None = None,
         end_time: str | None = None,
     ) -> dict[str, Any]:
-        """Compute Traffic Reports KPIs, hourly buckets, and per-class modal share without querying recent events."""
-        snap = self.orchestrator.get_snapshot()
+        """Compute Traffic Reports KPIs, hourly buckets, and per-class modal share."""
+        snap = self.ctx.orchestrator.get_snapshot()
         target_cam = camera_id if camera_id is not None else snap.camera_id
         st, et, rng = _resolve_time_bounds(time_range, start_time, end_time)
 
-        with session_scope(self.session_factory) as session:
+        with self.ctx.db_scope() as session:
             repo = AnalyticsRepository(session)
             db_counts = repo.get_counts_by_class(
                 camera_id=target_cam, start_time=st, end_time=et
@@ -192,7 +195,7 @@ class MonitorAnalyticsServiceMixin:
     ) -> str:
         """Render filtered 3NF crossing events into formula-safe RFC-4180 CSV text."""
         st, et, _rng = _resolve_time_bounds(time_range, start_time, end_time)
-        with session_scope(self.session_factory) as session:
+        with self.ctx.db_scope() as session:
             repo = AnalyticsRepository(session)
             res = repo.query_crossing_events(
                 camera_id=camera_id,
@@ -243,3 +246,6 @@ class MonitorAnalyticsServiceMixin:
                 ]
             )
         return buf.getvalue()
+
+
+MonitorAnalyticsServiceMixin = MonitorAnalyticsService

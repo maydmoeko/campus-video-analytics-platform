@@ -1,0 +1,9 @@
+{% extends "layout/base.html" %}
+{% block title %}413 Payload Too Large · UCSY Campus Video Analytics{% endblock %}
+{% block content %}
+<div class="container py-5 text-center">
+  <h1 class="display-6 fw-bold mb-2">413 — Upload Exceeds Limit</h1>
+  <p class="cva-muted mb-4">{{ error_message or "Uploaded file exceeds the configured MAX_UPLOAD_MB limit." }}</p>
+  <a href="{{ url_for('monitor.live_dashboard') }}" class="cva-btn-charcoal py-2 px-4">Return to Overview</a>
+</div>
+{% endblock %}

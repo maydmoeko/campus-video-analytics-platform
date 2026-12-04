@@ -1,5 +1,5 @@
-{% extends "base.html" %}
-{% from "_icons.html" import icon %}
+{% extends "layout/base.html" %}
+{% from "layout/_icons.html" import icon %}
 {% set is_live_theater = (view_mode == 'live') %}
 {% set grand_total = stats.total_in + stats.total_out %}
 {% set status_upper = (stats.status or 'idle')|upper %}

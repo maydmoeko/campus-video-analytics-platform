@@ -1,41 +1,47 @@
-"""Domain 0 RBAC authentication, password hashing, and CSRF guards (`[REQ-CVA-10]`).
+"""Domain 0 RBAC authentication, password hashing, and CSRF guards (`[REQ-CVA-10]`, `[REQ-010-04]`).
 
 Roles (`storage.models.Role`):
-  * `Admin`: Full pipeline, settings, user management, and GTX 1080 FP32 training access.
+  * `Admin`: Full pipeline, settings, user management, and YOLOv8 training access.
   * `Operator`: Start/stop video streams, update thresholds & virtual counting lines, export CSV.
   * `Viewer`: Read-only live MJPEG stream, real-time counters, historical Chart.js reports, CSV export.
 """
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 import functools
 import hmac
 import os
 import secrets
 import threading
-from collections import OrderedDict
-from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import datetime, timedelta
 from typing import Any
 
 from flask import (
     Response,
     current_app,
     g,
+    has_app_context,
     jsonify,
     redirect,
+    render_template,
     request,
     session as flask_session,
     url_for,
 )
-from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from video_analytics.common.security import decrypt_if_encrypted
-from video_analytics.storage.models import Role, User, utcnow
-from video_analytics.storage.session import session_scope
+from video_analytics.storage.models import User, utcnow
+from video_analytics.storage.repositories import AnalyticsRepository
+
+MAX_FAILED_LOGIN_ATTEMPTS = 5
+MAX_IP_FAILED_ATTEMPTS = 15
+LOCKOUT_DURATION_SECONDS = 900
+_MAX_TRACKED_OFFENDER_KEYS = 2048
 
 
 @dataclass(frozen=True)
@@ -70,49 +76,19 @@ def ensure_user(
     if not clean_user or not clean_email or not password_plaintext:
         raise ValueError("username, email, and password_plaintext must be non-empty.")
 
-    role = db_session.scalar(select(Role).where(Role.role_name == role_name))
-    if role is None:
-        raise ValueError(
-            f"Role {role_name!r} not found. Seed roles via scripts/seed_db.py first."
-        )
-
     pw_hash = generate_password_hash(password_plaintext)
-    existing = db_session.scalar(
-        select(User).where(
-            func.lower(User.username) == clean_user.lower(),
-            User.not_deleted(),
-        )
+    return AnalyticsRepository(db_session).upsert_user(
+        username=clean_user,
+        email=clean_email,
+        password_hash=pw_hash,
+        role_name=role_name,
     )
-    if existing is None:
-        user = User(
-            role_id=role.role_id,
-            username=clean_user,
-            email=clean_email,
-            password_hash=pw_hash,
-            is_active=True,
-        )
-        db_session.add(user)
-    else:
-        existing.role_id = role.role_id
-        existing.email = clean_email
-        existing.password_hash = pw_hash
-        existing.is_active = True
-        user = existing
-
-    db_session.flush()
-    return user
 
 
 def bootstrap_users_from_env(db_session: Session) -> int:
-    """Optionally provision initial RBAC users strictly from `.env` variables (zero hardcoded secrets).
-
-    Supports `.env.example` `ADMIN_USERNAME` / `ADMIN_EMAIL` / `ADMIN_PASSWORD` as well as
-    `DASHBOARD_{ADMIN,OPERATOR,VIEWER}_{USER,PASSWORD}` (plaintext or `ENC(v1$...)`).
-    Ignores `CHANGE_ME*` template placeholders automatically.
-    """
+    """Optionally provision initial RBAC users strictly from `.env` variables (zero hardcoded secrets)."""
     created_or_updated = 0
 
-    # 1. Primary Admin bootstrap (.env.example compatibility + DASHBOARD_ADMIN_PASSWORD)
     raw_admin_pw = (
         os.environ.get("DASHBOARD_ADMIN_PASSWORD", "").strip()
         or os.environ.get("ADMIN_PASSWORD", "").strip()
@@ -136,7 +112,6 @@ def bootstrap_users_from_env(db_session: Session) -> int:
         )
         created_or_updated += 1
 
-    # 2. Optional Operator & Viewer bootstrap
     extra_specs = (
         ("Operator", "DASHBOARD_OPERATOR_USER", "operator", "DASHBOARD_OPERATOR_PASSWORD"),
         ("Viewer", "DASHBOARD_VIEWER_USER", "viewer", "DASHBOARD_VIEWER_PASSWORD"),
@@ -158,13 +133,7 @@ def bootstrap_users_from_env(db_session: Session) -> int:
     return created_or_updated
 
 
-MAX_FAILED_LOGIN_ATTEMPTS = 5
-MAX_IP_FAILED_ATTEMPTS = 15
-LOCKOUT_DURATION_SECONDS = 900
-_MAX_TRACKED_OFFENDER_KEYS = 2048
-
-
-class _BoundedAuthThrottle:
+class BoundedAuthThrottle:
     """Thread-safe LRU-bounded tracker isolating login lockouts by source IP."""
 
     def __init__(self, max_entries: int = _MAX_TRACKED_OFFENDER_KEYS) -> None:
@@ -180,7 +149,7 @@ class _BoundedAuthThrottle:
             rec = self._ip_failures.get(client_ip)
             if rec is None:
                 return None
-            count, locked_until, updated_at = rec
+            _count, locked_until, updated_at = rec
             if locked_until is not None:
                 rem = int((locked_until - now).total_seconds())
                 if rem > 0:
@@ -193,7 +162,9 @@ class _BoundedAuthThrottle:
                 return None
             return None
 
-    def record_ip_failure(self, client_ip: str | None, now: datetime, lockout_seconds: int) -> int | None:
+    def record_ip_failure(
+        self, client_ip: str | None, now: datetime, lockout_seconds: int
+    ) -> int | None:
         if not client_ip:
             return None
         with self._lock:
@@ -244,7 +215,15 @@ class _BoundedAuthThrottle:
             self._user_offenders.pop(user_id, None)
 
 
-_AUTH_THROTTLE = _BoundedAuthThrottle()
+_FALLBACK_AUTH_THROTTLE = BoundedAuthThrottle()
+
+
+def _resolve_throttle() -> BoundedAuthThrottle:
+    if has_app_context():
+        ext = current_app.extensions.get("auth_throttle")
+        if isinstance(ext, BoundedAuthThrottle):
+            return ext
+    return _FALLBACK_AUTH_THROTTLE
 
 
 def authenticate_login_attempt(
@@ -261,46 +240,40 @@ def authenticate_login_attempt(
     if not clean_user or not password_plaintext:
         return None, None
 
+    throttle = _resolve_throttle()
     now = utcnow()
-    ip_retry = _AUTH_THROTTLE.is_ip_rate_limited(client_ip, now)
+    ip_retry = throttle.is_ip_rate_limited(client_ip, now)
     if ip_retry is not None:
         return None, ip_retry
 
-    stmt = (
-        select(User, Role.role_name)
-        .join(Role, User.role_id == Role.role_id)
-        .where(
-            func.lower(User.username) == clean_user.lower(),
-            User.not_deleted(),
-            User.is_active.is_(True),
-        )
+    row = AnalyticsRepository(db_session).get_active_user_with_role_by_username(
+        clean_user
     )
-    row = db_session.execute(stmt).first()
     if row is None:
-        return None, _AUTH_THROTTLE.record_ip_failure(client_ip, now, lockout_seconds)
+        return None, throttle.record_ip_failure(client_ip, now, lockout_seconds)
 
     user_obj, role_name = row
     uid = int(user_obj.user_id)
     if user_obj.locked_until is None:
-        _AUTH_THROTTLE.clear_user(uid)
+        throttle.clear_user(uid)
     else:
         remaining = int((user_obj.locked_until - now).total_seconds())
         if remaining > 0:
-            if _AUTH_THROTTLE.is_user_locked_for_ip(uid, client_ip):
+            if throttle.is_user_locked_for_ip(uid, client_ip):
                 return None, max(1, remaining)
         else:
             user_obj.failed_login_attempts = 0
             user_obj.locked_until = None
-            _AUTH_THROTTLE.clear_user(uid)
+            throttle.clear_user(uid)
 
     if not check_password_hash(user_obj.password_hash, password_plaintext):
         attempts = int(user_obj.failed_login_attempts or 0) + 1
         user_obj.failed_login_attempts = attempts
-        ip_retry_after = _AUTH_THROTTLE.record_ip_failure(client_ip, now, lockout_seconds)
+        ip_retry_after = throttle.record_ip_failure(client_ip, now, lockout_seconds)
         retry_after: int | None = ip_retry_after
         if attempts >= max_attempts:
             user_obj.locked_until = now + timedelta(seconds=lockout_seconds)
-            _AUTH_THROTTLE.mark_user_offender(uid, client_ip)
+            throttle.mark_user_offender(uid, client_ip)
             retry_after = int(lockout_seconds)
         db_session.flush()
         return None, retry_after
@@ -308,8 +281,8 @@ def authenticate_login_attempt(
     user_obj.last_login_at = now
     user_obj.failed_login_attempts = 0
     user_obj.locked_until = None
-    _AUTH_THROTTLE.clear_user(uid)
-    _AUTH_THROTTLE.clear_ip(client_ip)
+    throttle.clear_user(uid)
+    throttle.clear_ip(client_ip)
     db_session.flush()
     return (
         AuthenticatedUser(
@@ -362,23 +335,15 @@ def verify_csrf() -> bool:
 
 
 def load_logged_in_user() -> AuthenticatedUser | None:
-    """Hydrate `g.current_user` from `flask_session['user_id']` if still active."""
+    """Hydrate `g.current_user` from `flask_session['user_id']` reusing request-scoped `g.db_session`."""
     uid = flask_session.get("user_id")
     if uid is None:
         g.current_user = None
         return None
 
-    runtime = current_app.extensions["dashboard_runtime"]
-    with session_scope(runtime.session_factory) as db_session:
-        row = db_session.execute(
-            select(User, Role.role_name)
-            .join(Role, User.role_id == Role.role_id)
-            .where(
-                User.user_id == int(uid),
-                User.not_deleted(),
-                User.is_active.is_(True),
-            )
-        ).first()
+    container = current_app.extensions["service_container"]
+    with container.ctx.db_scope() as db_session:
+        row = AnalyticsRepository(db_session).get_active_user_with_role_by_id(int(uid))
         if row is None:
             flask_session.clear()
             g.current_user = None
@@ -412,7 +377,7 @@ def login_required(view_func: Callable[..., Any]) -> Callable[..., Any]:
         if user is None:
             if _wants_json_or_stream_error():
                 return jsonify({"error": "Authentication required."}), 401
-            return redirect(url_for("views.login", next=request.path))
+            return redirect(url_for("auth.login", next=request.path))
         if request.method in {"POST", "PUT", "PATCH", "DELETE"} and not verify_csrf():
             return jsonify({"error": "Invalid or missing CSRF token."}), 403
         return view_func(*args, **kwargs)
@@ -420,7 +385,9 @@ def login_required(view_func: Callable[..., Any]) -> Callable[..., Any]:
     return _wrapped
 
 
-def roles_required(*allowed_roles: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+def roles_required(
+    *allowed_roles: str,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Enforce Domain 0 RBAC (`403 Forbidden` when user role is not in `allowed_roles`)."""
     allowed = frozenset(allowed_roles)
 
@@ -430,13 +397,23 @@ def roles_required(*allowed_roles: str) -> Callable[[Callable[..., Any]], Callab
         def _wrapped(*args: Any, **kwargs: Any) -> Response | Any:
             user: AuthenticatedUser = g.current_user
             if user.role_name not in allowed:
+                from video_analytics.dashboard.errors import wants_json_response
+
+                if wants_json_response():
+                    return (
+                        jsonify(
+                            {
+                                "error": "Forbidden: insufficient role permissions.",
+                                "current_role": user.role_name,
+                                "required_roles": sorted(allowed),
+                            }
+                        ),
+                        403,
+                    )
                 return (
-                    jsonify(
-                        {
-                            "error": "Forbidden: insufficient role permissions.",
-                            "current_role": user.role_name,
-                            "required_roles": sorted(allowed),
-                        }
+                    render_template(
+                        "errors/403.html",
+                        error_message="Forbidden: insufficient role permissions.",
                     ),
                     403,
                 )

@@ -1,5 +1,5 @@
-{% extends "base.html" %}
-{% from "_icons.html" import icon %}
+{% extends "layout/base.html" %}
+{% from "layout/_icons.html" import icon %}
 {% block title %}Dataset Studio · UCSY Campus Video Analytics{% endblock %}
 
 {% block content %}
@@ -369,7 +369,7 @@
       Synthetic <code>night</code>, <code>fog</code>, and <code>rain</code> variants are appended strictly to <code>splits/train.txt</code> while preserving exact YOLO bounding boxes; <code>val.txt</code> ({{ wx.val_total }}) and <code>test.txt</code> ({{ wx.test_total }}) remain 100% real footage.
     </p>
     <div class="small">
-      CLI generator: <code>python scripts/prepare_dataset.py augment-weather --dataset-dir data/datasets/campus6 --conditions night fog rain</code>
+      CLI generator: <code>cva dataset augment-weather --dataset-dir data/datasets/campus6 --conditions night fog rain</code>
     </div>
   </div>
 </section>

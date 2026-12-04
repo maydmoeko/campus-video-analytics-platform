@@ -1,0 +1,9 @@
+{% extends "layout/base.html" %}
+{% block title %}403 Forbidden · UCSY Campus Video Analytics{% endblock %}
+{% block content %}
+<div class="container py-5 text-center">
+  <h1 class="display-6 fw-bold mb-2">403 — Access Restricted</h1>
+  <p class="cva-muted mb-4">{{ error_message or "Your role does not have permission to view this workspace." }}</p>
+  <a href="{{ url_for('monitor.live_dashboard') }}" class="cva-btn-charcoal py-2 px-4">Return to Overview</a>
+</div>
+{% endblock %}
