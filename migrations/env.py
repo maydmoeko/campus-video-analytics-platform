@@ -11,11 +11,9 @@ from logging.config import fileConfig
 from pathlib import Path
 
 from alembic import context
-from dotenv import load_dotenv
 from sqlalchemy import engine_from_config, pool
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-load_dotenv(REPO_ROOT / ".env", override=False)
 
 # Make `video_analytics` importable without `pip install -e .`
 _SRC = REPO_ROOT / "src"

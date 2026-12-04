@@ -18,6 +18,44 @@ def lifecycle_override_path(repo_root: str | Path | None = None) -> Path:
     return root / "data" / "runtime" / "lifecycle.override.yaml"
 
 
+def read_dotenv_values(env_file: str | Path) -> dict[str, str | None]:
+    """Read key-value pairs from `env_file` without mutating global `os.environ`."""
+    from dotenv import dotenv_values
+
+    lex_abs = os.path.abspath(env_file)
+    resolved = Path(env_file).resolve()
+    ignored = os.environ.get("CVA_IGNORE_DOTENV_FILE", "").strip()
+    if ignored:
+        try:
+            if lex_abs == os.path.abspath(ignored) or resolved == Path(ignored).resolve():
+                return {}
+        except OSError:
+            if lex_abs == os.path.abspath(ignored):
+                return {}
+    if not resolved.is_file():
+        return {}
+    return dict(dotenv_values(resolved))
+
+
+def resolve_config_workspace_root(
+    config_path: str | Path,
+    default_root: str | Path | None = None,
+) -> Path:
+    """Resolve the workspace or repository root owning a YAML configuration file."""
+    resolved = Path(config_path).resolve()
+    if resolved.parent.name == "configs":
+        return resolved.parent.parent
+    if resolved.parent.name == "runtime" and resolved.parent.parent.name == "data":
+        return resolved.parent.parent.parent
+    for anc in resolved.parents:
+        if _has_workspace_marker(anc):
+            return anc
+    fallback = Path(default_root).resolve() if default_root is not None else get_repo_root()
+    if resolved.is_relative_to(fallback):
+        return fallback
+    return resolved.parent
+
+
 def _has_workspace_marker(candidate: Path) -> bool:
     """Return True if `candidate` contains repository or isolated-workspace markers."""
     if (
@@ -322,6 +360,8 @@ __all__ = [
     "ProjectPaths",
     "get_repo_root",
     "lifecycle_override_path",
+    "read_dotenv_values",
+    "resolve_config_workspace_root",
     "resolve_dataset_repo_root",
     "resolve_dataset_roots",
     "resolve_rel_path",

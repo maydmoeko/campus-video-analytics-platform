@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterable
 import importlib
+import importlib.metadata
+import json
 from pathlib import Path
 import re
 import stat
 import sys
 import tomllib
+from urllib.parse import unquote, urlparse
 
 import pytest
 
@@ -16,6 +20,108 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 FORBIDDEN_SQL_QUERY_BUILDERS = frozenset(
     {"select", "delete", "update", "insert", "func", "text"}
 )
+
+
+def _canonical_dist_name(raw_name: str | None) -> str:
+    return re.sub(r"[-_.]+", "-", (raw_name or "").strip()).lower()
+
+
+def _file_uri_to_pathname(raw_url: str, *, os_platform: str = sys.platform) -> str:
+    """Convert a PEP 610 `file://` URI to a host pathname across POSIX, Windows drive letters, and UNC shares."""
+    parsed_url = urlparse(raw_url)
+    if parsed_url.scheme != "file":
+        raise ValueError(f"Expected file:// URI, got {raw_url!r}")
+    netloc = parsed_url.netloc
+    raw_path = (
+        f"//{netloc}{parsed_url.path}"
+        if netloc and netloc.lower() != "localhost"
+        else parsed_url.path
+    )
+    if os_platform == "win32":
+        import nturl2path
+
+        return nturl2path.url2pathname(raw_path)
+    return unquote(raw_path)
+
+
+def _assert_single_project_distribution_metadata(
+    distributions: Iterable[importlib.metadata.Distribution],
+    *,
+    repo_root: Path,
+    expected_version: str,
+    dist_name: str = "campus-video-analytics-platform",
+    require_console_script: bool = False,
+) -> dict[Path, importlib.metadata.Distribution]:
+    """Verify single installed `.dist-info` and consistent PEP 660 `src/*.egg-info` metadata."""
+    target_name = _canonical_dist_name(dist_name)
+    unique_by_path: dict[Path, importlib.metadata.Distribution] = {}
+    for dist in distributions:
+        meta = dist.metadata
+        raw_dist_name = meta.get("Name") if meta is not None else None
+        if _canonical_dist_name(raw_dist_name) != target_name:
+            continue
+        raw_path = getattr(dist, "_path", None)
+        assert raw_path is not None, f"Distribution {dist!r} lacks a filesystem metadata _path"
+        meta_path = Path(str(raw_path)).resolve()
+        unique_by_path.setdefault(meta_path, dist)
+
+    dist_infos = {p: d for p, d in unique_by_path.items() if p.name.endswith(".dist-info")}
+    egg_infos = {p: d for p, d in unique_by_path.items() if p.name.endswith(".egg-info")}
+    other_infos = set(unique_by_path) - set(dist_infos) - set(egg_infos)
+    assert not other_infos, f"Unexpected metadata directories: {sorted(map(str, other_infos))}"
+    assert len(dist_infos) == 1, (
+        f"Expected single installed .dist-info metadata for {dist_name}, "
+        f"found {len(dist_infos)}: {sorted(map(str, dist_infos))}"
+    )
+
+    pkg_slug = target_name.replace("-", "_")
+    expected_src_egg = (repo_root / "src" / f"{pkg_slug}.egg-info").resolve()
+    unexpected_eggs = set(egg_infos) - {expected_src_egg}
+    assert not unexpected_eggs, (
+        f"Unexpected or stale .egg-info metadata outside {expected_src_egg}: "
+        f"{sorted(map(str, unexpected_eggs))}"
+    )
+
+    dist_info_path = next(iter(dist_infos))
+    direct_url_file = dist_info_path / "direct_url.json"
+    if direct_url_file.is_file():
+        direct_data = json.loads(direct_url_file.read_text(encoding="utf-8"))
+        dir_info = direct_data.get("dir_info") if isinstance(direct_data, dict) else None
+        raw_url = str(direct_data.get("url") or "") if isinstance(direct_data, dict) else ""
+        if isinstance(dir_info, dict) and raw_url:
+            parsed_url = urlparse(raw_url)
+            if parsed_url.scheme == "file":
+                install_root = Path(_file_uri_to_pathname(raw_url)).resolve()
+                assert install_root == repo_root.resolve(), (
+                    f"Installed .dist-info points to {install_root}, expected {repo_root.resolve()}"
+                )
+
+    for meta_path, dist in unique_by_path.items():
+        assert dist.version == expected_version, (
+            f"Stale metadata version in {meta_path}: {dist.version!r} != {expected_version!r}"
+        )
+        reqs = dist.requires or []
+        for heavy_pkg in ("ultralytics", "scipy", "motmetrics"):
+            matching_lines = [r for r in reqs if r.lower().startswith(heavy_pkg)]
+            assert matching_lines, (
+                f"Metadata in {meta_path} missing optional [ml] dependency {heavy_pkg!r}"
+            )
+            for req_line in matching_lines:
+                low = req_line.lower()
+                assert "extra ==" in low and "ml" in low, (
+                    f"Metadata in {meta_path} requires {heavy_pkg} unconditionally: {req_line!r}"
+                )
+        if require_console_script:
+            cva_eps = [
+                ep
+                for ep in dist.entry_points
+                if ep.group == "console_scripts" and ep.name == "cva"
+            ]
+            assert len(cva_eps) == 1 and cva_eps[0].value == "video_analytics.cli:main", (
+                f"Metadata in {meta_path} missing `cva = video_analytics.cli:main` entry point: {cva_eps}"
+            )
+
+    return unique_by_path
 
 
 class TestCleanArchitectureAndDxUnit:
@@ -164,6 +270,19 @@ class TestCleanArchitectureAndDxUnit:
         bad_rc = cva_main(["nonexistent-subcommand"])
         assert bad_rc == 2
         capsys.readouterr()
+
+        # Verify `python -m video_analytics.cli` package execution used by Makefile targets
+        import runpy
+
+        orig_argv = list(sys.argv)
+        sys.argv = ["video_analytics.cli", "--help"]
+        try:
+            with pytest.raises(SystemExit) as pkg_exc:
+                runpy.run_module("video_analytics.cli", run_name="__main__")
+            assert pkg_exc.value.code == 0
+            capsys.readouterr()
+        finally:
+            sys.argv = orig_argv
 
         # Verify `cva db-init --no-ensure-db --create-tables` and `cva serve --prod --database-url`
         cli_db = f"sqlite:///{(REPO_ROOT / 'data' / 'runtime' / '_cli_smoke_tmp.db').as_posix()}"
@@ -337,23 +456,13 @@ class TestCleanArchitectureAndDxUnit:
         ):
             assert pattern in di_text, f"Missing recursive pattern {pattern!r} in .dockerignore"
 
-        # Installed editable metadata in .venv must also isolate [ml] extras cleanly
-        import importlib.metadata as im
-
-        dists = [
-            d
-            for d in im.distributions()
-            if (d.metadata.get("Name") or "").lower() == "campus-video-analytics-platform"
-        ]
-        assert len(dists) == 1, f"Expected single editable distribution metadata, found {len(dists)}"
-        reqs = im.requires("campus-video-analytics-platform") or []
-        for req_line in reqs:
-            low = req_line.lower()
-            for heavy_pkg in ("ultralytics", "scipy", "motmetrics"):
-                if low.startswith(heavy_pkg):
-                    assert "extra ==" in low and "ml" in low, (
-                        f"Installed metadata still requires {heavy_pkg} unconditionally: {req_line!r}"
-                    )
+        # Installed editable metadata in .venv must also isolate [ml] extras cleanly across PEP 660 metadata
+        _assert_single_project_distribution_metadata(
+            importlib.metadata.distributions(),
+            repo_root=REPO_ROOT,
+            expected_version=str(project["version"]),
+            require_console_script=True,
+        )
 
         # Missing [ml] extra (`ultralytics`) must raise actionable install guidance
         from video_analytics.common.config import load_model_config
@@ -371,6 +480,185 @@ class TestCleanArchitectureAndDxUnit:
                 sys.modules.pop("ultralytics", None)
             else:
                 sys.modules["ultralytics"] = orig_ultra  # type: ignore[assignment]
+
+    def test_req_011_04_pep660_editable_metadata_disambiguation_and_stale_guard(
+        self, tmp_path: Path
+    ) -> None:
+        """`[REQ-011-04]` Disambiguates PEP 660 `.dist-info` + duplicate `sys.path` `src/*.egg-info` while rejecting duplicate installs or stale metadata."""
+        fake_repo = tmp_path / "repo"
+        src_dir = fake_repo / "src"
+        site_pkgs = tmp_path / "site-packages"
+        src_dir.mkdir(parents=True)
+        site_pkgs.mkdir(parents=True)
+
+        valid_metadata = (
+            "Metadata-Version: 2.1\n"
+            "Name: campus-video-analytics-platform\n"
+            "Version: 0.1.0\n"
+            'Requires-Dist: Flask>=3.0.0,<4.0.0\n'
+            'Requires-Dist: ultralytics>=8.1.0,<9.0.0; extra == "ml"\n'
+            'Requires-Dist: scipy>=1.11.0,<2.0.0; extra == "ml"\n'
+            'Requires-Dist: motmetrics>=1.4.0,<2.0.0; extra == "ml"\n'
+        )
+
+        dist_info = site_pkgs / "campus_video_analytics_platform-0.1.0.dist-info"
+        dist_info.mkdir()
+        (dist_info / "METADATA").write_text(valid_metadata, encoding="utf-8")
+        (dist_info / "direct_url.json").write_text(
+            json.dumps({"url": fake_repo.resolve().as_uri(), "dir_info": {"editable": True}}),
+            encoding="utf-8",
+        )
+
+        src_egg = src_dir / "campus_video_analytics_platform.egg-info"
+        src_egg.mkdir()
+        (src_egg / "PKG-INFO").write_text(valid_metadata, encoding="utf-8")
+
+        # 1. PEP 660 CI topology (`[src, site-packages, src]` -> 3 raw PathDistributions) resolves cleanly
+        pep660_search = [str(src_dir), str(site_pkgs), str(src_dir)]
+        raw_three = [
+            d
+            for d in importlib.metadata.distributions(path=pep660_search)
+            if _canonical_dist_name(d.metadata.get("Name")) == "campus-video-analytics-platform"
+        ]
+        assert len(raw_three) == 3
+        resolved_two = _assert_single_project_distribution_metadata(
+            importlib.metadata.distributions(path=pep660_search),
+            repo_root=fake_repo,
+            expected_version="0.1.0",
+        )
+        assert len(resolved_two) == 2
+
+        # 2. Clean `site-packages`-only topology (`make clean`) also resolves cleanly
+        resolved_one = _assert_single_project_distribution_metadata(
+            importlib.metadata.distributions(path=[str(site_pkgs)]),
+            repo_root=fake_repo,
+            expected_version="0.1.0",
+        )
+        assert len(resolved_one) == 1
+
+        # 3. Missing `.dist-info` (uninstalled source-only `.egg-info`) must fail
+        with pytest.raises(AssertionError, match=r"\.dist-info"):
+            _assert_single_project_distribution_metadata(
+                importlib.metadata.distributions(path=[str(src_dir)]),
+                repo_root=fake_repo,
+                expected_version="0.1.0",
+            )
+
+        # 4. Duplicate `.dist-info` installation in site-packages must fail
+        dup_dist_info = site_pkgs / "campus_video_analytics_platform-0.0.9.dist-info"
+        dup_dist_info.mkdir()
+        (dup_dist_info / "METADATA").write_text(valid_metadata, encoding="utf-8")
+        try:
+            with pytest.raises(AssertionError, match=r"Expected single installed \.dist-info"):
+                _assert_single_project_distribution_metadata(
+                    importlib.metadata.distributions(path=pep660_search),
+                    repo_root=fake_repo,
+                    expected_version="0.1.0",
+                )
+        finally:
+            for child in dup_dist_info.iterdir():
+                child.unlink()
+            dup_dist_info.rmdir()
+
+        # 5. Stray `.egg-info` outside `<repo>/src/` must fail
+        stray_dir = tmp_path / "stray"
+        stray_egg = stray_dir / "campus_video_analytics_platform.egg-info"
+        stray_egg.mkdir(parents=True)
+        (stray_egg / "PKG-INFO").write_text(valid_metadata, encoding="utf-8")
+        with pytest.raises(AssertionError, match=r"\.egg-info"):
+            _assert_single_project_distribution_metadata(
+                importlib.metadata.distributions(path=[str(site_pkgs), str(stray_dir)]),
+                repo_root=fake_repo,
+                expected_version="0.1.0",
+            )
+
+        # 6. Stale `src/*.egg-info` with unconditional `ultralytics` or wrong version must fail
+        (src_egg / "PKG-INFO").write_text(
+            valid_metadata.replace('; extra == "ml"', ""),
+            encoding="utf-8",
+        )
+        with pytest.raises(AssertionError, match="unconditionally"):
+            _assert_single_project_distribution_metadata(
+                importlib.metadata.distributions(path=pep660_search),
+                repo_root=fake_repo,
+                expected_version="0.1.0",
+            )
+
+        (src_egg / "PKG-INFO").write_text(
+            valid_metadata.replace("Version: 0.1.0", "Version: 0.0.1"),
+            encoding="utf-8",
+        )
+        with pytest.raises(AssertionError, match="Stale metadata version"):
+            _assert_single_project_distribution_metadata(
+                importlib.metadata.distributions(path=pep660_search),
+                repo_root=fake_repo,
+                expected_version="0.1.0",
+            )
+        (src_egg / "PKG-INFO").write_text(valid_metadata, encoding="utf-8")
+
+        # 7. Editable or non-editable local `direct_url.json` pointing to a foreign checkout must fail
+        foreign_repo = tmp_path / "foreign_checkout"
+        foreign_repo.mkdir()
+        for editable_flag in (True, False):
+            (dist_info / "direct_url.json").write_text(
+                json.dumps(
+                    {
+                        "url": foreign_repo.resolve().as_uri(),
+                        "dir_info": {"editable": editable_flag} if editable_flag else {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with pytest.raises(AssertionError, match="Installed .dist-info points to"):
+                _assert_single_project_distribution_metadata(
+                    importlib.metadata.distributions(path=pep660_search),
+                    repo_root=fake_repo,
+                    expected_version="0.1.0",
+                )
+
+        # 8. Cross-platform `file://` URI decoding (Windows drive-letter, UNC share, POSIX) + None-metadata resilience
+        assert (
+            _file_uri_to_pathname(
+                "file:///C:/Users/MayD/Campus%20Video/repo", os_platform="win32"
+            )
+            == r"C:\Users\MayD\Campus Video\repo"
+        )
+        assert (
+            _file_uri_to_pathname(
+                "file://fileserver/share/Campus%20Video/repo", os_platform="win32"
+            )
+            == r"\\fileserver\share\Campus Video\repo"
+        )
+        assert (
+            _file_uri_to_pathname(
+                "file:///home/runner/work/Campus%20Video/repo", os_platform="linux"
+            )
+            == "/home/runner/work/Campus Video/repo"
+        )
+
+        class _BrokenThirdPartyDist(importlib.metadata.Distribution):
+            def read_text(self, filename: str) -> str | None:
+                return None
+
+            def locate_file(self, path: str | os.PathLike[str]) -> Path:
+                return tmp_path / str(path)
+
+            @property
+            def metadata(self):  # type: ignore[override]
+                return None
+
+        import os
+
+        (dist_info / "direct_url.json").write_text(
+            json.dumps({"url": fake_repo.resolve().as_uri(), "dir_info": {"editable": True}}),
+            encoding="utf-8",
+        )
+        resolved_with_broken = _assert_single_project_distribution_metadata(
+            [_BrokenThirdPartyDist(), *importlib.metadata.distributions(path=pep660_search)],
+            repo_root=fake_repo,
+            expected_version="0.1.0",
+        )
+        assert len(resolved_with_broken) == 2
 
     def test_req_011_06_centralized_paths_and_runtime_lifecycle_override(
         self, tmp_path: Path
@@ -698,6 +986,287 @@ class TestCleanArchitectureAndDxUnit:
             == (fake_repo_cfg / "data" / "campus_monitoring_system.db").resolve().as_posix()
         )
         assert not (unrelated_cwd / "data").exists()
+
+    def test_req_011_06_dotenv_never_mutates_global_environ_and_isolates_workspaces(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """`[REQ-011-06]` `.env` helpers never call `load_dotenv` or mutate `os.environ`, isolate per-workspace `.env`, and keep `cva health` side-effect-free."""
+        import os
+
+        from sqlalchemy.engine import make_url
+
+        from video_analytics.cli import main as cva_main
+        import video_analytics.common.config as config_mod
+        from video_analytics.common.paths import read_dotenv_values
+        import video_analytics.common.security as security_mod
+        from video_analytics.common.security import encrypt_secret
+        import video_analytics.storage.session as session_mod
+
+        # 1. Zero `load_dotenv(` calls across src/, migrations/, and scripts/
+        offenders: list[str] = []
+        for scan_root in (REPO_ROOT / "src", REPO_ROOT / "migrations", REPO_ROOT / "scripts"):
+            for py_file in sorted(scan_root.rglob("*.py")):
+                txt = py_file.read_text(encoding="utf-8")
+                if "load_dotenv(" in txt:
+                    offenders.append(py_file.relative_to(REPO_ROOT).as_posix())
+        assert offenders == [], f"Global os.environ mutator load_dotenv() found in: {offenders}"
+
+        # 2. Workspace `.env` values interpolate & decrypt cleanly without mutating global os.environ
+        ws = tmp_path / "isolated_dotenv_ws"
+        (ws / "configs").mkdir(parents=True)
+        master_key = "synthetic-workspace-master-key-2026"
+        enc_secret = encrypt_secret("ws-secret-value", master_key)
+        (ws / ".env").write_text(
+            f"APP_MASTER_KEY={master_key}\n"
+            "CVA_ENV=development\n"
+            "SESSION_COOKIE_SECURE=false\n"
+            "DATABASE_URL=sqlite:///data/ws_dotenv.db\n"
+            "YOLO_DEVICE=cpu\n"
+            f"CUSTOM_SECRET={enc_secret}\n",
+            encoding="utf-8",
+        )
+        (ws / "configs" / "model.yaml").write_bytes(
+            (REPO_ROOT / "configs" / "model.yaml").read_bytes()
+        )
+        sample_cfg = ws / "configs" / "custom.yaml"
+        sample_cfg.write_text("secret_val: '${CUSTOM_SECRET}'\n", encoding="utf-8")
+
+        for leaked_key in (
+            "APP_MASTER_KEY",
+            "CVA_ENV",
+            "SESSION_COOKIE_SECURE",
+            "DATABASE_URL",
+            "YOLO_DEVICE",
+            "CUSTOM_SECRET",
+        ):
+            monkeypatch.delenv(leaked_key, raising=False)
+
+        monkeypatch.setattr(session_mod, "_repo_root", lambda: ws)
+        monkeypatch.setattr(config_mod, "_repo_root", lambda: ws)
+        monkeypatch.setattr(security_mod, "_repo_root", lambda: ws)
+
+        resolved_db = session_mod.resolve_database_url()
+        assert (
+            make_url(resolved_db).database
+            == (ws / "data" / "ws_dotenv.db").resolve().as_posix()
+        )
+        loaded_custom = config_mod.load_yaml_config(sample_cfg)
+        assert loaded_custom["secret_val"] == "ws-secret-value"
+        assert security_mod._resolve_or_prompt_master_key(confirm=False) == master_key
+        assert security_mod.decrypt_if_encrypted(enc_secret) == "ws-secret-value"
+
+        for leaked_key in (
+            "APP_MASTER_KEY",
+            "CVA_ENV",
+            "SESSION_COOKIE_SECURE",
+            "DATABASE_URL",
+            "YOLO_DEVICE",
+            "CUSTOM_SECRET",
+        ):
+            assert leaked_key not in os.environ, (
+                f"Reading workspace .env leaked {leaked_key!r} into global os.environ"
+            )
+
+        monkeypatch.setattr(session_mod, "_repo_root", lambda: REPO_ROOT)
+        monkeypatch.setattr(config_mod, "_repo_root", lambda: REPO_ROOT)
+        monkeypatch.setattr(security_mod, "_repo_root", lambda: REPO_ROOT)
+
+        # 2b. Runtime consumers (RTSP capture + SSRF allowlist + RBAC bootstrap + prod FLASK_SECRET_KEY)
+        #     honor workspace `.env` without mutating global `os.environ`
+        from unittest.mock import MagicMock, patch
+        from urllib.parse import urlsplit
+        from werkzeug.middleware.proxy_fix import ProxyFix
+        from video_analytics.capture.video_source import OpenCVVideoSource, parse_capture_target
+        from video_analytics.dashboard import create_app, wsgi
+        from video_analytics.storage.repositories import AnalyticsRepository
+        from video_analytics.storage.seeding import seed_seminar2_defaults
+
+        runtime_ws = tmp_path / "runtime_dotenv_ws"
+        (runtime_ws / "configs").mkdir(parents=True)
+        for cfg_src in (REPO_ROOT / "configs").glob("*.yaml"):
+            (runtime_ws / "configs" / cfg_src.name).write_bytes(cfg_src.read_bytes())
+
+        enc_rtsp_pw = encrypt_secret("RtspCam#2026!", master_key)
+        enc_admin_pw = encrypt_secret("DotenvAdmin#2026!", master_key)
+        enc_flask_key = encrypt_secret("d" * 64, master_key)
+        (runtime_ws / ".env").write_text(
+            f"APP_MASTER_KEY={master_key}\n"
+            "CVA_ENV=development\n"
+            "SESSION_COOKIE_SECURE=false\n"
+            f"FLASK_SECRET_KEY={enc_flask_key}\n"
+            "FLASK_HOST=127.0.0.1\n"
+            "FLASK_PORT=5065\n"
+            "TRUSTED_PROXY_COUNT=1\n"
+            "CAMERA_RTSP_HOST=198.51.100.12\n"
+            "CAMERA_RTSP_PORT=554\n"
+            "CAMERA_ALLOWED_CIDRS=198.51.100.0/24\n"
+            "CAMERA_RTSP_USER=cam_operator\n"
+            f"CAMERA_RTSP_PASSWORD={enc_rtsp_pw}\n"
+            "ADMIN_USERNAME=dotenv_admin\n"
+            "ADMIN_EMAIL=dotenv_admin@ucsy.edu.mm\n"
+            f"ADMIN_PASSWORD={enc_admin_pw}\n",
+            encoding="utf-8",
+        )
+
+        rtsp_target = parse_capture_target(
+            "rtsp://${CAMERA_RTSP_HOST}:${CAMERA_RTSP_PORT}/cam/realmonitor",
+            repo_root=runtime_ws,
+        )
+        assert rtsp_target.kind == "rtsp"
+        assert rtsp_target.source_uri == "rtsp://198.51.100.12:554/cam/realmonitor"
+        parsed_open = urlsplit(str(rtsp_target.open_arg))
+        assert parsed_open.scheme == "rtsp"
+        assert parsed_open.username == "cam_operator"
+        assert unquote(parsed_open.password or "") == "RtspCam#2026!"
+        assert parsed_open.hostname == "198.51.100.12"
+        assert parsed_open.port == 554
+        assert parsed_open.path == "/cam/realmonitor"
+
+        with pytest.raises(config_mod.ConfigValidationError, match="CAMERA_ALLOWED"):
+            parse_capture_target("http://203.0.113.99:8080/video", repo_root=runtime_ws)
+
+        fake_cap = MagicMock()
+        fake_cap.isOpened.return_value = True
+        fake_cap.get.return_value = 25.0
+        with patch("cv2.VideoCapture", return_value=fake_cap) as vc_mock:
+            with OpenCVVideoSource(
+                "rtsp://${CAMERA_RTSP_HOST}:${CAMERA_RTSP_PORT}/cam/realmonitor",
+                repo_root=runtime_ws,
+            ):
+                pass
+        vc_mock.assert_called_once_with(rtsp_target.open_arg)
+
+        rt_db_url = f"sqlite:///{(runtime_ws / 'runtime_dotenv.db').as_posix()}"
+        rt_eng = session_mod.build_engine(rt_db_url)
+        session_mod.ensure_sqlite_schema_and_views(rt_eng)
+        rt_sf = session_mod.build_session_factory(rt_eng)
+        with session_mod.session_scope(rt_sf) as s:
+            seed_seminar2_defaults(s, repo_root=runtime_ws)
+        rt_eng.dispose()
+
+        # Forced production mode (`CVA_ENV=production`) loads encrypted `FLASK_SECRET_KEY` + `TRUSTED_PROXY_COUNT`
+        # from `.env`, provisions `dotenv_admin`, and does NOT let a dev `.env`'s `SESSION_COOKIE_SECURE=false`
+        # weaken `ProductionConfig.SESSION_COOKIE_SECURE=True`!
+        prod_app = create_app(
+            {
+                "TESTING": False,
+                "CVA_ENV": "production",
+                "DATABASE_URL": rt_db_url,
+                "REPO_ROOT": str(runtime_ws),
+            }
+        )
+        try:
+            assert prod_app.config["ENV_NAME"] == "production"
+            assert prod_app.config["SECRET_KEY"] == "d" * 64
+            assert prod_app.config["SESSION_COOKIE_SECURE"] is True
+            assert prod_app.config["TRUSTED_PROXY_COUNT"] == 1
+            assert isinstance(prod_app.wsgi_app, ProxyFix)
+            with session_mod.session_scope(
+                prod_app.extensions["service_container"].session_factory
+            ) as s:
+                provisioned = AnalyticsRepository(s).get_active_user_by_username("dotenv_admin")
+                assert provisioned is not None
+                assert provisioned.email == "dotenv_admin@ucsy.edu.mm"
+        finally:
+            prod_app.extensions["service_container"].shutdown()
+
+        # Empty-string `TRUSTED_PROXY_COUNT=""` in os.environ falls back cleanly without ValueError
+        monkeypatch.setenv("TRUSTED_PROXY_COUNT", "")
+        empty_proxy_app = create_app(
+            {"TESTING": True, "DATABASE_URL": rt_db_url, "REPO_ROOT": str(tmp_path)}
+        )
+        try:
+            assert empty_proxy_app.config["TRUSTED_PROXY_COUNT"] == 0
+        finally:
+            empty_proxy_app.extensions["service_container"].shutdown()
+        monkeypatch.delenv("TRUSTED_PROXY_COUNT", raising=False)
+
+        assert wsgi._resolve_port(None, wsgi.argparse.ArgumentParser(), extra_env={"FLASK_PORT": "5065"}) == 5065
+
+        for leaked_rt_key in (
+            "APP_MASTER_KEY",
+            "FLASK_SECRET_KEY",
+            "CAMERA_RTSP_HOST",
+            "CAMERA_RTSP_USER",
+            "CAMERA_RTSP_PASSWORD",
+            "CAMERA_ALLOWED_CIDRS",
+            "ADMIN_PASSWORD",
+        ):
+            assert leaked_rt_key not in os.environ, (
+                f"Workspace runtime .env leaked {leaked_rt_key!r} into global os.environ"
+            )
+
+        # When `.env` explicitly targets `CVA_ENV=production` with `SESSION_COOKIE_SECURE=false` (LAN HTTP),
+        # `SESSION_COOKIE_SECURE` honors that explicit production `.env` setting
+        lan_prod_ws = tmp_path / "lan_prod_dotenv_ws"
+        (lan_prod_ws / "configs").mkdir(parents=True)
+        for cfg_src in (REPO_ROOT / "configs").glob("*.yaml"):
+            (lan_prod_ws / "configs" / cfg_src.name).write_bytes(cfg_src.read_bytes())
+        (lan_prod_ws / ".env").write_text(
+            f"APP_MASTER_KEY={master_key}\n"
+            "CVA_ENV=production\n"
+            "SESSION_COOKIE_SECURE=false\n"
+            f"FLASK_SECRET_KEY={enc_flask_key}\n",
+            encoding="utf-8",
+        )
+        lan_prod_app = create_app(
+            {
+                "TESTING": False,
+                "DATABASE_URL": rt_db_url,
+                "REPO_ROOT": str(lan_prod_ws),
+            }
+        )
+        try:
+            assert lan_prod_app.config["ENV_NAME"] == "production"
+            assert lan_prod_app.config["SESSION_COOKIE_SECURE"] is False
+        finally:
+            lan_prod_app.extensions["service_container"].shutdown()
+
+        # 2c. Encrypted `TEST_DATABASE_URL` pre-resolution in `tests/conftest.py` works before scrubbing `APP_MASTER_KEY`
+        from conftest import _pre_decrypt_test_database_url_if_needed
+
+        enc_pg_pw = encrypt_secret("TestPg#2026", master_key)
+        raw_test_db_url = f"postgresql+psycopg2://postgres:{enc_pg_pw}@127.0.0.1:5432/cva_test"
+        decrypted_test_url = _pre_decrypt_test_database_url_if_needed(
+            raw_test_db_url, master_key=master_key
+        )
+        assert "ENC(" not in decrypted_test_url
+        assert make_url(decrypted_test_url).password == "TestPg#2026"
+
+        # 3. CVA_IGNORE_DOTENV_FILE suppresses only the targeted `.env` path
+        monkeypatch.setenv("CVA_IGNORE_DOTENV_FILE", str((ws / ".env").resolve()))
+        assert read_dotenv_values(ws / ".env") == {}
+        other_ws = tmp_path / "other_ws"
+        other_ws.mkdir()
+        (other_ws / ".env").write_text("DATABASE_URL=sqlite:///data/other.db\n", encoding="utf-8")
+        assert read_dotenv_values(other_ws / ".env") == {"DATABASE_URL": "sqlite:///data/other.db"}
+
+        # 4. `cva health` neither crashes on placeholder ENC(...) nor creates phantom SQLite .db files
+        broken_ws = tmp_path / "broken_env_ws"
+        (broken_ws / "configs").mkdir(parents=True)
+        (broken_ws / "configs" / "lifecycle.yaml").write_bytes(
+            (REPO_ROOT / "configs" / "lifecycle.yaml").read_bytes()
+        )
+        (broken_ws / ".env").write_text(
+            "DATABASE_URL=postgresql+psycopg2://postgres:ENC(v1$REPLACE_WITH_OUTPUT)@127.0.0.1:5445/db\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(session_mod, "_repo_root", lambda: broken_ws)
+        assert cva_main(["health"]) == 0
+        broken_health = json.loads(capsys.readouterr().out)
+        assert broken_health["db_reachable"] is False
+        assert broken_health["db_dialect"] == "unknown"
+
+        uninit_parent = tmp_path / "missing_parent_dir"
+        uninit_db_path = uninit_parent / "uninitialized_health_probe.db"
+        assert not uninit_parent.exists()
+        assert cva_main(["health", "--database-url", f"sqlite:///{uninit_db_path.as_posix()}"]) == 0
+        uninit_health = json.loads(capsys.readouterr().out)
+        assert uninit_health["db_reachable"] is False
+        assert uninit_health["db_dialect"] == "sqlite"
+        assert not uninit_parent.exists() and not uninit_db_path.exists(), (
+            "`cva health` must not create phantom SQLite dirs/files on disk when probing an uninitialized DB"
+        )
 
     def test_req_011_07_env_0600_permissions_and_js_eschtml_single_quote(
         self, tmp_path: Path

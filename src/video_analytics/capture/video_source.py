@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 import ipaddress
 import os
@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 from video_analytics.common.config import ConfigValidationError
+from video_analytics.common.paths import get_repo_root, read_dotenv_values
 from video_analytics.common.security import decrypt_if_encrypted
 
 VALID_VIDEO_FILE_EXTS: tuple[str, ...] = (".mp4", ".mov", ".avi", ".mkv", ".webm")
@@ -28,7 +29,11 @@ _BLOCKED_METADATA_HOSTS = {
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
-def _expand_stream_env_vars(uri: str) -> str:
+def _expand_stream_env_vars(
+    uri: str,
+    *,
+    extra_env: Mapping[str, str | None] | None = None,
+) -> str:
     """Expand `${VAR:-default}` placeholders in camera URIs without hardcoding IPs."""
     if "${" not in uri:
         return uri
@@ -37,6 +42,8 @@ def _expand_stream_env_vars(uri: str) -> str:
         var_name = match.group(1)
         default_val = match.group(2) or ""
         val = os.environ.get(var_name, "").strip()
+        if not val and extra_env is not None:
+            val = str(extra_env.get(var_name) or "").strip()
         return val if val else default_val
 
     return _ENV_VAR_RE.sub(_sub, uri)
@@ -46,16 +53,21 @@ def _load_camera_allowlists(
     *,
     allowed_hosts: set[str] | None = None,
     allowed_cidrs: tuple[ipaddress._BaseNetwork, ...] | None = None,
+    extra_env: Mapping[str, str | None] | None = None,
 ) -> tuple[set[str], tuple[ipaddress._BaseNetwork, ...]]:
     """Load optional env-driven host/CIDR allowlists (`CAMERA_ALLOWED_HOSTS`, `CAMERA_ALLOWED_CIDRS`)."""
     if allowed_hosts is None:
-        raw_hosts = os.environ.get("CAMERA_ALLOWED_HOSTS", "")
+        raw_hosts = os.environ.get("CAMERA_ALLOWED_HOSTS", "").strip()
+        if not raw_hosts and extra_env is not None:
+            raw_hosts = str(extra_env.get("CAMERA_ALLOWED_HOSTS") or "").strip()
         parsed_hosts = {h.strip().lower() for h in raw_hosts.split(",") if h.strip()}
     else:
         parsed_hosts = {h.strip().lower() for h in allowed_hosts if h.strip()}
 
     if allowed_cidrs is None:
-        raw_cidrs = os.environ.get("CAMERA_ALLOWED_CIDRS", "")
+        raw_cidrs = os.environ.get("CAMERA_ALLOWED_CIDRS", "").strip()
+        if not raw_cidrs and extra_env is not None:
+            raw_cidrs = str(extra_env.get("CAMERA_ALLOWED_CIDRS") or "").strip()
         parsed_nets: list[ipaddress._BaseNetwork] = []
         for token in raw_cidrs.split(","):
             clean_cidr = token.strip()
@@ -149,7 +161,12 @@ class IterableFrameSource:
             )
 
 
-def _inject_rtsp_credentials_in_memory(uri: str) -> str:
+def _inject_rtsp_credentials_in_memory(
+    uri: str,
+    *,
+    extra_env: Mapping[str, str | None] | None = None,
+    env_file: Path | None = None,
+) -> str:
     """Attach CAMERA_RTSP_USER / CAMERA_RTSP_PASSWORD strictly in memory if needed."""
     if not uri.lower().startswith("rtsp://"):
         return uri
@@ -157,12 +174,16 @@ def _inject_rtsp_credentials_in_memory(uri: str) -> str:
     if "@" in parts.netloc:
         return uri
 
-    user = os.environ.get("CAMERA_RTSP_USER", "").strip()
-    raw_pw = os.environ.get("CAMERA_RTSP_PASSWORD", "").strip()
+    user = os.environ.get("CAMERA_RTSP_USER", "").strip() or (
+        str(extra_env.get("CAMERA_RTSP_USER") or "").strip() if extra_env is not None else ""
+    )
+    raw_pw = os.environ.get("CAMERA_RTSP_PASSWORD", "").strip() or (
+        str(extra_env.get("CAMERA_RTSP_PASSWORD") or "").strip() if extra_env is not None else ""
+    )
     if not user or not raw_pw:
         return uri
 
-    pw = decrypt_if_encrypted(raw_pw)
+    pw = decrypt_if_encrypted(raw_pw, env_file=env_file)
     auth = f"{quote(user, safe='')}:{quote(pw, safe='')}"
     return urlunsplit(
         (parts.scheme, f"{auth}@{parts.netloc}", parts.path, parts.query, parts.fragment)
@@ -175,6 +196,7 @@ def _validate_http_stream_host(
     allow_loopback_http: bool = False,
     allowed_hosts: set[str] | None = None,
     allowed_cidrs: tuple[ipaddress._BaseNetwork, ...] | None = None,
+    extra_env: Mapping[str, str | None] | None = None,
 ) -> None:
     """Block SSRF across metadata hosts, resolved DNS targets, and optional env CIDR allowlists."""
     parts = urlsplit(uri)
@@ -195,6 +217,7 @@ def _validate_http_stream_host(
     eff_hosts, eff_cidrs = _load_camera_allowlists(
         allowed_hosts=allowed_hosts,
         allowed_cidrs=allowed_cidrs,
+        extra_env=extra_env,
     )
 
     try:
@@ -291,18 +314,33 @@ def parse_capture_target(
         )
 
     if lower.startswith("rtsp://"):
-        expanded = _expand_stream_env_vars(clean)
-        _validate_http_stream_host(expanded, allow_loopback_http=allow_loopback_http)
+        env_anchor = Path(repo_root).resolve() if repo_root is not None else get_repo_root()
+        env_file = env_anchor / ".env"
+        extra_env = read_dotenv_values(env_file)
+        expanded = _expand_stream_env_vars(clean, extra_env=extra_env)
+        _validate_http_stream_host(
+            expanded,
+            allow_loopback_http=allow_loopback_http,
+            extra_env=extra_env,
+        )
         return CaptureTarget(
             kind="rtsp",
-            open_arg=_inject_rtsp_credentials_in_memory(expanded),
+            open_arg=_inject_rtsp_credentials_in_memory(
+                expanded, extra_env=extra_env, env_file=env_file
+            ),
             source_uri=expanded,
             is_live=True,
         )
 
     if lower.startswith(("http://", "https://")):
-        expanded = _expand_stream_env_vars(clean)
-        _validate_http_stream_host(expanded, allow_loopback_http=allow_loopback_http)
+        env_anchor = Path(repo_root).resolve() if repo_root is not None else get_repo_root()
+        extra_env = read_dotenv_values(env_anchor / ".env")
+        expanded = _expand_stream_env_vars(clean, extra_env=extra_env)
+        _validate_http_stream_host(
+            expanded,
+            allow_loopback_http=allow_loopback_http,
+            extra_env=extra_env,
+        )
         return CaptureTarget(
             kind="http_stream",
             open_arg=expanded,
@@ -353,10 +391,11 @@ class OpenCVVideoSource:
         fallback_fps: float = 25.0,
         max_frames: int | None = None,
         allow_loopback_http: bool = False,
+        repo_root: Path | None = None,
     ) -> None:
         self._target = parse_capture_target(
             source,
-            repo_root=None,
+            repo_root=repo_root,
             allow_loopback_http=allow_loopback_http,
         )
         self._fallback_fps = float(fallback_fps)

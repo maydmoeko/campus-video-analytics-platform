@@ -11,13 +11,12 @@ import sys
 
 from video_analytics.common.config import load_lifecycle_config
 from video_analytics.common.hardware import detect_host_hardware
-from video_analytics.common.paths import get_repo_root
+from video_analytics.common.paths import get_repo_root, read_dotenv_values
 from video_analytics.storage.session import (
     build_engine,
-    check_database_health,
     ensure_database_exists,
     ensure_sqlite_schema_and_views,
-    resolve_database_url,
+    probe_database_reachability,
 )
 
 SUBCOMMANDS: tuple[tuple[str, str], ...] = (
@@ -54,7 +53,12 @@ def _format_root_help() -> str:
 
 
 def _run_serve(rest: Sequence[str]) -> int:
-    default_host = os.environ.get("FLASK_HOST", "").strip() or "127.0.0.1"
+    dotenv_vals = read_dotenv_values(get_repo_root() / ".env")
+    default_host = (
+        os.environ.get("FLASK_HOST", "").strip()
+        or str(dotenv_vals.get("FLASK_HOST") or "").strip()
+        or "127.0.0.1"
+    )
     parser = argparse.ArgumentParser(
         prog="cva serve",
         description="Start the Campus Video Analytics Flask or Waitress WSGI server.",
@@ -73,7 +77,10 @@ def _run_serve(rest: Sequence[str]) -> int:
     if args.port is not None:
         port = args.port
     else:
-        raw_port = os.environ.get("FLASK_PORT", "").strip()
+        raw_port = (
+            os.environ.get("FLASK_PORT", "").strip()
+            or str(dotenv_vals.get("FLASK_PORT") or "").strip()
+        )
         if not raw_port:
             port = 5050
         else:
@@ -161,17 +168,7 @@ def _run_health(rest: Sequence[str]) -> int:
     hw = detect_host_hardware().to_dict()
     lc = load_lifecycle_config(repo_root / "configs" / "lifecycle.yaml")
     total_b, _used_b, free_b = shutil.disk_usage(repo_root)
-    resolved_url = resolve_database_url(args.database_url)
-    dialect = resolved_url.split(":", 1)[0].split("+", 1)[0]
-    db_reachable = False
-    try:
-        probe_eng = build_engine(args.database_url)
-        try:
-            db_reachable = check_database_health(probe_eng)
-        finally:
-            probe_eng.dispose()
-    except Exception:
-        db_reachable = False
+    dialect, db_reachable = probe_database_reachability(args.database_url)
 
     payload = {
         "gpu_target": hw["gpu_name"],

@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import os
 from pathlib import Path
 import re
 
 from flask import Flask
 from flask.testing import FlaskClient
 import pytest
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from video_analytics.common.paths import ProjectPaths, get_repo_root
+from video_analytics.common.security import decrypt_secret, is_encrypted_secret
 from video_analytics.dashboard import create_app
 from video_analytics.dashboard.auth import ensure_user
 from video_analytics.storage.seeding import seed_seminar2_defaults
@@ -24,6 +26,78 @@ from video_analytics.storage.session import (
 )
 
 _CSRF_META_RE = re.compile(r'<meta\s+name="csrf-token"\s+content="([^"]+)"')
+_ISOLATED_AMBIENT_ENV_VARS: tuple[str, ...] = (
+    "APP_MASTER_KEY",
+    "DATABASE_URL",
+    "DB_POOL_SIZE",
+    "DB_MAX_OVERFLOW",
+    "DB_POOL_TIMEOUT",
+    "DB_POOL_RECYCLE",
+    "FLASK_SECRET_KEY",
+    "FLASK_HOST",
+    "FLASK_PORT",
+    "FLASK_DEBUG",
+    "FLASK_ENV",
+    "CVA_ENV",
+    "SESSION_COOKIE_SECURE",
+    "TRUSTED_PROXY_COUNT",
+    "MAX_UPLOAD_MB",
+    "ADMIN_USERNAME",
+    "ADMIN_EMAIL",
+    "ADMIN_PASSWORD",
+    "DASHBOARD_ADMIN_USER",
+    "DASHBOARD_ADMIN_PASSWORD",
+    "DASHBOARD_OPERATOR_USER",
+    "DASHBOARD_OPERATOR_PASSWORD",
+    "DASHBOARD_VIEWER_USER",
+    "DASHBOARD_VIEWER_PASSWORD",
+    "DEFAULT_VIDEO_SOURCE",
+    "STREAM_LISTEN_HOST",
+    "STREAM_LISTEN_PORT",
+    "CAMERA_RTSP_HOST",
+    "CAMERA_RTSP_PORT",
+    "CAMERA_RTSP_URL",
+    "CAMERA_RTSP_USER",
+    "CAMERA_RTSP_PASSWORD",
+    "CAMERA_ALLOWED_HOSTS",
+    "CAMERA_ALLOWED_CIDRS",
+    "PI3_RELAY_RTSP_URL",
+    "CVAT_POSTGRES_PASSWORD",
+    "CVAT_HOST",
+    "YOLO_DEVICE",
+    "YOLO_PRECISION",
+    "LOG_LEVEL",
+)
+
+
+def _pre_decrypt_test_database_url_if_needed(
+    raw_url: str,
+    *,
+    master_key: str | None = None,
+) -> str:
+    """Resolve `ENC(...)` password inside `TEST_DATABASE_URL` before scrubbing `APP_MASTER_KEY`."""
+    cleaned = raw_url.strip()
+    if not cleaned or "ENC(" not in cleaned:
+        return cleaned
+    parsed = make_url(cleaned)
+    if parsed.password and is_encrypted_secret(parsed.password):
+        decrypted_pw = decrypt_secret(parsed.password, master_key=master_key)
+        return parsed.set(password=decrypted_pw).render_as_string(hide_password=False)
+    return cleaned
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ambient_dotenv_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate pytest from untracked `<repo>/.env` files and ambient workstation env vars."""
+    raw_test_db_url = os.environ.get("TEST_DATABASE_URL", "").strip()
+    if raw_test_db_url and "ENC(" in raw_test_db_url:
+        monkeypatch.setenv(
+            "TEST_DATABASE_URL",
+            _pre_decrypt_test_database_url_if_needed(raw_test_db_url),
+        )
+    for var_name in _ISOLATED_AMBIENT_ENV_VARS:
+        monkeypatch.delenv(var_name, raising=False)
+    monkeypatch.setenv("CVA_IGNORE_DOTENV_FILE", str((get_repo_root() / ".env").resolve()))
 
 
 def extract_csrf_token(html_text: str) -> str:

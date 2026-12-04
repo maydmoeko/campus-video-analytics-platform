@@ -9,18 +9,23 @@ Loads `configs/{model,tracking,counting_lines,db,lifecycle}.yaml` with:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import importlib.metadata
 import os
+from pathlib import Path
 import platform
 import re
-from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import yaml
-from dotenv import load_dotenv
 
-from video_analytics.common.paths import get_repo_root, lifecycle_override_path
+from video_analytics.common.paths import (
+    get_repo_root,
+    lifecycle_override_path,
+    read_dotenv_values,
+    resolve_config_workspace_root,
+)
 from video_analytics.common.security import decrypt_if_encrypted
 
 EXPECTED_CAMPUS_CLASSES: dict[int, str] = {
@@ -192,27 +197,43 @@ def _is_relative_path(value: str) -> bool:
     return bool(value) and not value.startswith("/") and ":" not in value
 
 
-def expand_env_value(raw: str) -> str:
+def expand_env_value(
+    raw: str,
+    *,
+    extra_env: Mapping[str, str | None] | None = None,
+) -> str:
     """Expand `${VAR:-default}` and `${VAR}` placeholders, decrypting `ENC(...)` values."""
+    master_key = (
+        os.environ.get("APP_MASTER_KEY", "").strip()
+        or (str(extra_env.get("APP_MASTER_KEY") or "").strip() if extra_env is not None else "")
+        or None
+    )
 
     def _replace(match: re.Match[str]) -> str:
         var_name = match.group(1)
         default_val = match.group(2) if match.group(2) is not None else ""
         env_val = os.environ.get(var_name)
+        if env_val in (None, "") and extra_env is not None:
+            raw_extra = extra_env.get(var_name)
+            env_val = str(raw_extra) if raw_extra is not None else None
         chosen = env_val if env_val not in (None, "") else default_val
-        return decrypt_if_encrypted(chosen)
+        return decrypt_if_encrypted(chosen, master_key=master_key)
 
     expanded = _ENV_PLACEHOLDER_RE.sub(_replace, raw)
-    return decrypt_if_encrypted(expanded)
+    return decrypt_if_encrypted(expanded, master_key=master_key)
 
 
-def _expand_tree(node: Any) -> Any:
+def _expand_tree(
+    node: Any,
+    *,
+    extra_env: Mapping[str, str | None] | None = None,
+) -> Any:
     if isinstance(node, str):
-        return expand_env_value(node)
+        return expand_env_value(node, extra_env=extra_env)
     if isinstance(node, list):
-        return [_expand_tree(item) for item in node]
+        return [_expand_tree(item, extra_env=extra_env) for item in node]
     if isinstance(node, dict):
-        return {k: _expand_tree(v) for k, v in node.items()}
+        return {k: _expand_tree(v, extra_env=extra_env) for k, v in node.items()}
     return node
 
 
@@ -226,7 +247,6 @@ def load_yaml_config(
     if not cfg_path.is_file():
         raise ConfigValidationError(f"Configuration file not found: {cfg_path}")
 
-    load_dotenv(_repo_root() / ".env", override=False)
     with cfg_path.open("r", encoding="utf-8") as fh:
         data = yaml.safe_load(fh)
 
@@ -235,7 +255,12 @@ def load_yaml_config(
     if not isinstance(data, dict):
         raise ConfigValidationError(f"Expected top-level mapping in {cfg_path}")
 
-    return _expand_tree(data) if expand_env else data
+    if not expand_env:
+        return data
+
+    ws_root = resolve_config_workspace_root(cfg_path, default_root=_repo_root())
+    extra_env = read_dotenv_values(ws_root / ".env")
+    return _expand_tree(data, extra_env=extra_env)
 
 
 def load_model_config(path: str | Path | None = None) -> ModelConfig:
@@ -284,7 +309,14 @@ def load_model_config(path: str | Path | None = None) -> ModelConfig:
     raw_coco = raw.get("coco_class_map") or default_coco_map
     coco_class_map = {int(k): int(v) for k, v in raw_coco.items()}
 
-    device = str(raw.get("device") or os.environ.get("YOLO_DEVICE", "cuda:0")).strip()
+    ws_root = resolve_config_workspace_root(cfg_path, default_root=_repo_root())
+    dotenv_device = str(read_dotenv_values(ws_root / ".env").get("YOLO_DEVICE") or "").strip()
+    device = str(
+        raw.get("device")
+        or os.environ.get("YOLO_DEVICE", "").strip()
+        or dotenv_device
+        or "cuda:0"
+    ).strip()
     return ModelConfig(
         scale=scale,
         weights_path=weights_path,

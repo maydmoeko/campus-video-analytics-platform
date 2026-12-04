@@ -12,13 +12,12 @@ import os
 from pathlib import Path
 import re
 
-from dotenv import dotenv_values, load_dotenv
 from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 import yaml
 
-from video_analytics.common.paths import get_repo_root
+from video_analytics.common.paths import get_repo_root, read_dotenv_values
 from video_analytics.common.security import decrypt_secret, is_encrypted_secret
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -132,6 +131,7 @@ def resolve_database_url(
     url: str | None = None,
     *,
     db_config_path: Path | None = None,
+    ensure_sqlite_parent: bool = True,
 ) -> str:
     """Resolve database URL from explicit argument, DATABASE_URL env var, or configs/db.yaml."""
     repo_root = _repo_root()
@@ -147,11 +147,7 @@ def resolve_database_url(
         anchor_root = repo_root
 
     env_file = anchor_root / ".env"
-    env_file_vals: dict[str, str | None] = (
-        dict(dotenv_values(env_file)) if env_file.is_file() else {}
-    )
-    if db_config_path is None:
-        load_dotenv(env_file, override=False)
+    env_file_vals = read_dotenv_values(env_file)
 
     explicit_arg = bool(url and url.strip())
     resolved: str | None = url.strip() if explicit_arg and url is not None else None
@@ -202,7 +198,8 @@ def resolve_database_url(
             db_path = (anchor_root / db_path).resolve()
             parsed = parsed.set(database=db_path.as_posix())
             resolved = parsed.render_as_string(hide_password=False)
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if ensure_sqlite_parent:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
 
     return resolved
 
@@ -253,12 +250,31 @@ def build_engine(
         "pool_pre_ping": pool_pre_ping,
     }
     if parsed.get_backend_name() == "postgresql":
+        if db_config_path is not None:
+            cfg_path = Path(db_config_path).resolve()
+            anchor_root = (
+                cfg_path.parent.parent
+                if cfg_path.parent.name == "configs"
+                else cfg_path.parent
+            )
+        else:
+            anchor_root = _repo_root()
+        pool_env = read_dotenv_values(anchor_root / ".env")
+
+        def _pool_int(var_name: str, default: str) -> int:
+            raw_val = (
+                os.environ.get(var_name, "").strip()
+                or str(pool_env.get(var_name) or "").strip()
+                or default
+            )
+            return int(raw_val)
+
         engine_kwargs.update(
             {
-                "pool_size": int(os.environ.get("DB_POOL_SIZE", "10")),
-                "max_overflow": int(os.environ.get("DB_MAX_OVERFLOW", "10")),
-                "pool_timeout": int(os.environ.get("DB_POOL_TIMEOUT", "15")),
-                "pool_recycle": int(os.environ.get("DB_POOL_RECYCLE", "1800")),
+                "pool_size": _pool_int("DB_POOL_SIZE", "10"),
+                "max_overflow": _pool_int("DB_MAX_OVERFLOW", "10"),
+                "pool_timeout": _pool_int("DB_POOL_TIMEOUT", "15"),
+                "pool_recycle": _pool_int("DB_POOL_RECYCLE", "1800"),
             }
         )
     elif parsed.get_backend_name() == "sqlite":
@@ -283,6 +299,29 @@ def build_engine(
             cursor.close()
 
     return engine
+
+
+def probe_database_reachability(url: str | None = None) -> tuple[str, bool]:
+    """Return `(dialect, reachable)` without creating phantom SQLite files/dirs or raising on bad `.env`."""
+    try:
+        resolved = resolve_database_url(url, ensure_sqlite_parent=False)
+        parsed = make_url(resolved)
+        dialect = parsed.get_backend_name()
+        if (
+            dialect == "sqlite"
+            and parsed.database
+            and parsed.database != ":memory:"
+            and not parsed.database.startswith("file:")
+            and not Path(parsed.database).exists()
+        ):
+            return dialect, False
+        probe_eng = build_engine(resolved)
+        try:
+            return dialect, check_database_health(probe_eng)
+        finally:
+            probe_eng.dispose()
+    except Exception:
+        return "unknown", False
 
 
 def build_session_factory(engine: Engine) -> sessionmaker[Session]:

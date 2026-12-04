@@ -19,6 +19,7 @@ from typing import Any
 from flask import Flask
 
 from video_analytics.common.logging import configure_logging
+from video_analytics.common.paths import get_repo_root
 from video_analytics.dashboard.auth import bootstrap_users_from_env
 from video_analytics.dashboard.blueprints import register_blueprints
 from video_analytics.dashboard.cli import register_cli_commands
@@ -47,8 +48,14 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
 
     is_prod, repo_root = apply_app_configuration(app, test_config)
 
-    resolved_db_url = resolve_database_url(app.config.get("DATABASE_URL"))
-    engine = build_engine(resolved_db_url)
+    db_cfg_override = (
+        repo_root / "configs" / "db.yaml" if repo_root != get_repo_root() else None
+    )
+    resolved_db_url = resolve_database_url(
+        app.config.get("DATABASE_URL"),
+        db_config_path=db_cfg_override,
+    )
+    engine = build_engine(resolved_db_url, db_config_path=db_cfg_override)
     session_factory = build_session_factory(engine)
 
     container = ServiceContainer(
@@ -65,7 +72,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     )
 
     with session_scope(session_factory) as db_session:
-        bootstrap_users_from_env(db_session)
+        bootstrap_users_from_env(db_session, repo_root=repo_root)
 
     init_extensions(app, container, is_prod=is_prod)
     register_error_handlers(app)

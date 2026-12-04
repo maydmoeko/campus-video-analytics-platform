@@ -212,6 +212,7 @@ class PipelineControlService:
                         fallback_fps=self.ctx.lifecycle_config.fps_profile.native_fps,
                         max_frames=max_frames,
                         allow_loopback_http=self.ctx.allow_loopback_http,
+                        repo_root=self.ctx.repo_root if target.kind != "file" else None,
                     )
                     use_latest = (
                         target.is_live

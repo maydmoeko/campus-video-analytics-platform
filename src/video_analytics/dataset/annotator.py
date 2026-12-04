@@ -319,6 +319,7 @@ class AnnotationStudioService:
                 target.open_arg,
                 fallback_fps=20.0,
                 allow_loopback_http=allow_loopback_http,
+                repo_root=self.repo_root if target.kind != "file" else None,
             )
 
         extracted_names: list[str] = []

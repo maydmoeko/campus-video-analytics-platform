@@ -20,11 +20,11 @@ import getpass
 import hashlib
 import os
 import sys
-from video_analytics.common.paths import get_repo_root
+from pathlib import Path
+from video_analytics.common.paths import get_repo_root, read_dotenv_values
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from dotenv import load_dotenv
 
 ENC_PREFIX = "ENC(v1$"
 ENC_SUFFIX = ")"
@@ -80,7 +80,12 @@ def encrypt_secret(plaintext: str, master_key: str) -> str:
     return f"{ENC_PREFIX}{encoded}{ENC_SUFFIX}"
 
 
-def decrypt_secret(token: str, master_key: str | None = None) -> str:
+def decrypt_secret(
+    token: str,
+    master_key: str | None = None,
+    *,
+    env_file: str | Path | None = None,
+) -> str:
     """Decrypt and authenticate an `ENC(v1$...)` token using `master_key` or `APP_MASTER_KEY`."""
     if not isinstance(token, str):
         raise SecretDecryptionError("Encrypted token must be a string.")
@@ -91,11 +96,14 @@ def decrypt_secret(token: str, master_key: str | None = None) -> str:
             "Unsupported or malformed ENC(...) token; expected format 'ENC(v1$<payload>)'."
         )
 
-    effective_key = (
-        master_key.strip()
-        if master_key is not None
-        else os.environ.get(MASTER_KEY_ENV_VAR, "").strip()
-    )
+    if master_key is not None:
+        effective_key = master_key.strip()
+    else:
+        target_env = Path(env_file) if env_file is not None else (_repo_root() / ".env")
+        effective_key = (
+            os.environ.get(MASTER_KEY_ENV_VAR, "").strip()
+            or str(read_dotenv_values(target_env).get(MASTER_KEY_ENV_VAR) or "").strip()
+        )
     if not effective_key:
         raise SecretDecryptionError(
             f"Missing {MASTER_KEY_ENV_VAR} environment variable required to decrypt ENC(...) secret."
@@ -133,10 +141,15 @@ def decrypt_secret(token: str, master_key: str | None = None) -> str:
         ) from exc
 
 
-def decrypt_if_encrypted(value: str, master_key: str | None = None) -> str:
+def decrypt_if_encrypted(
+    value: str,
+    master_key: str | None = None,
+    *,
+    env_file: str | Path | None = None,
+) -> str:
     """Return decrypted plaintext if `value` is `ENC(...)`, otherwise return `value` as-is."""
     if is_encrypted_secret(value):
-        return decrypt_secret(value, master_key=master_key)
+        return decrypt_secret(value, master_key=master_key, env_file=env_file)
     return value
 
 
@@ -145,7 +158,10 @@ def _repo_root():
 
 
 def _resolve_or_prompt_master_key(*, confirm: bool) -> str:
-    env_key = os.environ.get(MASTER_KEY_ENV_VAR, "").strip()
+    env_key = (
+        os.environ.get(MASTER_KEY_ENV_VAR, "").strip()
+        or str(read_dotenv_values(_repo_root() / ".env").get(MASTER_KEY_ENV_VAR) or "").strip()
+    )
     if env_key:
         if len(env_key) < _MIN_MASTER_KEY_LEN:
             raise ValueError(
@@ -169,8 +185,6 @@ def _resolve_or_prompt_master_key(*, confirm: bool) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     """Standalone CLI entry point (runs like a Java `public static void main` program)."""
-    load_dotenv(_repo_root() / ".env", override=False)
-
     parser = argparse.ArgumentParser(
         prog="encrypt_secret",
         description=(

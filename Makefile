@@ -36,7 +36,6 @@ install: ## Create .venv and install locked base dependencies + editable package
 		$(PYTHON) -m pip install -r requirements.lock; \
 		$(PYTHON) -m pip install -e .; \
 	fi
-	rm -rf src/*.egg-info
 
 install-ml: ## Install optional GPU/ML training & evaluation extras ([ml,cvat])
 	@if command -v uv >/dev/null 2>&1; then \
@@ -44,7 +43,6 @@ install-ml: ## Install optional GPU/ML training & evaluation extras ([ml,cvat])
 	else \
 		$(PYTHON) -m pip install -e ".[ml,cvat]"; \
 	fi
-	rm -rf src/*.egg-info
 
 start: migrate ## Apply pending migrations and start the Flask web dashboard (default: http://127.0.0.1:5050)
 	$(FLASK) --app video_analytics.dashboard.app run --host $(HOST) --port $(PORT)

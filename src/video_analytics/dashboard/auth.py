@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 import functools
 import hmac
 import os
+from pathlib import Path
 import secrets
 import threading
 from typing import Any
@@ -34,6 +35,7 @@ from flask import (
 from sqlalchemy.orm import Session
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from video_analytics.common.paths import get_repo_root, read_dotenv_values
 from video_analytics.common.security import decrypt_if_encrypted
 from video_analytics.storage.models import User, utcnow
 from video_analytics.storage.repositories import AnalyticsRepository
@@ -85,23 +87,37 @@ def ensure_user(
     )
 
 
-def bootstrap_users_from_env(db_session: Session) -> int:
+def bootstrap_users_from_env(
+    db_session: Session,
+    *,
+    repo_root: str | Path | None = None,
+) -> int:
     """Optionally provision initial RBAC users strictly from `.env` variables (zero hardcoded secrets)."""
     created_or_updated = 0
+    env_root = Path(repo_root).resolve() if repo_root is not None else get_repo_root()
+    env_file = env_root / ".env"
+    dotenv_vals = read_dotenv_values(env_file)
+
+    def _env_or_dotenv(var_name: str, default: str = "") -> str:
+        val = os.environ.get(var_name, "").strip()
+        if val:
+            return val
+        raw_dot = dotenv_vals.get(var_name)
+        return str(raw_dot).strip() if raw_dot is not None and str(raw_dot).strip() else default
 
     raw_admin_pw = (
-        os.environ.get("DASHBOARD_ADMIN_PASSWORD", "").strip()
-        or os.environ.get("ADMIN_PASSWORD", "").strip()
+        _env_or_dotenv("DASHBOARD_ADMIN_PASSWORD")
+        or _env_or_dotenv("ADMIN_PASSWORD")
     )
     if raw_admin_pw and not raw_admin_pw.upper().startswith("CHANGE_ME"):
-        admin_pw = decrypt_if_encrypted(raw_admin_pw)
+        admin_pw = decrypt_if_encrypted(raw_admin_pw, env_file=env_file)
         admin_user = (
-            os.environ.get("DASHBOARD_ADMIN_USER", "").strip()
-            or os.environ.get("ADMIN_USERNAME", "").strip()
+            _env_or_dotenv("DASHBOARD_ADMIN_USER")
+            or _env_or_dotenv("ADMIN_USERNAME")
             or "admin"
         )
         admin_email = (
-            os.environ.get("ADMIN_EMAIL", "").strip() or f"{admin_user}@ucsy.edu.mm"
+            _env_or_dotenv("ADMIN_EMAIL") or f"{admin_user}@ucsy.edu.mm"
         )
         ensure_user(
             db_session,
@@ -117,11 +133,11 @@ def bootstrap_users_from_env(db_session: Session) -> int:
         ("Viewer", "DASHBOARD_VIEWER_USER", "viewer", "DASHBOARD_VIEWER_PASSWORD"),
     )
     for role_name, user_env, default_uname, pw_env in extra_specs:
-        raw_pw = os.environ.get(pw_env, "").strip()
+        raw_pw = _env_or_dotenv(pw_env)
         if not raw_pw or raw_pw.upper().startswith("CHANGE_ME"):
             continue
-        decrypted_pw = decrypt_if_encrypted(raw_pw)
-        uname = os.environ.get(user_env, default_uname).strip() or default_uname
+        decrypted_pw = decrypt_if_encrypted(raw_pw, env_file=env_file)
+        uname = _env_or_dotenv(user_env, default_uname) or default_uname
         ensure_user(
             db_session,
             username=uname,

@@ -11,20 +11,29 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import os
 
 from flask import Flask
 
+from video_analytics.common.paths import get_repo_root, read_dotenv_values
 from video_analytics.dashboard.app import create_app
 
 DEFAULT_WSGI_PORT = 5050
 
 
-def _resolve_port(cli_port: int | None, parser: argparse.ArgumentParser) -> int:
+def _resolve_port(
+    cli_port: int | None,
+    parser: argparse.ArgumentParser,
+    *,
+    extra_env: Mapping[str, str | None] | None = None,
+) -> int:
     if cli_port is not None:
         port = cli_port
     else:
         raw_port = os.environ.get("FLASK_PORT", "").strip()
+        if not raw_port and extra_env is not None:
+            raw_port = str(extra_env.get("FLASK_PORT") or "").strip()
         if not raw_port:
             port = DEFAULT_WSGI_PORT
         else:
@@ -57,7 +66,12 @@ def create_wsgi_app(
 
 def main(argv: list[str] | None = None) -> int:
     """Launch cross-platform Waitress WSGI server on port 5050 (fails closed in production if absent)."""
-    default_host = os.environ.get("FLASK_HOST", "").strip() or "127.0.0.1"
+    dotenv_vals = read_dotenv_values(get_repo_root() / ".env")
+    default_host = (
+        os.environ.get("FLASK_HOST", "").strip()
+        or str(dotenv_vals.get("FLASK_HOST") or "").strip()
+        or "127.0.0.1"
+    )
 
     parser = argparse.ArgumentParser(
         description="Serve Campus Video Analytics Dashboard via production WSGI."
@@ -73,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--database-url", default=None)
     parser.add_argument("--env", default=None, help="Optional CVA_ENV override (e.g., production).")
     args = parser.parse_args(argv)
-    port = _resolve_port(args.port, parser)
+    port = _resolve_port(args.port, parser, extra_env=dotenv_vals)
 
     wsgi_app = create_wsgi_app(database_url=args.database_url, env_name=args.env)
     try:

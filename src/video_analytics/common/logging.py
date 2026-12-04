@@ -9,6 +9,8 @@ import sys
 from datetime import datetime, timezone
 from typing import TextIO
 
+from video_analytics.common.paths import get_repo_root, read_dotenv_values
+
 _URL_PASSWORD_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
 _ENC_TOKEN_RE = re.compile(r"ENC\([^)\s]*\)")
 _ROOT_LOGGER_NAME = "video_analytics"
@@ -41,7 +43,12 @@ def configure_logging(
     force: bool = False,
 ) -> logging.Logger:
     """Configure the `video_analytics` package logger idempotently."""
-    resolved_level = level or os.environ.get("LOG_LEVEL", "INFO")
+    resolved_level = (
+        level
+        or os.environ.get("LOG_LEVEL", "").strip()
+        or str(read_dotenv_values(get_repo_root() / ".env").get("LOG_LEVEL") or "").strip()
+        or "INFO"
+    )
     if isinstance(resolved_level, str):
         numeric_level = getattr(logging, resolved_level.upper(), logging.INFO)
     else:
