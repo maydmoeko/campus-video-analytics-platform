@@ -6,39 +6,122 @@ Supports PostgreSQL (primary production database via Alembic) and SQLite
 
 from __future__ import annotations
 
-import os
-import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+import os
 from pathlib import Path
+import re
 
-import yaml
-from dotenv import load_dotenv
-from sqlalchemy import Engine, create_engine, event, text
+from dotenv import dotenv_values, load_dotenv
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
+import yaml
 
+from video_analytics.common.paths import get_repo_root
 from video_analytics.common.security import decrypt_secret, is_encrypted_secret
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _SAFE_DB_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DEFAULT_DB_URL = "sqlite:///data/campus_monitoring_system.db"
+_ALEMBIC_REVISION_CHAIN: tuple[str, ...] = ("0001", "0002", "0003", "0004", "0005")
+EXPECTED_ALEMBIC_HEAD = "0005"
 
 
-def _expand_env_placeholders(raw: str) -> str:
+class DatabaseMigrationRequiredError(RuntimeError):
+    """Raised when an Alembic-managed database lags behind the application's head revision."""
+
+
+def verify_alembic_schema_current(
+    engine: Engine,
+    *,
+    expected_head: str = EXPECTED_ALEMBIC_HEAD,
+) -> None:
+    """Verify that an Alembic-versioned database is migrated to `expected_head` (`[REQ-010-11]`, `[REQ-011-08]`).
+
+    Databases initialized via `Base.metadata.create_all()` without an `alembic_version`
+    table (such as isolated unit tests) are skipped cleanly.
+    """
+    insp = inspect(engine)
+    if not insp.has_table("alembic_version"):
+        return
+
+    with engine.connect() as conn:
+        revs = [
+            str(r)
+            for r in conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalars().all()
+            if r is not None
+        ]
+
+    if expected_head not in revs:
+        current_str = ", ".join(revs) if revs else "none"
+        missing_detail = ""
+        if len(revs) == 1 and revs[0] in _ALEMBIC_REVISION_CHAIN and expected_head in _ALEMBIC_REVISION_CHAIN:
+            cur_idx = _ALEMBIC_REVISION_CHAIN.index(revs[0])
+            head_idx = _ALEMBIC_REVISION_CHAIN.index(expected_head)
+            if cur_idx < head_idx:
+                pending = ", ".join(_ALEMBIC_REVISION_CHAIN[cur_idx + 1 : head_idx + 1])
+                missing_detail = f" (missing migrations: {pending})"
+        engine.dispose()
+        raise DatabaseMigrationRequiredError(
+            f"Database schema is at Alembic revision '{current_str}'{missing_detail}, "
+            f"but application requires head '{expected_head}'. "
+            "Run `make migrate` (or `.venv/bin/alembic upgrade head`) before starting the server."
+        )
+
+
+def ensure_sqlite_schema_and_views(engine: Engine) -> None:
+    """Idempotently create all 21 ORM tables and `v_count_validations` view (`[REQ-011-08]`)."""
+    from video_analytics.storage.models import Base, COUNT_VALIDATIONS_VIEW_SQL
+
+    Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        if engine.dialect.name == "sqlite":
+            conn.execute(text("DROP VIEW IF EXISTS v_count_validations"))
+            conn.execute(text(COUNT_VALIDATIONS_VIEW_SQL))
+        else:
+            conn.execute(
+                text(
+                    COUNT_VALIDATIONS_VIEW_SQL.replace(
+                        "CREATE VIEW v_count_validations",
+                        "CREATE OR REPLACE VIEW v_count_validations",
+                        1,
+                    )
+                )
+            )
+
+
+def check_database_health(engine: Engine) -> bool:
+    """Execute a lightweight constant-time `SELECT 1` probe for `/healthz` (`[REQ-011-07]`)."""
+    try:
+        with engine.connect() as conn:
+            return conn.execute(text("SELECT 1")).scalar() == 1
+    except Exception:
+        return False
+
+
+def _expand_env_placeholders(
+    raw: str,
+    extra_env: dict[str, str | None] | None = None,
+) -> str:
     """Expand ${VAR:-default} placeholders using current environment variables."""
 
     def _replace(match: re.Match[str]) -> str:
         var_name = match.group(1)
         default_val = match.group(2) or ""
         val = os.environ.get(var_name)
-        return val if val else default_val
+        if not (val and val.strip()) and extra_env is not None:
+            raw_extra = extra_env.get(var_name)
+            val = str(raw_extra) if raw_extra is not None else None
+        return val.strip() if val and val.strip() else default_val
 
     return _ENV_VAR_PATTERN.sub(_replace, raw)
 
 
 def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[3]
+    return get_repo_root()
 
 
 def _default_db_config_path() -> Path:
@@ -50,33 +133,61 @@ def resolve_database_url(
     *,
     db_config_path: Path | None = None,
 ) -> str:
-    """Resolve database URL from explicit argument, DATABASE_URL env var, or configs/db.yaml.
+    """Resolve database URL from explicit argument, DATABASE_URL env var, or configs/db.yaml."""
+    repo_root = _repo_root()
+    if db_config_path is not None:
+        cfg_path = Path(db_config_path).resolve()
+        anchor_root = (
+            cfg_path.parent.parent
+            if cfg_path.parent.name == "configs"
+            else cfg_path.parent
+        )
+    else:
+        cfg_path = repo_root / "configs" / "db.yaml"
+        anchor_root = repo_root
 
-    For file-backed SQLite URLs, ensures the parent directory exists on disk.
-    """
-    load_dotenv(_repo_root() / ".env", override=False)
+    env_file = anchor_root / ".env"
+    env_file_vals: dict[str, str | None] = (
+        dict(dotenv_values(env_file)) if env_file.is_file() else {}
+    )
+    if db_config_path is None:
+        load_dotenv(env_file, override=False)
 
-    resolved: str | None = url.strip() if url and url.strip() else None
+    explicit_arg = bool(url and url.strip())
+    resolved: str | None = url.strip() if explicit_arg and url is not None else None
     if not resolved:
         env_url = os.environ.get("DATABASE_URL", "").strip()
+        if not env_url:
+            env_url = str(env_file_vals.get("DATABASE_URL") or "").strip()
         if env_url:
             resolved = env_url
 
-    if not resolved:
-        cfg_path = db_config_path or _default_db_config_path()
-        if cfg_path.exists():
-            with cfg_path.open("r", encoding="utf-8") as fh:
-                data = yaml.safe_load(fh) or {}
-            raw_cfg_url = str((data.get("database") or {}).get("url") or "").strip()
-            if raw_cfg_url:
-                resolved = _expand_env_placeholders(raw_cfg_url)
+    if not resolved and cfg_path.exists():
+        with cfg_path.open("r", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        db_section = data.get("database") if isinstance(data, dict) else None
+        raw_cfg_url = (
+            str(db_section.get("url") or "").strip()
+            if isinstance(db_section, dict)
+            else ""
+        )
+        if raw_cfg_url:
+            resolved = (
+                _expand_env_placeholders(raw_cfg_url, extra_env=env_file_vals).strip()
+                or None
+            )
 
     if not resolved:
         resolved = _DEFAULT_DB_URL
 
     parsed = make_url(resolved)
     if parsed.password and is_encrypted_secret(parsed.password):
-        decrypted_pw = decrypt_secret(parsed.password)
+        master_key = (
+            os.environ.get("APP_MASTER_KEY", "").strip()
+            or str(env_file_vals.get("APP_MASTER_KEY") or "").strip()
+            or None
+        )
+        decrypted_pw = decrypt_secret(parsed.password, master_key=master_key)
         parsed = parsed.set(password=decrypted_pw)
         resolved = parsed.render_as_string(hide_password=False)
 
@@ -86,7 +197,12 @@ def resolve_database_url(
         and parsed.database != ":memory:"
         and not parsed.database.startswith("file:")
     ):
-        Path(parsed.database).parent.mkdir(parents=True, exist_ok=True)
+        db_path = Path(parsed.database)
+        if not explicit_arg and not db_path.is_absolute():
+            db_path = (anchor_root / db_path).resolve()
+            parsed = parsed.set(database=db_path.as_posix())
+            resolved = parsed.render_as_string(hide_password=False)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
 
     return resolved
 
@@ -96,11 +212,7 @@ def ensure_database_exists(
     *,
     db_config_path: Path | None = None,
 ) -> bool:
-    """Create the target PostgreSQL database if it does not exist yet.
-
-    Returns True if a new PostgreSQL database was created, or False if it
-    already existed (or when using SQLite). Never logs credentials.
-    """
+    """Create the target PostgreSQL database if it does not exist yet."""
     resolved = resolve_database_url(url, db_config_path=db_config_path)
     parsed = make_url(resolved)
     if parsed.get_backend_name() != "postgresql" or not parsed.database:
@@ -133,16 +245,41 @@ def build_engine(
     pool_pre_ping: bool = True,
     db_config_path: Path | None = None,
 ) -> Engine:
-    """Create a SQLAlchemy Engine with SQLite foreign-key enforcement when applicable."""
+    """Create a SQLAlchemy Engine with bounded PG pooling and SQLite WAL/FK enforcement."""
     resolved = resolve_database_url(url, db_config_path=db_config_path)
-    engine = create_engine(resolved, echo=echo, pool_pre_ping=pool_pre_ping)
+    parsed = make_url(resolved)
+    engine_kwargs: dict[str, object] = {
+        "echo": echo,
+        "pool_pre_ping": pool_pre_ping,
+    }
+    if parsed.get_backend_name() == "postgresql":
+        engine_kwargs.update(
+            {
+                "pool_size": int(os.environ.get("DB_POOL_SIZE", "10")),
+                "max_overflow": int(os.environ.get("DB_MAX_OVERFLOW", "10")),
+                "pool_timeout": int(os.environ.get("DB_POOL_TIMEOUT", "15")),
+                "pool_recycle": int(os.environ.get("DB_POOL_RECYCLE", "1800")),
+            }
+        )
+    elif parsed.get_backend_name() == "sqlite":
+        engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 5.0}
+
+    engine = create_engine(resolved, **engine_kwargs)
 
     if engine.dialect.name == "sqlite":
+        is_file_db = bool(
+            parsed.database
+            and parsed.database != ":memory:"
+            and not parsed.database.startswith("file::memory:")
+        )
 
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragma(dbapi_connection, _connection_record) -> None:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            if is_file_db:
+                cursor.execute("PRAGMA journal_mode=WAL")
             cursor.close()
 
     return engine
