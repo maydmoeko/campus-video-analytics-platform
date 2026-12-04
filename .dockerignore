@@ -1,0 +1,25 @@
+# Exclude secrets, virtualenvs, datasets, model weights, and build caches from Docker contexts
+.git
+.github
+.venv
+venv
+.env
+.env.*
+!.env.example
+.pytest_cache
+**/__pycache__
+**/*.py[cod]
+**/*.egg-info
+build/
+dist/
+data/
+**/*.pt
+**/*.onnx
+**/*.engine
+models/training/
+runs/
+tests/
+docs/
+notebooks/
+LOCAL_RUN_NOTE.md
+note.txt

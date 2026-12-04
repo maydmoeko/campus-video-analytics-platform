@@ -7,7 +7,7 @@ x-cvat-backend-env: &cvat-backend-env
   CVAT_POSTGRES_HOST: cvat_db
   CVAT_POSTGRES_DBNAME: cvat
   CVAT_POSTGRES_USER: root
-  CVAT_POSTGRES_PASSWORD: ${CVAT_POSTGRES_PASSWORD:-cvat_local_dev}
+  CVAT_POSTGRES_PASSWORD: ${CVAT_POSTGRES_PASSWORD:?Set CVAT_POSTGRES_PASSWORD in .env}
   CVAT_REDIS_INMEM_HOST: cvat_redis_inmem
   CVAT_REDIS_INMEM_PORT: 6379
   CVAT_REDIS_ONDISK_HOST: cvat_redis_ondisk
@@ -22,7 +22,7 @@ services:
     environment:
       POSTGRES_USER: root
       POSTGRES_DB: cvat
-      POSTGRES_PASSWORD: ${CVAT_POSTGRES_PASSWORD:-cvat_local_dev}
+      POSTGRES_PASSWORD: ${CVAT_POSTGRES_PASSWORD:?Set CVAT_POSTGRES_PASSWORD in .env}
     volumes:
       - cvat_db_data:/var/lib/postgresql/data
     networks:
