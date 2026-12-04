@@ -18,7 +18,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(REPO_ROOT / ".env", override=False)
 
 # Make `video_analytics` importable without `pip install -e .`
-sys.path.insert(0, str(REPO_ROOT / "src"))
+_SRC = REPO_ROOT / "src"
+if _SRC.is_dir() and str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
 
 from video_analytics.storage.models import Base  # noqa: E402
 from video_analytics.storage.session import resolve_database_url  # noqa: E402
@@ -27,9 +29,10 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
+configured_ini_url = (config.get_main_option("sqlalchemy.url") or "").strip()
 db_url = os.environ.get("DATABASE_URL", "").strip()
-if db_url:
-    resolved_url = resolve_database_url(db_url)
+if db_url or not configured_ini_url:
+    resolved_url = resolve_database_url()
     # ConfigParser treats % as interpolation, so escape it (URL-encoded passwords).
     config.set_main_option("sqlalchemy.url", resolved_url.replace("%", "%%"))
 
