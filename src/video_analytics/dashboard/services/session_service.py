@@ -1,4 +1,4 @@
-"""Recording video session, clip inventory, and bulk raw-clip scan service mixin."""
+"""Recording video session, clip inventory, and bulk raw-clip scan service."""
 
 from __future__ import annotations
 
@@ -6,34 +6,32 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
-
+from video_analytics.dashboard.services.context import ServiceContext
 from video_analytics.dataset.vault import probe_video_clip
 from video_analytics.storage.models import VideoClip, VideoSession
-from video_analytics.storage.repository import AnalyticsRepository
-from video_analytics.storage.session import session_scope
+from video_analytics.storage.repositories import AnalyticsRepository
 
 
-class VideoSessionServiceMixin:
-    """Service methods for raw clip indexing, bulk folder-grouped import, and Domain 2 sessions."""
+class VideoSessionService:
+    """Typed service for raw clip indexing, bulk folder-grouped import, and Domain 2 sessions."""
+
+    def __init__(self, ctx: ServiceContext) -> None:
+        self.ctx = ctx
 
     def list_available_clips(self) -> list[str]:
-        """Return repo-relative video clips under `data/raw/` using cached vault index (O(1) warm hit)."""
-        fs_idx = self.vault._get_fs_index()
+        """Return repo-relative video clips under `data/raw/` using cached vault index."""
+        fs_idx = self.ctx.vault._get_fs_index()
         raw_items = fs_idx.get("raw_videos", [])
         return [str(it["repo_path"]) for it in raw_items[:100] if it.get("repo_path")]
 
     def list_unregistered_raw_clips(self) -> list[dict[str, Any]]:
         """Return `data/raw/` video clips not yet registered in Domain 2 `video_clips`."""
-        fs_idx = self.vault._get_fs_index()
+        fs_idx = self.ctx.vault._get_fs_index()
         raw_items = fs_idx.get("raw_videos", [])
         if not raw_items:
             return []
-        with session_scope(self.session_factory) as session:
-            existing_paths = {
-                str(p).replace("\\", "/")
-                for p in session.scalars(select(VideoClip.file_path)).all()
-            }
+        with self.ctx.db_scope() as session:
+            existing_paths = AnalyticsRepository(session).list_all_clip_file_paths()
         return [
             {
                 "repo_path": str(it["repo_path"]),
@@ -85,14 +83,11 @@ class VideoSessionServiceMixin:
         """Idempotently bulk-scan `data/raw/` and group unregistered clips by folder into `VideoSession` + `VideoClip`."""
         opts = payload or {}
         default_cond = str(opts.get("condition_tag") or "").strip() or None
-        self.vault.invalidate_cache()
-        raw_items = self.vault._get_fs_index().get("raw_videos", [])
+        self.ctx.vault.invalidate_cache()
+        raw_items = self.ctx.vault._get_fs_index().get("raw_videos", [])
 
-        with session_scope(self.session_factory) as session:
-            existing_paths = {
-                str(p).replace("\\", "/")
-                for p in session.scalars(select(VideoClip.file_path)).all()
-            }
+        with self.ctx.db_scope() as session:
+            existing_paths = AnalyticsRepository(session).list_all_clip_file_paths()
 
         pending = [
             it
@@ -108,13 +103,12 @@ class VideoSessionServiceMixin:
                 "errors": [],
             }
 
-        # Probe OpenCV metadata outside DB write transaction to keep lock hold minimal
         probed: list[tuple[dict[str, Any], dict[str, Any]]] = []
         errors: list[str] = []
         for it in pending:
             rel = str(it["repo_path"]).replace("\\", "/")
             try:
-                abs_clip = self._resolve_repo_rel_path(rel)
+                abs_clip = self.ctx.resolve_repo_rel_path(rel)
                 meta = probe_video_clip(abs_clip)
                 probed.append((it, meta))
             except Exception as exc:
@@ -122,15 +116,12 @@ class VideoSessionServiceMixin:
 
         registered = 0
         touched_session_ids: set[int] = set()
-        with session_scope(self.session_factory) as session:
+        with self.ctx.db_scope() as session:
             repo = AnalyticsRepository(session)
-            cam = repo.get_active_camera(self.orchestrator.camera_id)
+            cam = repo.get_active_camera(self.ctx.orchestrator.camera_id)
             cam_id = int(cam.camera_id) if cam is not None else None
             sessions_by_code: dict[str, VideoSession] = {
-                vs.session_code: vs
-                for vs in session.scalars(
-                    select(VideoSession).where(VideoSession.not_deleted())
-                ).all()
+                vs.session_code: vs for vs in repo.list_active_video_sessions()
             }
 
             for it, meta in probed:
@@ -172,17 +163,14 @@ class VideoSessionServiceMixin:
 
     def list_video_sessions_and_clips(self) -> list[dict[str, Any]]:
         """List Domain 2 `VideoSession` rows with associated `VideoClip` metadata."""
-        with session_scope(self.session_factory) as session:
-            sessions = session.scalars(
-                select(VideoSession)
-                .where(VideoSession.not_deleted())
-                .order_by(VideoSession.session_id.desc())
-            ).all()
+        with self.ctx.db_scope() as session:
+            repo = AnalyticsRepository(session)
+            sessions = repo.list_active_video_sessions()
+            sess_ids = [int(vs.session_id) for vs in sessions]
             clips_by_sess: dict[int, list[VideoClip]] = {}
-            for clip in session.scalars(
-                select(VideoClip).order_by(VideoClip.clip_id.asc())
-            ).all():
-                clips_by_sess.setdefault(int(clip.session_id), []).append(clip)
+            if sess_ids:
+                for clip in repo.list_clips_by_session_ids(sess_ids):
+                    clips_by_sess.setdefault(int(clip.session_id), []).append(clip)
 
             return [
                 {
@@ -219,11 +207,11 @@ class VideoSessionServiceMixin:
             raise ValueError("session_code is required.")
         if not source_dir and clip_path:
             source_dir = Path(clip_path).parent.as_posix()
-        self._resolve_repo_rel_path(source_dir or "data/raw")
+        self.ctx.resolve_repo_rel_path(source_dir or "data/raw")
 
         clip_meta: dict[str, Any] | None = None
         if clip_path:
-            abs_clip = self._resolve_repo_rel_path(clip_path)
+            abs_clip = self.ctx.resolve_repo_rel_path(clip_path)
             clip_meta = probe_video_clip(abs_clip)
 
         start_raw = payload.get("start_time")
@@ -235,9 +223,9 @@ class VideoSessionServiceMixin:
         if start_dt.tzinfo is None:
             start_dt = start_dt.replace(tzinfo=timezone.utc)
 
-        with session_scope(self.session_factory) as session:
+        with self.ctx.db_scope() as session:
             repo = AnalyticsRepository(session)
-            cam = repo.get_active_camera(self.orchestrator.camera_id)
+            cam = repo.get_active_camera(self.ctx.orchestrator.camera_id)
             vs = repo.register_video_session(
                 session_code=session_code,
                 source_dir=source_dir,
@@ -279,3 +267,6 @@ class VideoSessionServiceMixin:
                 "time_block": vs.time_block,
                 "clip_meta": clip_meta,
             }
+
+
+VideoSessionServiceMixin = VideoSessionService

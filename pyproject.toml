@@ -9,21 +9,24 @@ description = "Deep Learning-Based Real-Time Vehicle and Human Detection, Tracki
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "ultralytics>=8.1.0,<9.0.0",
     "opencv-python>=4.8.0,<6.0.0",
     "numpy>=1.24.0,<3.0.0",
-    "scipy>=1.11.0,<2.0.0",
-    "motmetrics>=1.4.0,<2.0.0",
     "PyYAML>=6.0,<7.0",
     "SQLAlchemy>=2.0.0,<3.0.0",
     "alembic>=1.13.0,<2.0.0",
     "psycopg2-binary>=2.9.9,<3.0.0",
     "Flask>=3.0.0,<4.0.0",
+    "waitress>=3.0.0,<4.0.0",
     "python-dotenv>=1.0.0,<2.0.0",
     "cryptography>=42.0.0,<51.0.0",
 ]
 
 [project.optional-dependencies]
+ml = [
+    "ultralytics>=8.1.0,<9.0.0",
+    "scipy>=1.11.0,<2.0.0",
+    "motmetrics>=1.4.0,<2.0.0",
+]
 cvat = [
     "cvat-sdk>=2.14.0,<3.0.0",
 ]
@@ -32,10 +35,12 @@ dev = [
     "ruff>=0.4.0,<1.0.0",
 ]
 
+[project.scripts]
+cva = "video_analytics.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "scripts"]
-

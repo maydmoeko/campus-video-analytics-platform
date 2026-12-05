@@ -1,19 +1,23 @@
-"""Training job observability, path-confined curve/log reads, and safe cancellation mixin."""
+"""Training job observability: path-confined curves, log tail, and safe cancellation service."""
 
 from __future__ import annotations
 
 from collections import deque
 import csv
 import os
-import signal
 from pathlib import Path
-from typing import Any
+import signal
+from typing import TYPE_CHECKING, Any
 
 from video_analytics.common.config import ConfigValidationError
 from video_analytics.common.logging import get_logger
 from video_analytics.common.process_lock import is_pid_running as _is_pid_running
-from video_analytics.storage.models import TrainingJob, utcnow
-from video_analytics.storage.session import session_scope
+from video_analytics.dashboard.services.context import ServiceContext
+from video_analytics.storage.models import utcnow
+from video_analytics.storage.repositories import AnalyticsRepository
+
+if TYPE_CHECKING:
+    from video_analytics.dashboard.services.training_service import TrainingService
 
 logger = get_logger("dashboard.services.training_observability")
 
@@ -21,18 +25,21 @@ _MAX_LOG_TAIL_LINES = 400
 _MAX_LOG_TAIL_BYTES = 512 * 1024  # 512 KB bounded read from EOF
 
 
-class TrainingObservabilityMixin:
-    """Path-confined curves/logs, lightweight runtime state, and safe subprocess cancellation."""
+class TrainingObservabilityService:
+    """Typed path-confined curves, log tail, and safe cancellation service (`<= 650 LOC`)."""
 
-    def _resolve_confined_training_file(self, rel_path: str) -> Path:
+    def __init__(self, ctx: ServiceContext) -> None:
+        self.ctx = ctx
+
+    def resolve_confined_training_file(self, rel_path: str) -> Path:
         """Resolve `rel_path` strictly within `<repo_root>/models/training/` (`[REQ-009-05]`)."""
         raw = str(rel_path or "").strip().replace("\\", "/")
         if not raw or raw.startswith("/") or ":" in raw:
             raise ConfigValidationError(
                 f"Training artifact path must be relative inside models/training: {rel_path!r}"
             )
-        allowed_root = (self.repo_root / "models" / "training").resolve()
-        candidate = (self.repo_root / raw).resolve()
+        allowed_root = (self.ctx.repo_root / "models" / "training").resolve()
+        candidate = (self.ctx.repo_root / raw).resolve()
         try:
             candidate.relative_to(allowed_root)
         except ValueError as exc:
@@ -41,22 +48,17 @@ class TrainingObservabilityMixin:
             ) from exc
         return candidate
 
-    def get_training_state(self) -> dict[str, Any]:
-        """Return thread-safe snapshot of in-memory training status with zero DB queries."""
-        with self._state_lock:
-            return dict(self._training_state)
-
     def get_training_curves(self, job_id: int) -> dict[str, Any]:
         """Parse Ultralytics `results.csv` into loss & mAP epoch curves for `job_id`."""
-        with session_scope(self.session_factory) as session:
-            job = session.get(TrainingJob, int(job_id))
+        with self.ctx.db_scope() as session:
+            job = AnalyticsRepository(session).get_training_job(int(job_id))
             if job is None:
                 raise ValueError(f"TrainingJob job_id={job_id} not found.")
             status = job.status
             run_dir = job.run_dir
             csv_rel = job.results_csv_path or f"{run_dir}/results.csv"
 
-        csv_path = self._resolve_confined_training_file(csv_rel)
+        csv_path = self.resolve_confined_training_file(csv_rel)
         epochs_list: list[int] = []
         box_loss_list: list[float] = []
         cls_loss_list: list[float] = []
@@ -114,8 +116,8 @@ class TrainingObservabilityMixin:
     def get_training_log(self, job_id: int, *, tail: int = 200) -> dict[str, Any]:
         """Return bounded trailing lines (`<= 400`) from `models/training/job_<id>/train.log`."""
         bounded_tail = max(1, min(int(tail), _MAX_LOG_TAIL_LINES))
-        with session_scope(self.session_factory) as session:
-            job = session.get(TrainingJob, int(job_id))
+        with self.ctx.db_scope() as session:
+            job = AnalyticsRepository(session).get_training_job(int(job_id))
             if job is None:
                 raise ValueError(f"TrainingJob job_id={job_id} not found.")
             status = job.status
@@ -123,7 +125,7 @@ class TrainingObservabilityMixin:
             err_msg = job.error_message
 
         log_rel = f"{run_dir}/train.log"
-        log_path = self._resolve_confined_training_file(log_rel)
+        log_path = self.resolve_confined_training_file(log_rel)
         exists = log_path.is_file()
         lines: list[str] = []
         if exists:
@@ -131,7 +133,7 @@ class TrainingObservabilityMixin:
             with log_path.open("rb") as fh:
                 if size > _MAX_LOG_TAIL_BYTES:
                     fh.seek(size - _MAX_LOG_TAIL_BYTES)
-                    fh.readline()  # discard partial leading line
+                    fh.readline()
                 raw_text = fh.read().decode("utf-8", errors="replace")
             ring: deque[str] = deque(raw_text.splitlines(), maxlen=bounded_tail)
             lines = list(ring)
@@ -147,11 +149,11 @@ class TrainingObservabilityMixin:
             "error_message": err_msg,
         }
 
-    def cancel_training_job(self, job_id: int) -> dict[str, Any]:
+    def cancel_job(self, training: TrainingService, job_id: int) -> dict[str, Any]:
         """Terminate an active running training job cleanly and release the GPU mutex."""
         target_id = int(job_id)
-        with session_scope(self.session_factory) as session:
-            job = session.get(TrainingJob, target_id)
+        with self.ctx.db_scope() as session:
+            job = AnalyticsRepository(session).get_training_job(target_id)
             if job is None:
                 raise ValueError(f"TrainingJob job_id={target_id} not found.")
             if job.status != "running":
@@ -160,8 +162,8 @@ class TrainingObservabilityMixin:
                 )
             job_pid = job.pid
 
-        self._cancelled_job_ids.add(target_id)
-        proc = self._training_proc
+        training._cancelled_job_ids.add(target_id)
+        proc = training._training_proc
         terminated = False
         if proc is not None and proc.poll() is None:
             try:
@@ -182,29 +184,25 @@ class TrainingObservabilityMixin:
                 pass
 
         now = utcnow()
-        with session_scope(self.session_factory) as session:
-            job = session.get(TrainingJob, target_id)
-            if job is not None and job.status == "running":
-                job.status = "cancelled"
-                job.error_message = "Cancelled by Admin."
-                job.finished_at = now
+        with self.ctx.db_scope() as session:
+            AnalyticsRepository(session).cancel_running_training_job(target_id)
 
-        self._training_proc = None
-        if self.training_lock.locked():
+        training._training_proc = None
+        if self.ctx.training_lock.locked():
             try:
-                self.training_lock.release()
+                self.ctx.training_lock.release()
             except RuntimeError:
                 pass
 
-        with self._state_lock:
-            self._training_state = {
-                **self._training_state,
+        with self.ctx.state_lock:
+            training._training_state = {
+                **training._training_state,
                 "status": "cancelled",
                 "job_id": target_id,
                 "updated_at": now.isoformat(),
                 "error": "Cancelled by Admin.",
             }
-            state_copy = dict(self._training_state)
+            state_copy = dict(training._training_state)
 
         logger.info(
             "Cancelled training job_id=%d (pid=%s, terminated=%s)",
@@ -218,3 +216,6 @@ class TrainingObservabilityMixin:
             "terminated": terminated,
             "training_state": state_copy,
         }
+
+
+TrainingObservabilityMixin = TrainingObservabilityService

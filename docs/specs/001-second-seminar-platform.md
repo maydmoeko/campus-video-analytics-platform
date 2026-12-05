@@ -4,8 +4,8 @@
 - **Title:** `Second Seminar Recorded-Video Detection, ByteTrack Tracking, Virtual Line Counting & Flask Web Dashboard`
 - **Author:** `HTA` (Ma May D Moe Ko, `M.C.Sc-BIS_52`)
 - **Date:** `2026-11-10`
-- **Task Cost Class ([docs/standards/quota-efficiency.md](file:///D:/hta/M.C.Sc_Repo/trellis/docs/standards/quota-efficiency.md)):** `Class L: Full Spec` (Decomposed into 4 Class M Implementation Phases)
-- **AI Boundary Tier ([docs/standards/ai-boundary.md](file:///D:/hta/M.C.Sc_Repo/trellis/docs/standards/ai-boundary.md)):** `Tier 2: Human Approval Required`
+- **Task Cost Class (`trellis_budget` / `quota-efficiency`):** `Class L: Full Spec` (Decomposed into 4 Class M Implementation Phases)
+- **AI Boundary Tier (`ai-boundary`):** `Tier 2: Human Approval Required`
 - **Status:** `READY FOR APPROVAL`
 
 > [!IMPORTANT]
@@ -23,7 +23,7 @@
 - **Goals (Second Seminar Scope):**
   1. **Phase 1 (Dataset Frame Extraction & Split CLI):** Extract frames from `data/raw/video_records/<session>/*.mp4` at a configurable sampling FPS (`2`–`5` FPS) into `data/interim/frames/<session>/` with provenance filenames (`gateA_<YYYYMMDD>_<clip>_f<frame:06d>.jpg`), generate leakage-free `splits/{train,val,test}.txt` using relative paths, and keep all binary files (`*.mp4`, `*.jpg`, `*.pt`) on the filesystem (`DATA_DIR` / project root) rather than in the database.
   2. **Phase 2 (Model Training & `E1`–`E3` Evaluation Scripts):** Implement `scripts/train.py` and `scripts/evaluate.py` to run `YOLOv8n`, `YOLOv8s`, and `YOLOv8m` in `FP32` (`half=False` on GTX 1080) and record Precision, Recall, F1, `mAP@0.5`, `mAP@0.5:0.95`, `MOTA`, `IDF1`, `ID Switch Rate`, `Counting Accuracy`, and `FPS`.
-  3. **Phase 3 (Core Detection, ByteTrack & Virtual Line Counting Pipeline + 4-Domain 3NF Storage):** Implement `common/`, `capture/`, `detection/`, `tracking/`, `counting/` (centroid side-change rule, each track ID counted at most once per direction `IN`/`OUT`), `storage/` (4-domain normalized SQLAlchemy models + Alembic migration compatibility from [campus-video-analytics-schema.md](file:///d:/hta/M.C.Sc_Repo/Research%20Repo/campus-video-analytics-learning-log/milestones/00-onprogress-documents/campus-video-analytics-schema.md)), and `pipeline/orchestrator.py`.
+  3. **Phase 3 (Core Detection, ByteTrack & Virtual Line Counting Pipeline + 4-Domain 3NF Storage):** Implement `common/`, `capture/`, `detection/`, `tracking/`, `counting/` (centroid side-change rule, each track ID counted at most once per direction `IN`/`OUT`), `storage/` (4-domain normalized SQLAlchemy models + Alembic migration compatibility from `[schema_full_erd.sql](../schema_full_erd.sql)`), and `pipeline/orchestrator.py`.
   4. **Phase 4 (Flask Web Dashboard with MJPEG Stream, Live Counters, Chart.js Reports & RBAC):** Implement `dashboard/` using **Flask** (background worker thread + MJPEG `/video_feed` + REST endpoints + `HTML5/Bootstrap 5/Jinja2/Chart.js`), supporting 3 RBAC roles (`Admin`, `Operator`, `Viewer`), Dark-Mode SOC UI, bounding boxes + track IDs + virtual counting line overlay, real-time counter cards, historical Chart.js reports + CSV export, and background training/configuration controls.
 - **Non-Goals (Deferred to Third Seminar):**
   - Live hardware deployment on the physical Raspberry Pi 3 edge relay over campus LAN (`Experiment E4` live RTSP vs. relayed comparison is scheduled for the Third Seminar / Final Defense, though `capture/` keeps the stream URL interface ready).
@@ -65,7 +65,7 @@
 
 ---
 
-### 3. Security, Privacy & AI-Boundary Check ([ai-boundary.md](file:///D:/hta/M.C.Sc_Repo/trellis/docs/standards/ai-boundary.md))
+### 3. Security, Privacy & AI-Boundary Check (`ai-boundary`)
 
 - [x] **No Tier 3 Violations:** No production secrets, unredacted customer PII/PAN data, production DB mutations, or test weakening delegated to AI. Passwords for seeded local roles use salted password hashes (`werkzeug.security`), and session secret keys + DB credentials are read from environment variables (`.env`).
 - **Tier 2 Human Review Areas Touched:**
@@ -76,7 +76,7 @@
 
 ---
 
-### 4. Traceability & Test Plan ([testing-standard.md](file:///D:/hta/M.C.Sc_Repo/trellis/docs/standards/testing-standard.md))
+### 4. Traceability & Test Plan (`testing-standard`)
 
 | Requirement ID | Test Level | Target Test File & Test Name |
 | :--- | :--- | :--- |
@@ -126,7 +126,7 @@ flowchart TB
     ORCH --> FS
 ```
 
-- **4-Domain Relational Architecture ([campus-video-analytics-schema.md](file:///d:/hta/M.C.Sc_Repo/Research%20Repo/campus-video-analytics-learning-log/milestones/00-onprogress-documents/campus-video-analytics-schema.md)):**
+- **4-Domain Relational Architecture (`[schema_full_erd.sql](../schema_full_erd.sql)`):**
   - **Domain 0 (`roles`, `users`):** Manages RBAC (`Admin`, `Operator`, `Viewer`) and user foreign keys (`datasets.created_by`, `evaluation_runs.executed_by`).
   - **Domain 1 (`edge_devices`, `cameras`, `object_classes`, `model_versions`, `counting_lines`, `tracks`, `detection_events`):** Core operational pipeline tables in 3NF.
   - **Domain 2 (`datasets`, `annotators`, `annotations`, `dataset_splits`):** Ground-truth annotations and split manifests with relative file paths.
@@ -146,7 +146,7 @@ flowchart TB
 
 ---
 
-### 7. Performance SLA & Complexity Constraints ([performance-sla.md](file:///D:/hta/M.C.Sc_Repo/trellis/docs/standards/performance-sla.md))
+### 7. Performance SLA & Complexity Constraints (`performance-sla`)
 
 - **Real-Time Pipeline Throughput (Slide 13, 25, 31):**
   - **End-to-End FPS (`decode -> detect -> track -> count -> store`):** $\ge 20\text{ FPS}$ on NVIDIA GeForce GTX 1080 (8 GB, `FP32`).

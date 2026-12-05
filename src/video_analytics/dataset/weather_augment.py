@@ -16,6 +16,8 @@ from typing import Any, Sequence
 import cv2
 import numpy as np
 
+from video_analytics.common.paths import resolve_dataset_roots
+
 SUPPORTED_WEATHER_CONDITIONS = ("night", "fog", "rain")
 
 
@@ -95,8 +97,7 @@ def augment_train_split_all_weather(
 
     Never reads or modifies `val.txt` or `test.txt` so held-out evaluation splits remain leak-free.
     """
-    ds_dir = Path(dataset_dir).resolve()
-    root = Path(repo_root).resolve() if repo_root is not None else ds_dir.parents[2]
+    ds_dir, root = resolve_dataset_roots(dataset_dir, repo_root)
     train_manifest = ds_dir / "splits" / "train.txt"
     images_dir = ds_dir / "images"
     labels_dir = ds_dir / "labels"
@@ -136,7 +137,7 @@ def augment_train_split_all_weather(
             aug_stem = f"{img_path.stem}_syn_{cond}"
             aug_img_path = images_dir / f"{aug_stem}.jpg"
             aug_lbl_path = labels_dir / f"{aug_stem}.txt"
-            aug_rel = aug_img_path.resolve().relative_to(root).as_posix()
+            aug_rel = aug_img_path.relative_to(root).as_posix()
 
             aug_frame = _TRANSFORMS[cond](frame, rng)
             cv2.imwrite(str(aug_img_path), aug_frame)

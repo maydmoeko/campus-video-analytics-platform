@@ -15,6 +15,7 @@ from video_analytics.common.config import (
     ModelConfig,
     load_model_config,
 )
+from video_analytics.common.paths import get_repo_root
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,7 @@ class YOLODetector:
             raise ConfigValidationError(
                 "GTX 1080 Pascal GP104 requires FP32 inference (half=False)."
             )
-        self._repo_root = repo_root or Path(__file__).resolve().parents[3]
+        self._repo_root = repo_root or get_repo_root()
         self._model = None
         self._num_model_classes: int | None = None
 
@@ -74,7 +75,13 @@ class YOLODetector:
     def _ensure_loaded(self) -> None:
         if self._model is not None:
             return
-        from ultralytics import YOLO
+        try:
+            from ultralytics import YOLO
+        except ModuleNotFoundError as exc:
+            raise ModuleNotFoundError(
+                "Optional ML extra 'ultralytics' is not installed. "
+                "Install GPU/ML extras via `make install-ml` or `pip install -e '.[ml]'`."
+            ) from exc
 
         weights_file = self._repo_root / self.config.weights_path
         target_weights = str(weights_file) if weights_file.is_file() else f"{self.config.scale}.pt"

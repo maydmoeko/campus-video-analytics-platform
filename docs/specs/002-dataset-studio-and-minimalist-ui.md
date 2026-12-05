@@ -4,8 +4,8 @@
 - **Title:** `Roboflow YOLOv8 Export Remapper, 6-Point Dataset Health Profiler, and Bright-White Minimalist Sidebar UI Redesign`
 - **Author:** `HTA` (Ma May D Moe Ko, `M.C.Sc-BIS_52`)
 - **Date:** `2026-11-12`
-- **Task Cost Class ([docs/standards/quota-efficiency.md](file:///D:/hta/M.C.Sc_Repo/trellis/docs/standards/quota-efficiency.md)):** `Class L: Full Spec` (Cross-module Dataset Curation + Full Dashboard App-Shell & Palette Redesign)
-- **AI Boundary Tier ([docs/standards/ai-boundary.md](file:///D:/hta/M.C.Sc_Repo/trellis/docs/standards/ai-boundary.md)):** `Tier 2: Human Approval Required`
+- **Task Cost Class (`trellis_budget` / `quota-efficiency`):** `Class L: Full Spec` (Cross-module Dataset Curation + Full Dashboard App-Shell & Palette Redesign)
+- **AI Boundary Tier (`ai-boundary`):** `Tier 2: Human Approval Required`
 - **Status:** `DRAFT — READY FOR HTA APPROVAL`
 
 > [!IMPORTANT]
@@ -57,7 +57,7 @@
 
 ---
 
-### 3. Security, Privacy & AI-Boundary Check ([ai-boundary.md](file:///D:/hta/M.C.Sc_Repo/trellis/docs/standards/ai-boundary.md))
+### 3. Security, Privacy & AI-Boundary Check (`ai-boundary`)
 
 - [x] **No Tier 3 Violations:** Zero cloud API keys, zero `.env` or `note.txt` reads, zero weakening of existing `41` tests, and path-traversal guards enforcing that ingested/profiled paths stay inside the target directory.
 - **Tier 2 Human Review Areas Touched:**
@@ -67,7 +67,7 @@
 
 ---
 
-### 4. Traceability & Test Plan ([testing-standard.md](file:///D:/hta/M.C.Sc_Repo/trellis/docs/standards/testing-standard.md))
+### 4. Traceability & Test Plan (`testing-standard`)
 
 | Requirement ID | Test Level | Target Test File & Test Name |
 | :--- | :--- | :--- |
@@ -97,7 +97,7 @@
 
 ---
 
-### 7. Performance SLA & Complexity Constraints ([performance-sla.md](file:///D:/hta/M.C.Sc_Repo/trellis/docs/standards/performance-sla.md))
+### 7. Performance SLA & Complexity Constraints (`performance-sla`)
 
 - **CLI Profiling Workload ($N = 3{,}000 \rightarrow 10{,}000$ images, $\sim 30{,}000$ boxes):**
   - **SLA Target:** `p95 < 3.0 s` for `3,000` labels + `uint64` `dHash` cross-split check; Peak Heap `< 128 MB`.

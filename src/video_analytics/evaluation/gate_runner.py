@@ -28,7 +28,6 @@ from typing import Any
 
 import cv2
 import numpy as np
-from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from video_analytics.capture.video_source import OpenCVVideoSource
@@ -59,15 +58,7 @@ from video_analytics.evaluation import (
     compute_mota,
 )
 from video_analytics.pipeline.orchestrator import counting_line_row_to_spec
-from video_analytics.storage.models import (
-    CountValidation,
-    Dataset,
-    EvaluationMetricByClass,
-    EvaluationRun,
-    HardwareConfig,
-    ModelVersion,
-)
-from video_analytics.storage.repository import AnalyticsRepository
+from video_analytics.storage.repositories import AnalyticsRepository
 from video_analytics.storage.session import session_scope
 from video_analytics.tracking.bytetrack_wrapper import ByteTrackerWrapper
 
@@ -932,20 +923,7 @@ class GateEvaluationRunner:
 
             ds_id: int | None = None
             if (self.repo_root / rel_yaml).is_file():
-                ds = session.scalar(
-                    select(Dataset).where(
-                        Dataset.data_yaml_path == rel_yaml,
-                        Dataset.not_deleted(),
-                    )
-                )
-                if ds is None:
-                    ds = Dataset(
-                        name="campus6",
-                        version="v1.0",
-                        data_yaml_path=rel_yaml,
-                    )
-                    session.add(ds)
-                    session.flush()
+                ds = repo.get_or_create_dataset_by_yaml(rel_yaml)
                 ds_id = int(ds.dataset_id)
 
             raw_split = gate_t2.get("evaluated_split")
@@ -959,7 +937,7 @@ class GateEvaluationRunner:
                 for k in ("ap_small", "ap_medium", "ap_large")
                 if gate_t2["overall"].get(k) is not None
             }
-            ev_run = EvaluationRun(
+            ev_run = repo.record_evaluation_run(
                 experiment_code="E3" if norm_clip else "E1",
                 dataset_id=ds_id,
                 split_name=persist_split,
@@ -989,48 +967,24 @@ class GateEvaluationRunner:
                     "matrix": gate_t2.get("confusion_matrix", []),
                 },
             )
-            session.add(ev_run)
-            session.flush()
             eval_run_id = int(ev_run.run_id)
-
-            for cm in per_class_rows:
-                session.add(
-                    EvaluationMetricByClass(
-                        run_id=eval_run_id,
-                        class_id=int(cm["class_id"]),
-                        precision=cm["precision"],
-                        recall=cm["recall"],
-                        f1_score=cm["f1_score"],
-                        map_50=cm["map_50"],
-                        map_50_95=cm["map_50_95"],
-                    )
-                )
-
-            for cc in count_rows:
-                session.add(
-                    CountValidation(
-                        run_id=eval_run_id,
-                        class_id=cc["class_id"],
-                        direction=cc["direction"],
-                        manual_ground_truth_count=cc["manual_ground_truth_count"],
-                        system_output_count=cc["system_output_count"],
-                    )
-                )
-
-            det_model = session.get(ModelVersion, int(detector_model_id))
-            if det_model is not None:
-                cfg = dict(det_model.config or {})
-                cfg["half"] = False
-                cfg["gate_certified"] = overall_passed
-                cfg["last_gate_eval"] = {
-                    "run_id": eval_run_id,
-                    "overall_passed": overall_passed,
-                    "map_50": gate_t2["overall"]["map_50"],
-                    "mota": gate_t3["mota"],
-                    "idf1": gate_t3["idf1"],
-                    "counting_accuracy_pct": gate_t4["counting_accuracy_pct"],
-                }
-                det_model.config = cfg
+            repo.add_evaluation_class_metrics(eval_run_id, per_class_rows)
+            repo.add_count_validations(eval_run_id, count_rows)
+            repo.update_model_config(
+                int(detector_model_id),
+                {
+                    "half": False,
+                    "gate_certified": overall_passed,
+                    "last_gate_eval": {
+                        "run_id": eval_run_id,
+                        "overall_passed": overall_passed,
+                        "map_50": gate_t2["overall"]["map_50"],
+                        "mota": gate_t3["mota"],
+                        "idf1": gate_t3["idf1"],
+                        "counting_accuracy_pct": gate_t4["counting_accuracy_pct"],
+                    },
+                },
+            )
 
         gate_t4["evaluation_run_id"] = eval_run_id
         return {

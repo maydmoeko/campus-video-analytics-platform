@@ -20,16 +20,10 @@ def sanitize_clip_ref_for_export(clip_ref: str | None) -> str:
     cleaned = _IPV4_RE.sub("cam_host", cleaned)
     return cleaned
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from video_analytics.storage.models import (
-    CountValidation,
-    Dataset,
-    EvaluationRun,
-    HardwareConfig,
-    ModelVersion,
-)
+from video_analytics.storage.models import CountValidation
+from video_analytics.storage.repositories import AnalyticsRepository
 
 CSV_FIELDNAMES: tuple[str, ...] = (
     "run_id",
@@ -84,66 +78,15 @@ def summarize_experiment_runs(
     limit: int = 100,
 ) -> list[dict[str, Any]]:
     """Query Domain 3 EvaluationRuns with batch-hydrated ModelVersion, Dataset, HardwareConfig, and Counts."""
-    stmt = select(EvaluationRun)
-    if experiment_code is not None:
-        stmt = stmt.where(EvaluationRun.experiment_code == experiment_code)
-    if dataset_id is not None:
-        stmt = stmt.where(EvaluationRun.dataset_id == dataset_id)
-    stmt = stmt.order_by(
-        EvaluationRun.experiment_code.asc(),
-        EvaluationRun.run_at.desc(),
-        EvaluationRun.run_id.desc(),
-    ).limit(limit)
-
-    runs = list(session.scalars(stmt).all())
+    runs, models, datasets, configs, counts_by_run = AnalyticsRepository(
+        session
+    ).load_experiment_summary_bundle(
+        experiment_code=experiment_code,
+        dataset_id=dataset_id,
+        limit=limit,
+    )
     if not runs:
         return []
-
-    model_ids = {
-        mid
-        for r in runs
-        for mid in (r.detector_model_id, r.tracker_model_id)
-        if mid is not None
-    }
-    ds_ids = {r.dataset_id for r in runs if r.dataset_id is not None}
-    cfg_ids = {r.config_id for r in runs if r.config_id is not None}
-    run_ids = [int(r.run_id) for r in runs]
-
-    models = (
-        {
-            int(m.model_id): m
-            for m in session.scalars(
-                select(ModelVersion).where(ModelVersion.model_id.in_(model_ids))
-            ).all()
-        }
-        if model_ids
-        else {}
-    )
-    datasets = (
-        {
-            int(d.dataset_id): d
-            for d in session.scalars(
-                select(Dataset).where(Dataset.dataset_id.in_(ds_ids))
-            ).all()
-        }
-        if ds_ids
-        else {}
-    )
-    configs = (
-        {
-            int(c.config_id): c
-            for c in session.scalars(
-                select(HardwareConfig).where(HardwareConfig.config_id.in_(cfg_ids))
-            ).all()
-        }
-        if cfg_ids
-        else {}
-    )
-    counts_by_run: dict[int, list[CountValidation]] = defaultdict(list)
-    for cv_row in session.scalars(
-        select(CountValidation).where(CountValidation.run_id.in_(run_ids))
-    ).all():
-        counts_by_run[int(cv_row.run_id)].append(cv_row)
 
     out: list[dict[str, Any]] = []
     for r in runs:

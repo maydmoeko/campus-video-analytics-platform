@@ -1,0 +1,140 @@
+{% extends "layout/base.html" %}
+{% from "layout/_icons.html" import icon %}
+{% block title %}Model Registry · UCSY Campus Video Analytics{% endblock %}
+
+{% block content %}
+{% set routing = routing_ctx.routing %}
+{% set live_models = models | selectattr('is_active_live') | list %}
+{% set eval_models = models | selectattr('is_eval_candidate') | list %}
+<div class="cva-page-header align-items-center">
+  <div class="d-flex align-items-center gap-2">
+    <span class="cva-pastel-icon cva-icon-lavender">{{ icon('layers', 18) }}</span>
+    <h1 class="cva-page-title m-0">Model Registry</h1>
+  </div>
+  <div class="d-flex flex-wrap gap-2">
+    <a href="{{ url_for('views.training_view') }}" class="cva-btn-ghost">{{ icon('cpu', 15) }} <span>Training</span></a>
+    <a href="{{ url_for('views.models_evaluation_view') }}" class="cva-btn-ghost">{{ icon('shield', 15) }} <span>Evaluation</span></a>
+    <a href="{{ url_for('views.settings_view') }}" class="cva-btn-charcoal">{{ icon('sliders', 15) }} <span>Routing</span></a>
+  </div>
+</div>
+
+<div id="registryRoutingStrip" class="cva-slot-strip mb-4">
+  <div class="cva-slot-tile">
+    <span class="cva-field-label m-0">Pre-Annotation Slot</span>
+    <div class="fw-semibold small mt-1"><code>{{ routing.pre_annotation_model }}</code></div>
+  </div>
+  <div class="cva-slot-tile">
+    <span class="cva-field-label m-0">Training Base Scale</span>
+    <div class="fw-semibold small mt-1"><code>{{ routing.training_base_scale }}</code></div>
+  </div>
+  <div class="cva-slot-tile">
+    <span class="cva-field-label m-0">Evaluation Candidate</span>
+    <div id="slotEvalLabel" class="fw-semibold small mt-1">
+      {% if eval_models %}
+        #{{ eval_models[0].model_id }} · {{ eval_models[0].name }} <span class="cva-muted">({{ eval_models[0].version }})</span>
+      {% else %}
+        <span class="cva-muted">Unassigned</span>
+      {% endif %}
+    </div>
+  </div>
+  <div class="cva-slot-tile">
+    <span class="cva-field-label m-0">Active Live Detector</span>
+    <div id="slotLiveLabel" class="fw-semibold small mt-1">
+      {% if live_models %}
+        #{{ live_models[0].model_id }} · {{ live_models[0].name }} <span class="cva-muted">({{ live_models[0].version }})</span>
+      {% else %}
+        <span class="cva-muted">Default</span>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<div class="cva-card">
+  <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <span class="d-inline-flex align-items-center gap-2">{{ icon('layers', 15) }} <span>Checkpoints &amp; Provenance</span></span>
+    <div class="d-flex flex-wrap align-items-center gap-2">
+      <div class="d-inline-flex gap-1">
+        <button type="button" class="cva-source-pill active js-registry-filter" data-registry-kind="all">All</button>
+        <button type="button" class="cva-source-pill js-registry-filter" data-registry-kind="detector">Detectors</button>
+        <button type="button" class="cva-source-pill js-registry-filter" data-registry-kind="tracker">Trackers</button>
+      </div>
+      <input id="registrySearchInput" type="search" class="form-control form-control-sm" style="width:190px;"
+        placeholder="Filter models..." aria-label="Filter models by name, version, or path">
+      <span id="registryCountBadge" class="cva-soft-badge cva-icon-sky">{{ models|length }}</span>
+    </div>
+  </div>
+  <div id="registryActionFeedback" class="small px-3 pt-2 d-none"></div>
+  <div class="table-responsive px-3 py-2">
+    <table class="table table-sm align-middle mb-0">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Model</th>
+          <th>Kind</th>
+          <th>Status</th>
+          <th>Disk Integrity</th>
+          <th>Provenance</th>
+          <th class="text-end">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="registryTableBody">
+        {% for m in models %}
+        <tr data-model-kind="{{ m.kind }}"
+          data-model-search="{{ (m.name ~ ' ' ~ m.version ~ ' ' ~ (m.weights_path or ''))|lower }}">
+          <td>#{{ m.model_id }}</td>
+          <td class="fw-semibold">
+            {{ m.name }} <span class="cva-muted small">({{ m.version }})</span>
+            <div class="small cva-muted fw-normal">{{ m.weights_path or "built-in tracker" }}</div>
+          </td>
+          <td><span class="cva-soft-badge cva-icon-sky">{{ m.kind }}</span></td>
+          <td>
+            {% if m.is_active_live %}
+              <span class="cva-soft-badge cva-icon-mint">ACTIVE LIVE</span>
+            {% elif m.gate_certified %}
+              <span class="cva-soft-badge cva-icon-mint">CERTIFIED</span>
+            {% else %}
+              <span class="cva-soft-badge cva-icon-lavender">{{ m.status|upper }}</span>
+            {% endif %}
+            {% if m.is_eval_candidate %}
+              <span class="cva-soft-badge cva-icon-sky ms-1">EVAL SLOT</span>
+            {% endif %}
+          </td>
+          <td class="small">
+            {% if m.kind == 'tracker' %}
+              <span class="cva-muted">Built-in</span>
+            {% elif m.weights_exists %}
+              <span class="cva-soft-badge cva-icon-mint">On disk · {{ "%.2f"|format(m.weights_size_mb) }} MB</span>
+            {% else %}
+              <span class="cva-soft-badge cva-icon-peach">Missing file</span>
+            {% endif %}
+          </td>
+          <td class="cva-muted small">
+            job={{ m.training_job_id or "—" }} · ds={{ m.dataset_id or "—" }}
+            <div><code class="small">{{ (m.weights_sha256 or "—")[:12] }}</code></div>
+          </td>
+          <td class="text-end">
+            {% if m.kind == 'detector' %}
+            <div class="d-inline-flex gap-1">
+              <button type="button" class="cva-action-pill js-set-eval-model" data-model-id="{{ m.model_id }}"
+                {% if m.is_eval_candidate %}disabled{% endif %}>
+                <span>{{ "In Eval" if m.is_eval_candidate else "Set Eval" }}</span>
+              </button>
+              <button type="button" class="cva-action-pill js-promote-live-model" data-model-id="{{ m.model_id }}"
+                data-certified="{{ 'true' if m.gate_certified else 'false' }}"
+                {% if m.is_active_live %}disabled{% endif %}>
+                <span>{{ "Live" if m.is_active_live else "Promote Live" }}</span>
+              </button>
+            </div>
+            {% else %}
+            <span class="cva-muted small">—</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="text-center cva-muted py-3">No registered model versions yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

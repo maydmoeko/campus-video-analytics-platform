@@ -14,6 +14,7 @@ dist/
 runs/
 models/training/
 data/annotations/
+data/runtime/
 data/raw/
 data/interim/
 data/datasets/**/images/*
@@ -33,4 +34,7 @@ data/datasets/**/profile_report.json
 *.sqlite3
 note.txt
 LOCAL_RUN_NOTE.md
+
+
+AGENTS.md
 

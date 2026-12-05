@@ -1,10 +1,7 @@
-"""Unified DashboardRuntime facade composing domain service mixins cleanly."""
+"""Backward-compatible `DashboardRuntime` facade delegating to composed `ServiceContainer` (`[REQ-010-03]`)."""
 
 from __future__ import annotations
 
-import subprocess
-import sys
-import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -13,149 +10,170 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from video_analytics.capture.video_source import FramePacket
-from video_analytics.common.config import (
-    LifecycleConfig,
-    load_lifecycle_config,
-    load_tracker_config,
-)
-from video_analytics.dashboard.services.admin_service import AdminOpsServiceMixin
-from video_analytics.dashboard.services.cvat_service import CvatAnnotationServiceMixin
-from video_analytics.dashboard.services.dataset_service import DatasetVaultServiceMixin
-from video_analytics.dashboard.services.evaluation_service import EvaluationServiceMixin
-from video_analytics.dashboard.services.monitor_service import MonitorAnalyticsServiceMixin
-from video_analytics.dashboard.services.pipeline_service import PipelineServiceMixin
-from video_analytics.dashboard.services.routing_service import ModelRoutingServiceMixin
-from video_analytics.dashboard.services.session_service import VideoSessionServiceMixin
-from video_analytics.dashboard.services.training_observability import (
-    TrainingObservabilityMixin,
-)
-from video_analytics.dashboard.services.training_service import TrainingServiceMixin
-from video_analytics.dataset.annotator import AnnotationStudioService
-from video_analytics.dataset.vault import DataVaultService
-from video_analytics.detection.photometric import PhotometricPreconditioner
+from video_analytics.dashboard.services.container import ServiceContainer
 from video_analytics.detection.yolo_detector import DetectorProtocol
-from video_analytics.pipeline.orchestrator import PipelineOrchestrator
-from video_analytics.storage.models import utcnow
-from video_analytics.tracking.bytetrack_wrapper import ByteTrackerWrapper
+
+_SERVICE_ATTR_ORDER = (
+    "pipeline",
+    "monitor",
+    "training",
+    "routing",
+    "evaluation",
+    "sessions",
+    "datasets",
+    "cvat",
+    "admin",
+)
 
 
-class DashboardRuntime(
-    PipelineServiceMixin,
-    MonitorAnalyticsServiceMixin,
-    TrainingObservabilityMixin,
-    TrainingServiceMixin,
-    ModelRoutingServiceMixin,
-    EvaluationServiceMixin,
-    VideoSessionServiceMixin,
-    DatasetVaultServiceMixin,
-    CvatAnnotationServiceMixin,
-    AdminOpsServiceMixin,
-):
-    """Thread-safe service layer shared between Flask HTTP handlers and background workers."""
+class DashboardRuntime:
+    """Thin compatibility facade wrapping `ServiceContainer` (zero 10-way mixin MRO)."""
 
     def __init__(
         self,
         *,
-        engine: Engine,
-        session_factory: sessionmaker[Session],
-        database_url: str,
-        repo_root: Path,
+        engine: Engine | None = None,
+        session_factory: sessionmaker[Session] | None = None,
+        database_url: str = "",
+        repo_root: Path | None = None,
         detector_override: DetectorProtocol | None = None,
         pre_annotator_override: DetectorProtocol | None = None,
         capture_source_factory: Callable[[str], Iterable[FramePacket]] | None = None,
         allow_loopback_http: bool = False,
         max_upload_bytes: int = 512 * 1024 * 1024,
+        container: ServiceContainer | None = None,
     ) -> None:
-        self.engine = engine
-        self.session_factory = session_factory
-        self.database_url = database_url
-        self.repo_root = repo_root
-        self._detector_override = detector_override
-        self._pre_annotator_override = pre_annotator_override
-        self._capture_source_factory = capture_source_factory
-        self.allow_loopback_http = bool(allow_loopback_http)
-        self.max_upload_bytes = int(max_upload_bytes)
+        if container is not None:
+            self.container = container
+        else:
+            if engine is None or session_factory is None or repo_root is None:
+                raise ValueError(
+                    "Provide either `container` or `(engine, session_factory, repo_root)`."
+                )
+            self.container = ServiceContainer(
+                engine=engine,
+                session_factory=session_factory,
+                database_url=database_url,
+                repo_root=repo_root,
+                detector_override=detector_override,
+                pre_annotator_override=pre_annotator_override,
+                capture_source_factory=capture_source_factory,
+                allow_loopback_http=allow_loopback_http,
+                max_upload_bytes=max_upload_bytes,
+                owns_engine=False,
+            )
 
-        scripts_dir = str(self.repo_root / "scripts")
-        real_scripts = str(Path(__file__).resolve().parents[4] / "scripts")
-        for sdir in (scripts_dir, real_scripts):
-            if Path(sdir).is_dir() and sdir not in sys.path:
-                sys.path.insert(0, sdir)
+    @property
+    def engine(self) -> Engine:
+        return self.container.ctx.engine
 
-        self.lifecycle_config: LifecycleConfig = load_lifecycle_config(
-            self.repo_root / "configs" / "lifecycle.yaml"
-        )
-        self.annotator = AnnotationStudioService(
-            repo_root=self.repo_root,
-            pre_annotator_override=pre_annotator_override,
-            capture_source_factory=capture_source_factory,
-        )
-        self.vault = DataVaultService(repo_root=self.repo_root)
+    @property
+    def session_factory(self) -> sessionmaker[Session]:
+        return self.container.ctx.session_factory
 
-        cam_id, det_id, trk_id = self._resolve_default_pipeline_entities()
-        if self.lifecycle_config.model_routing.active_live_detector_model_id is not None:
-            det_id = self.lifecycle_config.model_routing.active_live_detector_model_id
+    @property
+    def database_url(self) -> str:
+        return self.container.ctx.database_url
 
-        trk_yaml = self.repo_root / "configs" / "tracking.yaml"
-        base_trk_cfg = load_tracker_config(trk_yaml) if trk_yaml.is_file() else None
-        fps_tracker = ByteTrackerWrapper.from_camera_fps(
-            base_trk_cfg,
-            native_fps=self.lifecycle_config.fps_profile.native_fps,
-            lost_hold_seconds=self.lifecycle_config.fps_profile.lost_hold_seconds,
-        )
-        photometric = PhotometricPreconditioner.from_config(
-            self.lifecycle_config.photometric
-        )
+    @property
+    def repo_root(self) -> Path:
+        return self.container.ctx.repo_root
 
-        self.orchestrator = PipelineOrchestrator(
-            session_factory=self.session_factory,
-            camera_id=cam_id,
-            detector_model_id=det_id,
-            tracker_model_id=trk_id,
-            detector=detector_override,
-            tracker=fps_tracker,
-            photometric=photometric,
-            roi_polygon_norm=self.lifecycle_config.photometric.roi_polygon_normalized,
-            min_box_area_px=self.lifecycle_config.photometric.min_box_area_px,
-            max_aspect_ratio=self.lifecycle_config.photometric.max_aspect_ratio,
-            min_track_frames=self.lifecycle_config.fps_profile.min_track_frames,
-            encode_jpeg=True,
-            repo_root=self.repo_root,
-        )
+    @property
+    def allow_loopback_http(self) -> bool:
+        return self.container.ctx.allow_loopback_http
 
-        # Single-GPU mutex preventing concurrent training jobs on GTX 1080 (SPEC-001 Sec 6)
-        self.training_lock = threading.Lock()
-        self._state_lock = threading.Lock()
-        self._stream_thread: threading.Thread | None = None
-        self._training_thread: threading.Thread | None = None
-        self._training_proc: subprocess.Popen[str] | None = None
-        self._cancelled_job_ids: set[int] = set()
-        self._training_state: dict[str, Any] = {
-            "status": "idle",
-            "job_id": None,
-            "run_dir": None,
-            "scale": None,
-            "epochs": None,
-            "dry_run": None,
-            "updated_at": utcnow().isoformat(),
-            "error": None,
-        }
-        self._standby_cache: dict[tuple[str, str], bytes] = {}
-        self.recover_orphaned_training_jobs()
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.container.ctx.max_upload_bytes
+
+    @property
+    def lifecycle_config(self):
+        return self.container.ctx.lifecycle_config
+
+    @property
+    def annotator(self):
+        return self.container.ctx.annotator
+
+    @property
+    def vault(self):
+        return self.container.ctx.vault
+
+    @property
+    def orchestrator(self):
+        return self.container.ctx.orchestrator
+
+    @property
+    def training_lock(self):
+        return self.container.ctx.training_lock
+
+    @property
+    def _state_lock(self):
+        return self.container.ctx.state_lock
+
+    @property
+    def _detector_override(self) -> DetectorProtocol | None:
+        return self.container.ctx.detector_override
+
+    @_detector_override.setter
+    def _detector_override(self, value: DetectorProtocol | None) -> None:
+        self.container.ctx.detector_override = value
+
+    @property
+    def _pre_annotator_override(self) -> DetectorProtocol | None:
+        return self.container.ctx.pre_annotator_override
+
+    @_pre_annotator_override.setter
+    def _pre_annotator_override(self, value: DetectorProtocol | None) -> None:
+        self.container.ctx.pre_annotator_override = value
+
+    @property
+    def _capture_source_factory(self):
+        return self.container.ctx.capture_source_factory
+
+    @_capture_source_factory.setter
+    def _capture_source_factory(self, value: Any) -> None:
+        self.container.ctx.capture_source_factory = value
+
+    @property
+    def _training_thread(self):
+        return self.container.training._training_thread
+
+    @_training_thread.setter
+    def _training_thread(self, value: Any) -> None:
+        self.container.training._training_thread = value
+
+    @property
+    def _training_proc(self):
+        return self.container.training._training_proc
+
+    @_training_proc.setter
+    def _training_proc(self, value: Any) -> None:
+        self.container.training._training_proc = value
+
+    @property
+    def _training_state(self) -> dict[str, Any]:
+        return self.container.training._training_state
+
+    @_training_state.setter
+    def _training_state(self, value: dict[str, Any]) -> None:
+        self.container.training._training_state = value
+
+    @property
+    def _cancelled_job_ids(self) -> set[int]:
+        return self.container.training._cancelled_job_ids
+
+    @property
+    def _stream_thread(self):
+        return self.container.pipeline._stream_thread
 
     def shutdown(self) -> None:
-        """Stop background workers and training subprocesses cleanly on app teardown."""
-        self.stop_video_stream()
-        proc = self._training_proc
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        t_train = self._training_thread
-        if t_train is not None and t_train.is_alive():
-            t_train.join(timeout=2.0)
+        """Delegate shutdown to `ServiceContainer`."""
+        self.container.shutdown()
+
+    def __getattr__(self, name: str) -> Any:
+        for svc_name in _SERVICE_ATTR_ORDER:
+            svc = getattr(self.container, svc_name)
+            if hasattr(svc, name):
+                return getattr(svc, name)
+        raise AttributeError(f"{type(self).__name__!r} has no attribute {name!r}")

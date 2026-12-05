@@ -1,0 +1,84 @@
+{% extends "layout/base.html" %}
+{% from "layout/_icons.html" import icon %}
+{% block title %}Users &amp; Roles · UCSY Campus Video Analytics{% endblock %}
+
+{% block content %}
+<div class="cva-page-header align-items-center">
+  <div class="d-flex align-items-center gap-2">
+    <span class="cva-pastel-icon cva-icon-peach">{{ icon('shield', 18) }}</span>
+    <h1 class="cva-page-title m-0">Users &amp; Roles</h1>
+  </div>
+</div>
+
+<div class="row g-4">
+  <div class="col-lg-4">
+    <div class="cva-card">
+      <div class="cva-card-header d-flex align-items-center gap-2">
+        {{ icon('shield', 15) }} <span>Create / Update User</span>
+      </div>
+      <div class="p-3">
+        <form id="createRbacUserForm">
+          <div class="mb-2">
+            <label for="newUsernameInput" class="form-label small fw-semibold mb-1">Username</label>
+            <input id="newUsernameInput" class="form-control form-control-sm" required>
+          </div>
+          <div class="mb-2">
+            <label for="newEmailInput" class="form-label small fw-semibold mb-1">Email</label>
+            <input id="newEmailInput" type="email" class="form-control form-control-sm" required>
+          </div>
+          <div class="row g-2 mb-3">
+            <div class="col-6">
+              <label for="newRoleSelect" class="form-label small fw-semibold mb-1">Role</label>
+              <select id="newRoleSelect" class="form-select form-select-sm">
+                {% for r in roles %}
+                  <option value="{{ r }}">{{ r }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-6">
+              <label for="newPasswordInput" class="form-label small fw-semibold mb-1">Password</label>
+              <input id="newPasswordInput" type="password" class="form-control form-control-sm" required>
+            </div>
+          </div>
+          <button type="submit" class="cva-btn-charcoal w-100 justify-content-center">{{ icon('save', 14) }} <span>Save User</span></button>
+        </form>
+        <div id="adminUsersFeedback" class="small cva-muted mt-2"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-8">
+    <div class="cva-card">
+      <div class="cva-card-header d-flex justify-content-between align-items-center">
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('shield', 15) }} <span>RBAC Accounts</span></span>
+        <span class="cva-soft-badge cva-icon-sky">{{ users|length }}</span>
+      </div>
+      <div class="table-responsive px-3 py-2">
+        <table class="table table-sm align-middle mb-0">
+          <thead><tr><th>#</th><th>User</th><th>Email</th><th>Role</th><th>Failures</th><th>Last Login</th><th class="text-end">Action</th></tr></thead>
+          <tbody>
+            {% for u in users %}
+            <tr>
+              <td>#{{ u.user_id }}</td>
+              <td class="fw-semibold">{{ u.username }}</td>
+              <td class="small">{{ u.email }}</td>
+              <td><span class="cva-soft-badge cva-icon-lavender">{{ u.role_name }}</span></td>
+              <td>{{ u.failed_login_attempts }}</td>
+              <td class="cva-muted small">{{ u.last_login_at or "—" }}</td>
+              <td class="text-end">
+                {% if u.failed_login_attempts or u.locked_until %}
+                <button type="button" class="cva-btn-ghost py-0 px-2 js-unlock-user" data-user-id="{{ u.user_id }}">Unlock</button>
+                {% else %}
+                <span class="cva-muted small">OK</span>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+

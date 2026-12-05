@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="light">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <title>{% block title %}UCSY Campus Video Analytics{% endblock %}</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("cva-theme");
+        if (saved === "dark" || saved === "light") {
+          document.documentElement.setAttribute("data-bs-theme", saved);
+        } else {
+          document.documentElement.setAttribute("data-bs-theme", "light");
+        }
+      } catch (_e) { }
+    })();
+  </script>
+  <link href="{{ url_for('static', filename='vendor/bootstrap.min.css') }}" rel="stylesheet">
+  <link href="{{ url_for('static', filename='css/theme.css') }}" rel="stylesheet">
+</head>
+
+<body class="cva-app-body">
+  {% from "layout/_icons.html" import icon %}
+  <header class="cva-topbar">
+    <div class="cva-breadcrumb-bar">
+      <button type="button" id="sidebarToggleBtn" class="cva-btn-ghost d-inline-flex d-lg-none py-1 px-2"
+        aria-label="Toggle navigation menu" aria-controls="cvaSidebar" aria-expanded="false">
+        {{ icon('menu', 16) }}
+      </button>
+      <a class="cva-brand-monogram" href="{{ url_for('views.live_dashboard') }}"
+        title="UCSY Campus Video Analytics">U</a>
+      <span class="cva-crumb-sep">/</span>
+      {% if current_user %}
+      <span class="cva-crumb-pill">
+        <span>{{ current_user.username }}</span>
+        <span class="cva-crumb-tag">{{ current_user.role_name }}</span>
+      </span>
+      <span class="cva-crumb-sep">/</span>
+      {% endif %}
+      <span class="cva-crumb-pill"
+        title="Detected host: {{ host_hw.gpu_name }} · {{ host_hw.cpu_cores_logical }} CPU threads · {{ host_hw.ram_total_gb }} GB RAM (Min GPU: {{ host_hw.min_gpu_baseline }})">
+        <span>gateA_main</span>
+        <span class="cva-crumb-tag">{{ host_hw.precision_badge }}</span>
+      </span>
+    </div>
+
+    <div class="d-flex align-items-center flex-wrap gap-2">
+      <span class="cva-status-pill">
+        <span class="cva-status-dot"></span>
+        <span>All OK</span>
+      </span>
+      <button type="button" id="themeToggleBtn" class="cva-theme-btn" aria-label="Switch to dark mode">Dark mode</button>
+      {% if current_user %}
+      <form method="post" action="{{ url_for('views.logout') }}" class="m-0">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="cva-btn-ghost py-1 px-3">Sign out</button>
+      </form>
+      {% endif %}
+    </div>
+  </header>
+
+  <div class="cva-app-shell">
+    <aside id="cvaSidebar" class="cva-sidebar" aria-label="Primary Workspace Navigation">
+      <div class="cva-sidebar-scroll">
+        <div class="cva-search-box">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            class="cva-muted">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input id="sidebarSearchInput" type="search" placeholder="Search..." aria-label="Filter navigation">
+          <span class="cva-kbd-slash">/</span>
+        </div>
+
+        <div class="cva-nav-group-label">Monitor</div>
+        <ul class="cva-nav-list">
+          <li data-nav-item data-nav-keywords="overview summary kpi campus">
+            <a class="cva-nav-link {% if active_nav == 'live' %}active{% endif %}"
+              href="{{ url_for('views.live_dashboard') }}">
+              {{ icon('home', 16) }}
+              <span>Overview</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="live view stream camera gate mjpeg">
+            <a class="cva-nav-link {% if active_nav == 'monitor_live' %}active{% endif %}"
+              href="{{ url_for('views.monitor_live_view') }}">
+              {{ icon('cctv', 16) }}
+              <span>Live view</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="events crossings history audit">
+            <a class="cva-nav-link {% if active_nav == 'monitor_events' %}active{% endif %}"
+              href="{{ url_for('views.monitor_events_view') }}">
+              {{ icon('eye', 16) }}
+              <span>Events</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="traffic reports peak hour modal csv chart">
+            <a class="cva-nav-link {% if active_nav == 'reports' %}active{% endif %}"
+              href="{{ url_for('views.reports_view') }}">
+              {{ icon('chart', 16) }}
+              <span>Reports</span>
+            </a>
+          </li>
+        </ul>
+
+        {% if current_user and current_user.is_admin %}
+        <div class="cva-nav-group-label">Data</div>
+        <ul class="cva-nav-list">
+          <li data-nav-item data-nav-keywords="videos frames sessions clips fps extract">
+            <a class="cva-nav-link {% if active_nav == 'sessions' %}active{% endif %}"
+              href="{{ url_for('views.data_sessions_view') }}">
+              {{ icon('video', 16) }}
+              <span>Videos and frames</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="data vault raw upload weights">
+            <a class="cva-nav-link {% if active_nav == 'vault' %}active{% endif %}"
+              href="{{ url_for('views.vault_view') }}">
+              {{ icon('vault', 16) }}
+              <span>Data Vault</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="datasets versions splits anti-leakage freeze">
+            <a class="cva-nav-link {% if active_nav == 'dataset' %}active{% endif %}"
+              href="{{ url_for('views.dataset_studio_view') }}">
+              {{ icon('dataset', 16) }}
+              <span>Datasets</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="annotation cvat coco sahi prelabel qa zip">
+            <a class="cva-nav-link {% if active_nav == 'annotate' %}active{% endif %}"
+              href="{{ url_for('views.annotate_studio_view') }}">
+              {{ icon('annotate', 16) }}
+              <span>Annotation</span>
+            </a>
+          </li>
+        </ul>
+
+        <div class="cva-nav-group-label">Models</div>
+        <ul class="cva-nav-list">
+          <li data-nav-item data-nav-keywords="training jobs fp32 yolov8 curves results">
+            <a class="cva-nav-link {% if active_nav == 'training' %}active{% endif %}"
+              href="{{ url_for('views.training_view') }}">
+              {{ icon('cpu', 16) }}
+              <span>Training</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="evaluation gates mota idf1 map50 counting">
+            <a class="cva-nav-link {% if active_nav == 'evaluation' %}active{% endif %}"
+              href="{{ url_for('views.models_evaluation_view') }}">
+              {{ icon('shield', 16) }}
+              <span>Evaluation</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="model registry versions promote sha256">
+            <a class="cva-nav-link {% if active_nav == 'registry' %}active{% endif %}"
+              href="{{ url_for('views.models_registry_view') }}">
+              {{ icon('layers', 16) }}
+              <span>Model registry</span>
+            </a>
+          </li>
+        </ul>
+        {% endif %}
+
+        {% if current_user and current_user.can_operate %}
+        <div class="cva-nav-group-label">Pipeline</div>
+        <ul class="cva-nav-list">
+          <li data-nav-item data-nav-keywords="pipeline runs stream start stop">
+            <a class="cva-nav-link {% if active_nav == 'pipeline_runs' %}active{% endif %}"
+              href="{{ url_for('views.pipeline_runs_view') }}">
+              {{ icon('play', 16) }}
+              <span>Runs</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="counting lines virtual gate calibration">
+            <a class="cva-nav-link {% if active_nav == 'pipeline_lines' %}active{% endif %}"
+              href="{{ url_for('views.pipeline_lines_view') }}">
+              {{ icon('split', 16) }}
+              <span>Counting lines</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="sources camera rtsp webcam phone">
+            <a class="cva-nav-link {% if active_nav == 'pipeline_sources' %}active{% endif %}"
+              href="{{ url_for('views.pipeline_sources_view') }}">
+              {{ icon('webcam', 16) }}
+              <span>Sources</span>
+            </a>
+          </li>
+        </ul>
+
+        <div class="cva-nav-group-label">Experiments</div>
+        <ul class="cva-nav-list">
+          <li data-nav-item data-nav-keywords="experiments e1 e2 e3 e4 latex csv export thesis">
+            <a class="cva-nav-link {% if active_nav == 'experiments' %}active{% endif %}"
+              href="{{ url_for('views.experiments_view') }}">
+              {{ icon('sparkles', 16) }}
+              <span>E1–E4 Benchmarks</span>
+            </a>
+          </li>
+        </ul>
+        {% endif %}
+
+        {% if current_user and current_user.is_admin %}
+        <div class="cva-nav-group-label">Admin</div>
+        <ul class="cva-nav-list">
+          <li data-nav-item data-nav-keywords="users roles rbac lockout unlock">
+            <a class="cva-nav-link {% if active_nav == 'admin_users' %}active{% endif %}"
+              href="{{ url_for('views.admin_users_view') }}">
+              {{ icon('shield', 16) }}
+              <span>Users and roles</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="settings thresholds routing clahe fps">
+            <a class="cva-nav-link {% if active_nav == 'settings' %}active{% endif %}"
+              href="{{ url_for('views.settings_view') }}">
+              {{ icon('sliders', 16) }}
+              <span>Settings</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="system health gpu cvat disk database">
+            <a class="cva-nav-link {% if active_nav == 'admin_health' %}active{% endif %}"
+              href="{{ url_for('views.admin_health_view') }}">
+              {{ icon('check', 16) }}
+              <span>System health</span>
+            </a>
+          </li>
+        </ul>
+        {% endif %}
+      </div>
+
+      {% if current_user and current_user.is_admin %}
+      <div class="cva-sidebar-hw-card py-2 px-3"
+        title="CPU: {{ host_hw.cpu_name }} ({{ host_hw.cpu_cores_logical }}T) · RAM: {{ host_hw.ram_installed_gb }} GB installed ({{ host_hw.ram_total_gb }} GB usable) · GPU: {{ host_hw.gpu_name }} · Min CUDA baseline: {{ host_hw.min_gpu_baseline }}">
+        <div class="d-flex align-items-center justify-content-between gap-1">
+          <span class="small fw-semibold text-truncate">{{ host_hw.gpu_short_name }}</span>
+          <span class="cva-soft-badge cva-icon-sky">{{ host_hw.precision_badge }}</span>
+        </div>
+        <div class="cva-muted text-truncate" style="font-size: 0.71rem;">
+          {{ host_hw.cpu_cores_logical }}T · {{ host_hw.ram_installed_gb|round(0)|int }} GB RAM{% if host_hw.vram_gb %} · {{ host_hw.vram_gb }}G VRAM{% elif host_hw.display_gpu_name %} · {{ host_hw.display_vram_gb|round(0)|int if host_hw.display_vram_gb else '' }}G iGPU{% endif %}
+        </div>
+      </div>
+      {% elif current_user and current_user.can_operate %}
+      <div class="cva-sidebar-hw-card py-2 px-3">
+        <div class="d-flex align-items-center justify-content-between">
+          <span class="small fw-semibold">Pipeline Ops</span>
+          <span class="cva-soft-badge cva-icon-lavender">Operator</span>
+        </div>
+      </div>
+      {% else %}
+      <div class="cva-sidebar-hw-card py-2 px-3">
+        <div class="d-flex align-items-center justify-content-between">
+          <span class="small fw-semibold">Live Monitor</span>
+          <span class="cva-soft-badge cva-icon-mint">Read</span>
+        </div>
+      </div>
+      {% endif %}
+    </aside>
+
+    <main id="cvaWorkspace" class="cva-workspace">
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+
+  <script src="{{ url_for('static', filename='vendor/bootstrap.bundle.min.js') }}"></script>
+  {% block extra_scripts %}{% endblock %}
+  <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+</body>
+
+</html>

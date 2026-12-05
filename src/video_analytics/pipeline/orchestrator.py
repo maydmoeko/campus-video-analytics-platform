@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from video_analytics.capture.video_source import FramePacket
 from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES, CountingLineSpec
+from video_analytics.common.paths import get_repo_root
 from video_analytics.counting.virtual_line import CrossingEvent, VirtualLineCounter
 from video_analytics.detection.photometric import (
     PhotometricPreconditioner,
@@ -152,7 +153,7 @@ def normalize_source_uri(source: str | Path, *, repo_root: Path | None = None) -
     ):
         return posix_candidate
 
-    root = (repo_root or Path(__file__).resolve().parents[3]).resolve()
+    root = (repo_root or get_repo_root()).resolve()
     try:
         resolved = Path(raw).resolve()
         rel = resolved.relative_to(root).as_posix()
@@ -278,7 +279,7 @@ class PipelineOrchestrator:
         self.camera_id = camera_id
         self.detector_model_id = detector_model_id
         self.tracker_model_id = tracker_model_id
-        self._repo_root = repo_root or Path(__file__).resolve().parents[3]
+        self._repo_root = repo_root or get_repo_root()
 
         resolved_cam_name, db_line_specs = self._load_camera_and_lines(camera_id)
         self.camera_name = camera_name or resolved_cam_name

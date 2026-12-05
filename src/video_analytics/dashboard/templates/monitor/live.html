@@ -1,0 +1,277 @@
+{% extends "layout/base.html" %}
+{% from "layout/_icons.html" import icon %}
+{% set is_live_theater = (view_mode == 'live') %}
+{% set grand_total = stats.total_in + stats.total_out %}
+{% set status_upper = (stats.status or 'idle')|upper %}
+{% set status_cls = 'cva-icon-mint' if status_upper == 'RUNNING' else ('cva-icon-peach' if status_upper == 'FAILED' else ('cva-icon-lavender' if status_upper in ('STOPPED', 'COMPLETED') else 'cva-icon-sky')) %}
+{% block title %}{{ 'Live View' if is_live_theater else 'Overview' }} · UCSY Campus Video Analytics{% endblock %}
+
+{% block content %}
+<div id="liveTelemetryRoot" data-view-mode="{{ 'live' if is_live_theater else 'overview' }}">
+  <div class="cva-page-header align-items-center">
+    <div class="d-flex align-items-center gap-2">
+      <span class="cva-pastel-icon cva-icon-mint">{{ icon('cctv' if is_live_theater else 'home', 18) }}</span>
+      <h1 class="cva-page-title m-0">{{ 'Live Gate' if is_live_theater else 'Campus Overview' }}</h1>
+      <span class="cva-soft-badge cva-icon-sky">{{ stats.camera_name }}</span>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+      {% if is_live_theater %}
+      <a href="{{ url_for('views.live_dashboard') }}" class="cva-btn-ghost" title="Campus Overview">
+        {{ icon('home', 15) }} <span>Overview</span>
+      </a>
+      {% else %}
+      <a href="{{ url_for('views.monitor_live_view') }}" class="cva-btn-ghost" title="Focused Live Theater">
+        {{ icon('cctv', 15) }} <span>Live Theater</span>
+      </a>
+      {% endif %}
+      {% if current_user and current_user.is_admin %}
+      <a href="{{ url_for('views.vault_view') }}" class="cva-btn-ghost" title="Data Vault">
+        {{ icon('vault', 15) }} <span>Vault</span>
+      </a>
+      <a href="{{ url_for('views.annotate_studio_view') }}" class="cva-btn-ghost" title="Annotation Studio">
+        {{ icon('annotate', 15) }} <span>Annotation Studio</span>
+      </a>
+      {% endif %}
+      <a href="{{ url_for('api.api_export_csv') }}" class="cva-btn-ghost" title="Export CSV">
+        {{ icon('download', 15) }} <span>CSV</span>
+      </a>
+      <a href="{{ url_for('views.reports_view') }}" class="cva-btn-ghost" title="Traffic Reports">
+        {{ icon('chart', 15) }} <span>Reports</span>
+      </a>
+    </div>
+  </div>
+
+  {% if not is_live_theater %}
+  <!-- Overview Executive 4-KPI Strip -->
+  <div class="cva-kpi-strip">
+    <div class="row g-3 align-items-center">
+      <div class="col-6 col-xl-3 cva-kpi-divider">
+        <div class="cva-kpi-cell" title="Total Entered (IN)">
+          <span class="cva-pastel-icon cva-icon-mint">{{ icon('arrow-down', 16) }}</span>
+          <div>
+            <div class="cva-kpi-label">IN</div>
+            <div id="kpiTotalIn" class="cva-kpi-value">{{ stats.total_in }}</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-xl-3 cva-kpi-divider">
+        <div class="cva-kpi-cell" title="Total Exited (OUT)">
+          <span class="cva-pastel-icon cva-icon-peach">{{ icon('arrow-up', 16) }}</span>
+          <div>
+            <div class="cva-kpi-label">OUT</div>
+            <div id="kpiTotalOut" class="cva-kpi-value">{{ stats.total_out }}</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-xl-3 cva-kpi-divider">
+        <div class="cva-kpi-cell" title="Estimated On Campus">
+          <span class="cva-pastel-icon cva-icon-lavender">{{ icon('eye', 16) }}</span>
+          <div>
+            <div class="cva-kpi-label">Inside</div>
+            <div id="kpiActiveInside" class="cva-kpi-value">{{ stats.active_inside }}</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-xl-3">
+        <div class="cva-kpi-cell" title="Pipeline Throughput &amp; Inference Latency">
+          <span class="cva-pastel-icon cva-icon-sky">{{ icon('zap', 16) }}</span>
+          <div>
+            <div class="cva-kpi-label">FPS</div>
+            <div class="d-flex align-items-baseline gap-2">
+              <span id="kpiFps" class="cva-kpi-value">{{ "%.1f"|format(stats.fps) }}</span>
+              <span class="cva-muted small" id="kpiLatency">{{ "%.1f"|format(stats.inference_ms) }} ms</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  <div class="row g-4">
+    <div class="{{ 'col-xl-9' if is_live_theater else 'col-lg-8' }}">
+      <div class="cva-card">
+        <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+          <span class="d-inline-flex align-items-center gap-2 min-w-0">
+            {{ icon('cctv', 16) }} <strong>{{ stats.camera_name }}</strong>
+            <span id="hudActiveSource" class="small cva-muted text-truncate" style="max-width: 280px;" title="{{ stats.source_uri or 'Standby' }}">
+              {{ stats.source_uri or 'Standby' }}
+            </span>
+          </span>
+          <div class="d-flex align-items-center gap-2">
+            {% if is_live_theater %}
+            <button type="button" id="toggleStreamPauseBtn" class="cva-action-pill" aria-label="Pause or resume video preview" title="Pause MJPEG preview to save bandwidth">
+              <span>Pause</span>
+            </button>
+            <button type="button" id="toggleFullscreenBtn" class="cva-action-pill" aria-label="Toggle fullscreen video" title="Toggle fullscreen">
+              <span>Fullscreen</span>
+            </button>
+            {% endif %}
+            <span id="streamStatusBadge" class="cva-soft-badge {{ status_cls }}">{{ status_upper }}</span>
+          </div>
+        </div>
+
+        <div class="p-3">
+          <div id="liveStreamStage" class="position-relative">
+            <img id="liveStreamImg" class="cva-video-frame" data-stream-src="{{ url_for('api.video_feed') }}" src="{{ url_for('api.video_feed') }}" alt="Live campus stream">
+            <div id="streamPausedOverlay" class="cva-stream-paused-overlay d-none">
+              <span>Preview Paused (Telemetry continues)</span>
+            </div>
+          </div>
+
+          <div class="cva-live-hud mt-2">
+            <span>Tracks: <strong id="hudActiveTracks">{{ stats.active_tracks_count }}</strong></span>
+            <span>Frame: <strong id="hudFrameIndex">{{ stats.frame_index }}</strong></span>
+            {% if is_live_theater %}
+            <span>FPS: <strong id="kpiFps">{{ "%.1f"|format(stats.fps) }}</strong></span>
+            <span>Latency: <strong id="kpiLatency">{{ "%.1f"|format(stats.inference_ms) }} ms</strong></span>
+            {% endif %}
+            <span class="ms-auto cva-muted">Compute: <strong>{{ host_hw.precision_badge }}</strong></span>
+          </div>
+        </div>
+
+        {% if current_user and current_user.can_operate %}
+        <div class="px-3 pb-3 border-top pt-2" style="border-color: var(--cva-border-soft) !important;">
+          <div class="d-flex flex-wrap gap-1 mb-2">
+            <button type="button" class="cva-source-pill active" data-live-preset="clip" title="Project video clip">
+              {{ icon('video', 14) }} <span>Clip</span>
+            </button>
+            <label for="liveUploadInput" class="cva-source-pill m-0" title="Upload local video file">
+              {{ icon('upload', 14) }} <span>Upload</span>
+            </label>
+            <input id="liveUploadInput" type="file" accept=".mp4,.mov,.avi,.mkv,.webm" hidden>
+            <button type="button" class="cva-source-pill" data-live-preset="rtsp" title="CCTV RTSP stream">
+              {{ icon('cctv', 14) }} <span>CCTV</span>
+            </button>
+            <button type="button" class="cva-source-pill" data-live-preset="webcam" title="USB / Laptop Webcam">
+              {{ icon('webcam', 14) }} <span>Webcam</span>
+            </button>
+            <button type="button" class="cva-source-pill" data-live-preset="phone" title="Phone IP Camera HTTP stream">
+              {{ icon('phone', 14) }} <span>Phone</span>
+            </button>
+          </div>
+          <form id="startStreamForm" class="row g-2 align-items-center">
+            <div class="col-md-8">
+              <label for="videoSourceInput" class="visually-hidden">Video source path or stream URI</label>
+              <input id="videoSourceInput" list="clipSuggestions" class="form-control form-control-sm"
+                     aria-label="Video source path or stream URI"
+                     placeholder="data/raw/... | rtsp://... | webcam:0 | http://<phone-ip>:8080/video"
+                     value="{{ selected_clip or (available_clips[0] if available_clips else '') }}" required>
+              <datalist id="clipSuggestions">
+                {% for clip in available_clips %}
+                  <option value="{{ clip }}"></option>
+                {% endfor %}
+              </datalist>
+            </div>
+            <div class="col-md-4 d-flex gap-2">
+              <button type="submit" class="cva-btn-charcoal flex-grow-1 justify-content-center" title="Start live detection &amp; counting">
+                {{ icon('play', 14) }} <span>Stream</span>
+              </button>
+              <button type="button" id="stopStreamBtn" class="cva-btn-ghost" title="Stop stream" aria-label="Stop live stream">
+                {{ icon('stop', 14) }}
+              </button>
+            </div>
+          </form>
+          <div id="streamActionFeedback" class="small cva-muted mt-1"></div>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="{{ 'col-xl-3' if is_live_theater else 'col-lg-4' }} d-flex flex-column gap-4">
+      {% if is_live_theater %}
+      <!-- Live Theater Compact Counter Strip -->
+      <div class="cva-card p-3">
+        <div class="row g-2 text-center">
+          <div class="col-4">
+            <div class="cva-kpi-label">IN</div>
+            <div id="kpiTotalIn" class="fw-bold fs-5">{{ stats.total_in }}</div>
+          </div>
+          <div class="col-4">
+            <div class="cva-kpi-label">OUT</div>
+            <div id="kpiTotalOut" class="fw-bold fs-5">{{ stats.total_out }}</div>
+          </div>
+          <div class="col-4">
+            <div class="cva-kpi-label">Inside</div>
+            <div id="kpiActiveInside" class="fw-bold fs-5">{{ stats.active_inside }}</div>
+          </div>
+        </div>
+      </div>
+      {% endif %}
+
+      <div class="cva-card">
+        <div class="cva-card-header d-flex justify-content-between align-items-center">
+          <span class="d-inline-flex align-items-center gap-2">{{ icon('layers', 15) }} <span>Classes</span></span>
+          <span class="cva-soft-badge cva-icon-sky">Campus6</span>
+        </div>
+        <div class="table-responsive px-3 py-2">
+          <table class="table table-sm align-middle mb-0">
+            <thead>
+              <tr>
+                <th>Type</th>
+                <th class="text-end">IN</th>
+                <th class="text-end">OUT</th>
+                <th class="text-end">Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for cls_name, counts in stats.counts_by_class.items() %}
+              {% set cls_tot = counts.IN + counts.OUT %}
+              {% set cls_pct = ((cls_tot / grand_total) * 100.0) if grand_total > 0 else 0.0 %}
+              <tr>
+                <td>
+                  <div class="text-capitalize fw-medium">{{ cls_name }}</div>
+                  <div class="cva-bar-track mt-1">
+                    <div id="cls-bar-{{ cls_name }}" class="cva-bar-fill" style="width: {{ '%.1f'|format(cls_pct) }}%;"></div>
+                  </div>
+                </td>
+                <td id="cls-in-{{ cls_name }}" class="text-end">{{ counts.IN }}</td>
+                <td id="cls-out-{{ cls_name }}" class="text-end">{{ counts.OUT }}</td>
+                <td id="cls-tot-{{ cls_name }}" class="text-end fw-semibold">{{ cls_tot }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="cva-card flex-grow-1">
+        <div class="cva-card-header d-flex justify-content-between align-items-center">
+          <span class="d-inline-flex align-items-center gap-2">{{ icon('eye', 15) }} <span>Recent Crossings</span></span>
+          <a href="{{ url_for('views.monitor_events_view') }}" class="cva-action-pill">All Events</a>
+        </div>
+        <div class="table-responsive px-3 py-2">
+          <table class="table table-sm align-middle mb-0">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Type</th>
+                <th>Dir</th>
+                <th>Line</th>
+                <th>UTC</th>
+              </tr>
+            </thead>
+            <tbody id="recentEventsBody">
+              {% for ev in stats.recent_events[:10] %}
+              <tr>
+                <td>#{{ ev.tracker_track_id }}</td>
+                <td class="text-capitalize">{{ ev.class_name }}</td>
+                <td>
+                  <span class="{{ 'cva-pill-in' if ev.direction == 'IN' else 'cva-pill-out' }}">{{ ev.direction }}</span>
+                </td>
+                <td>{{ ev.line_name }}</td>
+                <td class="cva-muted small">{{ ev.event_timestamp[11:19] }}</td>
+              </tr>
+              {% else %}
+              <tr>
+                <td colspan="5" class="text-center cva-muted py-3">No crossing events recorded yet.</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
