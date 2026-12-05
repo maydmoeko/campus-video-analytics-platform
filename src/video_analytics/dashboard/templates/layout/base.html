@@ -75,6 +75,77 @@
           <span class="cva-kbd-slash">/</span>
         </div>
 
+        {% if is_seminar2_ui %}
+        <div class="cva-nav-group-label">Monitor</div>
+        <ul class="cva-nav-list">
+          <li data-nav-item data-nav-keywords="live monitor stream overview summary kpi gate">
+            <a class="cva-nav-link {% if active_nav in ('live', 'monitor_live') %}active{% endif %}"
+              href="{{ url_for('views.live_dashboard') }}">
+              {{ icon('cctv', 16) }}
+              <span>Live Monitor</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="crossing events in out history audit database">
+            <a class="cva-nav-link {% if active_nav == 'monitor_events' %}active{% endif %}"
+              href="{{ url_for('views.monitor_events_view') }}">
+              {{ icon('eye', 16) }}
+              <span>Crossing Events</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="traffic reports peak hour modal csv chart">
+            <a class="cva-nav-link {% if active_nav == 'reports' %}active{% endif %}"
+              href="{{ url_for('views.reports_view') }}">
+              {{ icon('chart', 16) }}
+              <span>Traffic Reports</span>
+            </a>
+          </li>
+        </ul>
+
+        {% if current_user and current_user.is_admin %}
+        <div class="cva-nav-group-label">Dataset &amp; Models</div>
+        <ul class="cva-nav-list">
+          <li data-nav-item data-nav-keywords="frames auto label sample coco yolo zip">
+            <a class="cva-nav-link {% if active_nav == 'annotate' %}active{% endif %}"
+              href="{{ url_for('views.annotate_studio_view') }}">
+              {{ icon('annotate', 16) }}
+              <span>Frames &amp; Auto-Label</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="datasets versions splits anti-leakage freeze">
+            <a class="cva-nav-link {% if active_nav == 'dataset' %}active{% endif %}"
+              href="{{ url_for('views.dataset_studio_view') }}">
+              {{ icon('dataset', 16) }}
+              <span>Datasets</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="model training jobs yolov8 curves loss map">
+            <a class="cva-nav-link {% if active_nav == 'training' %}active{% endif %}"
+              href="{{ url_for('views.training_view') }}">
+              {{ icon('cpu', 16) }}
+              <span>Model Training</span>
+            </a>
+          </li>
+          <li data-nav-item data-nav-keywords="evaluation metrics mota idf1 map50 counting csv latex">
+            <a class="cva-nav-link {% if active_nav == 'evaluation' %}active{% endif %}"
+              href="{{ url_for('views.models_evaluation_view') }}">
+              {{ icon('shield', 16) }}
+              <span>Evaluation &amp; Metrics</span>
+            </a>
+          </li>
+        </ul>
+
+        <div class="cva-nav-group-label">Configuration</div>
+        <ul class="cva-nav-list">
+          <li data-nav-item data-nav-keywords="gate counting line thresholds routing model config">
+            <a class="cva-nav-link {% if active_nav == 'settings' %}active{% endif %}"
+              href="{{ url_for('views.settings_view') }}">
+              {{ icon('sliders', 16) }}
+              <span>Gate &amp; Model Config</span>
+            </a>
+          </li>
+        </ul>
+        {% endif %}
+        {% else %}
         <div class="cva-nav-group-label">Monitor</div>
         <ul class="cva-nav-list">
           <li data-nav-item data-nav-keywords="overview summary kpi campus">
@@ -229,6 +300,7 @@
             </a>
           </li>
         </ul>
+        {% endif %}
         {% endif %}
       </div>
 

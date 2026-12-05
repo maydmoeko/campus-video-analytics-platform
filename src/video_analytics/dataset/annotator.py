@@ -23,7 +23,9 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Sequence
+import secrets
+from typing import Any, BinaryIO, Sequence
+import zipfile
 
 import cv2
 
@@ -45,6 +47,7 @@ from video_analytics.dataset.curation import (
     profile_dataset,
     render_profile_markdown,
 )
+from video_analytics.dataset.cvat_bridge import import_cvat_yolo_zip
 from video_analytics.detection.yolo_detector import DetectorProtocol, YOLODetector
 
 VALID_ANNOTATION_CONDITIONS: tuple[str, ...] = (
@@ -495,6 +498,7 @@ class AnnotationStudioService:
         *,
         model_scale: str = "yolov8m",
         conf_threshold: float = 0.25,
+        persist: bool = False,
     ) -> dict[str, Any]:
         """Run `FP32` COCO pretrained YOLOv8 (`nc=80 -> Campus6 0..5`) on selected frames."""
         norm_scale = model_scale.strip().lower()
@@ -547,9 +551,29 @@ class AnnotationStudioService:
                 )
             predictions[img_path.name] = frame_boxes
 
+        persisted_count = 0
+        if persist:
+            meta_frames = self.load_metadata().get("frames", {})
+            for fname, fboxes in predictions.items():
+                raw_cond = (meta_frames.get(fname) or {}).get("condition")
+                if not raw_cond:
+                    inferred = infer_condition_tag(Path(fname).stem).split("+")[0]
+                    raw_cond = (
+                        inferred if inferred in VALID_ANNOTATION_CONDITIONS else "day"
+                    )
+                self.save_frame_annotations(
+                    fname,
+                    boxes=fboxes,
+                    condition=str(raw_cond),
+                    is_hard_negative=False,
+                )
+                persisted_count += 1
+
         return {
             "model_scale": norm_scale,
             "half": False,
+            "persisted": bool(persist),
+            "persisted_count": persisted_count,
             "predictions": predictions,
         }
 
@@ -677,5 +701,79 @@ class AnnotationStudioService:
                 report["near_duplicates"]["session_split_overlaps"]
             ),
             "annotation_issues": report["annotation_issues"]["total"],
+        }
+
+    def import_direct_yolo_zip(
+        self,
+        *,
+        zip_stream: BinaryIO,
+        max_upload_bytes: int = 512 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        """Stream and validate a standard YOLO `.txt`/`.zip` archive directly into `campus6/labels/` without CVAT."""
+        self._ensure_dirs()
+        expected_stems = {
+            p.stem
+            for p in self.images_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
+        }
+        if not expected_stems:
+            raise ConfigValidationError(
+                "No extracted frames found in Campus6 images directory; sample frames first."
+            )
+
+        imports_dir = self.repo_root / "data" / "annotations" / "imports"
+        imports_dir.mkdir(parents=True, exist_ok=True)
+        tmp_zip = imports_dir / f"._direct_{secrets.token_hex(6)}.zip"
+        written = 0
+        try:
+            with tmp_zip.open("wb") as fh:
+                while True:
+                    chunk = zip_stream.read(256 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_upload_bytes:
+                        raise ConfigValidationError(
+                            f"Uploaded YOLO ZIP exceeds limit ({max_upload_bytes // (1024 * 1024)} MB)."
+                        )
+                    fh.write(chunk)
+            if written == 0:
+                raise ConfigValidationError("Uploaded YOLO ZIP archive is empty.")
+
+            imp_res = import_cvat_yolo_zip(
+                zip_path=tmp_zip,
+                dest_labels_dir=self.labels_dir,
+                expected_stems=expected_stems,
+            )
+        except zipfile.BadZipFile as exc:
+            raise ConfigValidationError("Invalid or corrupted ZIP archive.") from exc
+        finally:
+            tmp_zip.unlink(missing_ok=True)
+
+        meta = self.load_metadata()
+        frames_meta = meta.setdefault("frames", {})
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for entry in os.scandir(self.images_dir):
+            if not entry.is_file() or Path(entry.name).suffix.lower() not in _IMAGE_EXTS:
+                continue
+            lbl_file = self.labels_dir / f"{Path(entry.name).stem}.txt"
+            if lbl_file.is_file():
+                boxes = self._parse_yolo_boxes(lbl_file.read_text(encoding="utf-8"))
+                prev = frames_meta.get(entry.name) or {}
+                frames_meta[entry.name] = {
+                    **prev,
+                    "annotated": True,
+                    "is_hard_negative": len(boxes) == 0,
+                    "box_count": len(boxes),
+                    "updated_at_utc": now_iso,
+                }
+        self._save_metadata(meta)
+
+        return {
+            "status": "imported",
+            "labeled_frames": int(imp_res["accepted_frames"]),
+            "accepted_boxes": int(imp_res["accepted_boxes"]),
+            "empty_negative_frames": int(imp_res["empty_negative_frames"]),
+            "quarantined": imp_res["quarantined"],
         }
 

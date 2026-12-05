@@ -64,6 +64,7 @@
 
     const ctx = canvas.getContext("2d");
     const initial = JSON.parse(initEl.textContent || "{}");
+    const isSeminar2 = initial.ui_profile === "seminar2";
     const campusClasses = initial.campus_classes || {
       0: "person",
       1: "bicycle",
@@ -108,7 +109,7 @@
 
     function setBusy(busy, label) {
       isBusy = busy;
-      ["extractSubmitBtn", "autoLabelCurrentBtn", "autoLabelUnlabeledBtn", "finalizeDatasetBtn", "cvatImportZipBtn"].forEach((id) => {
+      ["extractSubmitBtn", "autoLabelCurrentBtn", "autoLabelUnlabeledBtn", "finalizeDatasetBtn", "cvatImportZipBtn", "directYoloZipBtn"].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.disabled = busy;
       });
@@ -199,7 +200,9 @@
     function renderActiveLegend(boxes) {
       if (!activeFrameLegend) return;
       if (!boxes || !boxes.length) {
-        activeFrameLegend.textContent = "Read-only QA box overlay (0 boxes — click Auto-Label or edit inside local CVAT)";
+        activeFrameLegend.textContent = isSeminar2
+          ? "Box overlay preview (0 boxes — click Auto-Label or Import YOLO .zip)"
+          : "Read-only QA box overlay (0 boxes — click Auto-Label or edit inside local CVAT)";
         return;
       }
       const counts = {};
@@ -426,7 +429,12 @@
     async function runAutoLabel(targetImages) {
       if (isBusy) return;
       if (!targetImages.length) {
-        setFeedback("No unlabeled frames remaining. Select a single frame to re-label or edit inside local CVAT.", false);
+        setFeedback(
+          isSeminar2
+            ? "No unlabeled frames remaining. Select any frame to re-run Auto-Label or click Build Splits."
+            : "No unlabeled frames remaining. Select a single frame to re-label or edit inside local CVAT.",
+          false
+        );
         return;
       }
       const scale = (document.getElementById("autoModelScaleSelect") || {}).value || "yolov8m";
@@ -437,12 +445,18 @@
           images: targetImages,
           model_scale: scale,
           conf_threshold: conf,
+          persist: isSeminar2,
         });
         if (!res.ok) {
           setFeedback(res.data.error || "Auto-label failed.", true);
           return;
         }
-        setFeedback("COCO auto-labeled " + targetImages.length + " frame(s). Export ZIP to CVAT for human QA.", false);
+        setFeedback(
+          isSeminar2
+            ? "COCO auto-labeled & saved " + targetImages.length + " frame(s). Click Build Splits when ready."
+            : "COCO auto-labeled " + targetImages.length + " frame(s). Export ZIP to CVAT for human QA.",
+          false
+        );
         await refreshFrames();
       } finally {
         setBusy(false);
@@ -545,6 +559,45 @@
               : (data.error || "Import failed.");
           }
           await refreshFrames();
+        } finally {
+          setBusy(false);
+        }
+      });
+    }
+
+    const directZipBtn = document.getElementById("directYoloZipBtn");
+    if (directZipBtn) {
+      directZipBtn.addEventListener("click", async function () {
+        if (isBusy) return;
+        const fileEl = document.getElementById("directYoloZipInput");
+        const file = fileEl && fileEl.files && fileEl.files[0];
+        if (!file) {
+          setFeedback("Choose a YOLO .zip archive containing .txt labels first.", true);
+          return;
+        }
+        const fd = new FormData();
+        fd.append("file", file);
+        setBusy(true, "Importing & validating YOLO labels (.zip)...");
+        try {
+          const resp = await fetch("/api/annotate/import-yolo-zip", {
+            method: "POST",
+            headers: { "X-CSRF-Token": getCsrfToken() },
+            body: fd,
+          });
+          const data = await resp.json().catch(() => ({}));
+          const sumEl = document.getElementById("directYoloZipSummary");
+          if (sumEl) {
+            sumEl.textContent = resp.ok
+              ? "Imported " + data.labeled_frames + " frame(s) (" + data.accepted_boxes + " boxes)."
+              : (data.error || "Import failed.");
+          }
+          setFeedback(
+            resp.ok
+              ? "Imported YOLO labels for " + data.labeled_frames + " frame(s)."
+              : (data.error || "YOLO ZIP import failed."),
+            !resp.ok
+          );
+          if (resp.ok) await refreshFrames();
         } finally {
           setBusy(false);
         }

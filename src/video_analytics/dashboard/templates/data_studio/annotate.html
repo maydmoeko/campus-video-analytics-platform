@@ -6,12 +6,14 @@
 <div class="cva-page-header align-items-center">
   <div class="d-flex align-items-center gap-2">
     <span class="cva-pastel-icon cva-icon-sky">{{ icon('annotate', 18) }}</span>
-    <h1 class="cva-page-title m-0">Annotation Studio</h1>
+    <h1 class="cva-page-title m-0">{{ 'Frames & Auto-Label' if is_seminar2_ui else 'Annotation Studio' }}</h1>
   </div>
   <div class="d-flex flex-wrap gap-2">
+    {% if not is_seminar2_ui %}
     <a href="{{ url_for('views.vault_view') }}" class="cva-btn-ghost" title="Browse Data Vault">
       {{ icon('vault', 15) }} <span>Vault</span>
     </a>
+    {% endif %}
     <a href="{{ url_for('views.dataset_studio_view') }}" class="cva-btn-ghost" title="Dataset Health Check">
       {{ icon('dataset', 15) }} <span>Dataset</span>
     </a>
@@ -163,7 +165,7 @@
         </div>
         <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-2">
           <div id="activeFrameLegend" class="d-flex flex-wrap align-items-center gap-1 small cva-muted">
-            Read-only QA box overlay (edit labels inside local CVAT)
+            {{ 'Box overlay preview (Auto-Label saves .txt directly)' if is_seminar2_ui else 'Read-only QA box overlay (edit labels inside local CVAT)' }}
           </div>
           <span class="d-inline-flex align-items-center gap-1 small cva-muted">
             <span>Boxes:</span>
@@ -200,6 +202,30 @@
   </div>
 </div>
 
+{% if is_seminar2_ui %}
+<div class="cva-card">
+  <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2">
+    <span class="d-inline-flex align-items-center gap-2">{{ icon('upload', 15) }} <span>Direct YOLO Labels Import (.zip)</span></span>
+    <span class="cva-soft-badge cva-icon-mint">4 Validation Gates · Zero Docker</span>
+  </div>
+  <div class="p-3">
+    <div class="row g-3 align-items-end">
+      <div class="col-lg-8">
+        <label for="directYoloZipInput" class="cva-field-label">Upload YOLO 1.0 Labels Archive (.zip from LabelImg, Roboflow, or Makesense)</label>
+        <input id="directYoloZipInput" type="file" accept=".zip" class="form-control form-control-sm">
+      </div>
+      <div class="col-lg-4 d-grid">
+        <button type="button" id="directYoloZipBtn" class="cva-btn-charcoal justify-content-center">
+          {{ icon('upload', 14) }} <span>Import YOLO Labels (.zip)</span>
+        </button>
+      </div>
+    </div>
+    <div id="directYoloZipSummary" class="small cva-muted mt-2">
+      Optional: upload external reviewed <code>.txt</code> bounding boxes matching sampled frame stems, or use <strong>Auto-Label (COCO)</strong> above to generate labels directly in browser.
+    </div>
+  </div>
+</div>
+{% else %}
 <!-- Row 3: Unified 2-Column CVAT Bridge (Export Tasks alongside Reviewed ZIP Import) -->
 <div class="cva-card">
   <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2">
@@ -291,6 +317,7 @@
     </div>
   </div>
 </div>
+{% endif %}
 
 <script id="annotateInitialData" type="application/json">
 {{ {
@@ -299,7 +326,8 @@
   "conditions": conditions,
   "campus_classes": campus_classes,
   "routing": routing_ctx.routing,
-  "cvat_base_url": cvat_cfg.cvat_url
+  "cvat_base_url": cvat_cfg.cvat_url,
+  "ui_profile": ui_profile
 }|tojson }}
 </script>
 {% endblock %}

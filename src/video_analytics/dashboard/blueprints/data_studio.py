@@ -12,6 +12,7 @@ from video_analytics.dashboard.errors import (
 )
 from video_analytics.dashboard.extensions import get_container
 from video_analytics.dashboard.schemas import (
+    parse_bool,
     parse_float,
     parse_int,
     query_int,
@@ -181,15 +182,38 @@ def api_annotate_auto_label() -> tuple[Response, int]:
         or container.lifecycle_config.model_routing.pre_annotation_model
     )
     conf_thr = parse_float(payload, "conf_threshold", default=0.25)
-    assert conf_thr is not None
+    persist = parse_bool(payload, "persist", default=False)
+    assert conf_thr is not None and persist is not None
     try:
         res = container.annotator.auto_label_frames(
             [str(x) for x in images],
             model_scale=model_scale,
             conf_threshold=float(conf_thr),
+            persist=bool(persist),
         )
     except (ConfigValidationError, FileNotFoundError, ValueError) as exc:
         return jsonify({"error": sanitize_error_message(str(exc))}), 400
+    if persist:
+        container.vault.invalidate_cache()
+    return jsonify(res), 200
+
+
+@data_studio_bp.post("/api/annotate/import-yolo-zip")
+@roles_required("Admin")
+def api_annotate_import_yolo_zip() -> tuple[Response, int]:
+    """Stream & import a standard YOLO `.txt`/`.zip` archive directly into `campus6/labels/` (`[REQ-012-05]`)."""
+    container = get_container()
+    up_file = request.files.get("file") or request.files.get("zip")
+    if up_file is None or not up_file.filename:
+        return jsonify({"error": "Provide a YOLO .zip file upload."}), 400
+    try:
+        res = container.annotator.import_direct_yolo_zip(
+            zip_stream=up_file.stream,
+            max_upload_bytes=container.ctx.max_upload_bytes,
+        )
+    except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 400
+    container.vault.invalidate_cache()
     return jsonify(res), 200
 
 

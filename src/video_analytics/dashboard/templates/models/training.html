@@ -12,16 +12,18 @@
     <a href="{{ url_for('views.dataset_studio_view') }}" class="cva-btn-ghost" title="Dataset Studio">
       {{ icon('dataset', 15) }} <span>Datasets</span>
     </a>
-    <a href="{{ url_for('views.models_evaluation_view') }}" class="cva-btn-ghost"
+    <a href="{{ url_for('views.models_evaluation_view') }}" class="{{ 'cva-btn-charcoal' if is_seminar2_ui else 'cva-btn-ghost' }}"
       title="Evaluation & 4-Gate Certification">
-      {{ icon('shield', 15) }} <span>Evaluation</span>
+      {{ icon('shield', 15) }} <span>{{ 'Evaluation & Metrics' if is_seminar2_ui else 'Evaluation' }}</span>
     </a>
+    {% if not is_seminar2_ui %}
     <a href="{{ url_for('views.models_registry_view') }}" class="cva-btn-ghost" title="Model Registry">
       {{ icon('layers', 15) }} <span>Registry</span>
     </a>
     <a href="{{ url_for('views.experiments_view') }}" class="cva-btn-charcoal" title="E1-E4 Thesis Benchmarks">
       {{ icon('sparkles', 15) }} <span>Benchmarks</span>
     </a>
+    {% endif %}
   </div>
 </div>
 

@@ -28,6 +28,7 @@ class BaseConfig:
     MAX_CONTENT_LENGTH = 512 * 1024 * 1024
     TRUSTED_PROXY_COUNT = 0
     ALLOW_LOOPBACK_STREAM = False
+    UI_PROFILE = "seminar2"
     TESTING = False
     DEBUG = False
 
@@ -36,6 +37,7 @@ class DevelopmentConfig(BaseConfig):
     """Local workstation development configuration."""
 
     ENV_NAME = "development"
+    UI_PROFILE = "seminar2"
     SESSION_COOKIE_SECURE = False
 
 
@@ -43,6 +45,7 @@ class TestingConfig(BaseConfig):
     """Automated `pytest` configuration."""
 
     ENV_NAME = "testing"
+    UI_PROFILE = "full"
     TESTING = True
     SESSION_COOKIE_SECURE = False
 
@@ -51,7 +54,11 @@ class ProductionConfig(BaseConfig):
     """Hardened campus GPU server production configuration."""
 
     ENV_NAME = "production"
+    UI_PROFILE = "seminar2"
     SESSION_COOKIE_SECURE = True
+
+
+VALID_UI_PROFILES: tuple[str, ...] = ("seminar2", "full")
 
 
 _CONFIG_BY_ENV: dict[str, type[BaseConfig]] = {
@@ -139,6 +146,30 @@ def _resolve_secret_key(
     return secrets.token_hex(32)
 
 
+def _resolve_ui_profile(
+    overrides: Mapping[str, Any],
+    *,
+    cfg_cls: type[BaseConfig],
+    extra_env: Mapping[str, str | None] | None = None,
+) -> str:
+    explicit = str(
+        overrides.get("UI_PROFILE") or overrides.get("CVA_UI_PROFILE") or ""
+    ).strip()
+    env_val = os.environ.get("CVA_UI_PROFILE", "").strip()
+    dotenv_val = (
+        str(extra_env.get("CVA_UI_PROFILE") or "").strip()
+        if extra_env is not None
+        else ""
+    )
+    resolved = (explicit or env_val or dotenv_val or cfg_cls.UI_PROFILE).lower()
+    if resolved not in VALID_UI_PROFILES:
+        valid = ", ".join(VALID_UI_PROFILES)
+        raise ValueError(
+            f"Unrecognized UI_PROFILE {resolved!r}; expected one of: {valid}."
+        )
+    return resolved
+
+
 def apply_app_configuration(
     app: Flask, test_config: dict[str, Any] | None = None
 ) -> tuple[bool, Path]:
@@ -192,6 +223,10 @@ def apply_app_configuration(
         )
         proxy_count = int(raw_proxy)
 
+    ui_profile = _resolve_ui_profile(
+        overrides, cfg_cls=cfg_cls, extra_env=dotenv_vals
+    )
+
     app.config.update(
         SECRET_KEY=secret_key,
         SESSION_COOKIE_SECURE=cookie_secure,
@@ -199,8 +234,12 @@ def apply_app_configuration(
         MAX_CONTENT_LENGTH=max_upload_mb * 1024 * 1024,
         TRUSTED_PROXY_COUNT=max(0, proxy_count),
         REPO_ROOT=str(repo_root),
+        UI_PROFILE=ui_profile,
     )
     app.config.update(overrides)
+    app.config["UI_PROFILE"] = _resolve_ui_profile(
+        app.config, cfg_cls=cfg_cls, extra_env=dotenv_vals
+    )
     if "MAX_UPLOAD_MB" in overrides and "MAX_CONTENT_LENGTH" not in overrides:
         app.config["MAX_CONTENT_LENGTH"] = int(overrides["MAX_UPLOAD_MB"]) * 1024 * 1024
 

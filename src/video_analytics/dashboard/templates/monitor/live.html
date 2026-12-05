@@ -25,11 +25,13 @@
       </a>
       {% endif %}
       {% if current_user and current_user.is_admin %}
+      {% if not is_seminar2_ui %}
       <a href="{{ url_for('views.vault_view') }}" class="cva-btn-ghost" title="Data Vault">
         {{ icon('vault', 15) }} <span>Vault</span>
       </a>
+      {% endif %}
       <a href="{{ url_for('views.annotate_studio_view') }}" class="cva-btn-ghost" title="Annotation Studio">
-        {{ icon('annotate', 15) }} <span>Annotation Studio</span>
+        {{ icon('annotate', 15) }} <span>{{ 'Frames & Auto-Label' if is_seminar2_ui else 'Annotation Studio' }}</span>
       </a>
       {% endif %}
       <a href="{{ url_for('api.api_export_csv') }}" class="cva-btn-ghost" title="Export CSV">

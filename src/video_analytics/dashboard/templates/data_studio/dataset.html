@@ -21,11 +21,13 @@
       {{ icon('split', 15) }} <span>Rebuild Splits</span>
     </button>
     {% if current_user and current_user.is_admin %}
+    {% if not is_seminar2_ui %}
     <a href="{{ url_for('views.vault_view') }}" class="cva-btn-ghost" title="Data Vault">
       {{ icon('vault', 15) }} <span>Vault</span>
     </a>
+    {% endif %}
     <a href="{{ url_for('views.annotate_studio_view') }}" class="cva-btn-ghost" title="Annotation Studio">
-      {{ icon('annotate', 15) }} <span>Annotate</span>
+      {{ icon('annotate', 15) }} <span>{{ 'Frames & Auto-Label' if is_seminar2_ui else 'Annotate' }}</span>
     </a>
     {% endif %}
     <a href="{{ url_for('api.api_dataset_profile') }}" class="cva-btn-ghost" title="Dataset JSON Profile">
@@ -102,9 +104,9 @@
   <div class="cva-info-banner">
     <div class="small">
       <strong>{{ prof.total_images }} frame(s)</strong> extracted, but <strong>0 bounding boxes</strong> are labeled yet.
-      Run COCO Auto-Label and review in local CVAT to populate ground-truth boxes.
+      {{ 'Run COCO Auto-Label or import a YOLO .zip archive to populate ground-truth boxes.' if is_seminar2_ui else 'Run COCO Auto-Label and review in local CVAT to populate ground-truth boxes.' }}
     </div>
-    <a href="{{ url_for('views.annotate_studio_view') }}" class="cva-btn-charcoal py-1 px-3">Open Annotation Studio</a>
+    <a href="{{ url_for('views.annotate_studio_view') }}" class="cva-btn-charcoal py-1 px-3">{{ 'Open Frames & Auto-Label' if is_seminar2_ui else 'Open Annotation Studio' }}</a>
   </div>
   {% endif %}
 
@@ -368,9 +370,11 @@
     <p class="small cva-muted mb-2">
       Synthetic <code>night</code>, <code>fog</code>, and <code>rain</code> variants are appended strictly to <code>splits/train.txt</code> while preserving exact YOLO bounding boxes; <code>val.txt</code> ({{ wx.val_total }}) and <code>test.txt</code> ({{ wx.test_total }}) remain 100% real footage.
     </p>
+    {% if not is_seminar2_ui %}
     <div class="small">
       CLI generator: <code>cva dataset augment-weather --dataset-dir data/datasets/campus6 --conditions night fog rain</code>
     </div>
+    {% endif %}
   </div>
 </section>
 

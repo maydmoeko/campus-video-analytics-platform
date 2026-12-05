@@ -12,8 +12,13 @@
   </div>
   <div class="d-flex flex-wrap gap-2">
     <a href="{{ url_for('views.training_view') }}" class="cva-btn-ghost">{{ icon('cpu', 15) }} <span>Training</span></a>
+    {% if is_seminar2_ui %}
+    <a href="{{ url_for('api.api_experiments_export_csv') }}" class="cva-btn-ghost" title="Export E1-E4 Benchmarks CSV">{{ icon('download', 15) }} <span>CSV</span></a>
+    <a href="{{ url_for('api.api_experiments_export_latex') }}" class="cva-btn-charcoal" title="Export Booktabs LaTeX Table">{{ icon('download', 15) }} <span>LaTeX (.tex)</span></a>
+    {% else %}
     <a href="{{ url_for('views.experiments_view') }}" class="cva-btn-ghost">{{ icon('sparkles', 15) }} <span>Experiments</span></a>
     <a href="{{ url_for('views.models_registry_view') }}" class="cva-btn-charcoal">{{ icon('layers', 15) }} <span>Registry</span></a>
+    {% endif %}
   </div>
 </div>
 

@@ -6,9 +6,9 @@
 <div class="cva-page-header align-items-center">
   <div class="d-flex align-items-center gap-2">
     <span class="cva-pastel-icon cva-icon-sky">{{ icon('sliders', 18) }}</span>
-    <h1 class="cva-page-title m-0">Configuration</h1>
+    <h1 class="cva-page-title m-0">{{ 'Gate & Model Config' if is_seminar2_ui else 'Configuration' }}</h1>
   </div>
-  {% if current_user and current_user.is_admin %}
+  {% if current_user and current_user.is_admin and not is_seminar2_ui %}
   <div class="d-flex gap-2">
     <a href="{{ url_for('views.vault_view') }}" class="cva-btn-ghost" title="Data Vault">
       {{ icon('vault', 15) }} <span>Vault</span>

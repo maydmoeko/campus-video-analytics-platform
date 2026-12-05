@@ -113,8 +113,11 @@ def init_extensions(
 
     @app.context_processor
     def _inject_template_globals() -> dict[str, Any]:
+        ui_profile = str(current_app.config.get("UI_PROFILE") or "full").strip().lower()
         return {
             "current_user": getattr(g, "current_user", None),
             "csrf_token": get_or_create_csrf_token,
             "host_hw": container.admin.get_host_hardware_summary(),
+            "ui_profile": ui_profile,
+            "is_seminar2_ui": ui_profile == "seminar2",
         }
