@@ -209,7 +209,7 @@ class TrainingService:
             try:
                 build_train_kwargs(
                     scale=yolo_scale,
-                    data_yaml="data/datasets/campus6/data.yaml",
+                    data_yaml=self.ctx.paths.dataset_yaml_rel,
                     epochs=int(epochs),
                     imgsz=int(imgsz),
                     batch=int(batch),

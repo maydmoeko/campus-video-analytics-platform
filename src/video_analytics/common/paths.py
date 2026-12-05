@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 
 
 def get_repo_root() -> Path:
@@ -18,8 +19,28 @@ def lifecycle_override_path(repo_root: str | Path | None = None) -> Path:
     return root / "data" / "runtime" / "lifecycle.override.yaml"
 
 
-def read_dotenv_values(env_file: str | Path) -> dict[str, str | None]:
-    """Read key-value pairs from `env_file` without mutating global `os.environ`."""
+_ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_RESERVED_MEDIA_ROOT_DIRS = frozenset(
+    {
+        ".git",
+        ".github",
+        ".venv",
+        "venv",
+        "configs",
+        "src",
+        "scripts",
+        "tests",
+        "migrations",
+        "docker",
+        "docs",
+        "models",
+        "experiments",
+    }
+)
+
+
+def _read_dotenv_mapping(env_file: str | Path, *, interpolate: bool = True) -> dict[str, str | None]:
+    """Read `.env` entries respecting `CVA_IGNORE_DOTENV_FILE` without mutating `os.environ`."""
     from dotenv import dotenv_values
 
     lex_abs = os.path.abspath(env_file)
@@ -34,7 +55,54 @@ def read_dotenv_values(env_file: str | Path) -> dict[str, str | None]:
                 return {}
     if not resolved.is_file():
         return {}
-    return dict(dotenv_values(resolved))
+    return dict(dotenv_values(resolved, interpolate=interpolate))
+
+
+def read_dotenv_values(env_file: str | Path) -> dict[str, str | None]:
+    """Read key-value pairs from `env_file` without mutating global `os.environ`."""
+    return _read_dotenv_mapping(env_file, interpolate=True)
+
+
+def normalize_configured_rel_path(
+    raw_val: str | Path,
+    *,
+    var_name: str = "path",
+    reject_reserved: bool = True,
+) -> str:
+    """Validate and normalize an env-configured repo-relative POSIX path."""
+    raw = str(raw_val or "").strip().replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    raw = raw.rstrip("/")
+    parts = Path(raw).parts
+    if (
+        not raw
+        or raw == "."
+        or "\x00" in raw
+        or raw.startswith("/")
+        or ":" in raw
+        or ".." in parts
+    ):
+        raise ValueError(f"Unsafe or non-relative path in {var_name}: {raw_val!r}")
+    top = parts[0].lower() if parts else ""
+    if reject_reserved and (top in _RESERVED_MEDIA_ROOT_DIRS or top.startswith(".env")):
+        raise ValueError(
+            f"{var_name} cannot target reserved repository directory {parts[0]!r}: {raw_val!r}"
+        )
+    return raw
+
+
+def _expand_env_placeholders(raw: str, lookup: dict[str, str]) -> str:
+    cur = raw
+    for _ in range(4):
+        updated = _ENV_PLACEHOLDER_RE.sub(
+            lambda m: lookup.get(m.group(1)) or (m.group(2) if m.group(2) is not None else ""),
+            cur,
+        )
+        if updated == cur:
+            break
+        cur = updated
+    return cur
 
 
 def resolve_config_workspace_root(
@@ -287,13 +355,94 @@ def to_repo_relative(
 
 @dataclass(frozen=True)
 class ProjectPaths:
-    """Typed path helper bound to an explicit or default `repo_root`."""
+    """Typed path helper bound to `repo_root` with `.env` / `os.environ` dataset & media resolution (`[REQ-013-01]`)."""
 
     repo_root: Path
 
     def __init__(self, repo_root: str | Path | None = None) -> None:
         resolved = Path(repo_root).resolve() if repo_root is not None else get_repo_root()
         object.__setattr__(self, "repo_root", resolved)
+
+    def _raw_env_map(self) -> dict[str, str]:
+        dotenv_raw = _read_dotenv_mapping(self.env_file, interpolate=False)
+        merged: dict[str, str] = {
+            str(k): str(v) for k, v in dotenv_raw.items() if v is not None
+        }
+        for k, v in os.environ.items():
+            if k.startswith("CVA_") and v is not None:
+                merged[k] = str(v)
+        return merged
+
+    def _resolve_rel_setting(
+        self,
+        var_name: str,
+        default_rel: str,
+        resolved_vars: dict[str, str],
+        raw_env: dict[str, str],
+    ) -> str:
+        raw_val = (os.environ.get(var_name) or "").strip()
+        if not raw_val:
+            raw_val = (raw_env.get(var_name) or "").strip()
+        if not raw_val:
+            return default_rel
+        lookup = {**raw_env, **resolved_vars}
+        expanded = _expand_env_placeholders(raw_val, lookup)
+        return normalize_configured_rel_path(expanded, var_name=var_name)
+
+    def _resolved_tree(self) -> dict[str, str]:
+        raw_env = self._raw_env_map()
+        resolved: dict[str, str] = {}
+
+        data_rel = self._resolve_rel_setting("CVA_DATA_DIR", "data", resolved, raw_env)
+        resolved["CVA_DATA_DIR"] = data_rel
+
+        resolved["CVA_RUNTIME_DIR"] = f"{data_rel}/runtime"
+        resolved["CVA_RAW_UPLOADS_DIR"] = self._resolve_rel_setting(
+            "CVA_RAW_UPLOADS_DIR", f"{data_rel}/raw/uploads", resolved, raw_env
+        )
+        resolved["CVA_INTERIM_DIR"] = self._resolve_rel_setting(
+            "CVA_INTERIM_DIR", f"{data_rel}/interim", resolved, raw_env
+        )
+        resolved["CVA_TRACKING_GT_DIR"] = self._resolve_rel_setting(
+            "CVA_TRACKING_GT_DIR", f"{data_rel}/tracking_gt", resolved, raw_env
+        )
+        resolved["CVA_ANNOTATIONS_DIR"] = self._resolve_rel_setting(
+            "CVA_ANNOTATIONS_DIR", f"{data_rel}/annotations", resolved, raw_env
+        )
+        datasets_rel = self._resolve_rel_setting(
+            "CVA_DATASETS_DIR", f"{data_rel}/datasets", resolved, raw_env
+        )
+        resolved["CVA_DATASETS_DIR"] = datasets_rel
+
+        active_ds_rel = self._resolve_rel_setting(
+            "CVA_ACTIVE_DATASET_DIR", f"{datasets_rel}/campus6", resolved, raw_env
+        )
+        resolved["CVA_ACTIVE_DATASET_DIR"] = active_ds_rel
+
+        resolved["CVA_DATASET_YAML"] = self._resolve_rel_setting(
+            "CVA_DATASET_YAML", f"{active_ds_rel}/data.yaml", resolved, raw_env
+        )
+        resolved["CVA_DATASET_IMAGES_DIR"] = self._resolve_rel_setting(
+            "CVA_DATASET_IMAGES_DIR", f"{active_ds_rel}/images", resolved, raw_env
+        )
+        resolved["CVA_DATASET_LABELS_DIR"] = self._resolve_rel_setting(
+            "CVA_DATASET_LABELS_DIR", f"{active_ds_rel}/labels", resolved, raw_env
+        )
+        splits_rel = self._resolve_rel_setting(
+            "CVA_DATASET_SPLITS_DIR", f"{active_ds_rel}/splits", resolved, raw_env
+        )
+        resolved["CVA_DATASET_SPLITS_DIR"] = splits_rel
+
+        resolved["CVA_TRAIN_SPLIT_PATH"] = self._resolve_rel_setting(
+            "CVA_TRAIN_SPLIT_PATH", f"{splits_rel}/train.txt", resolved, raw_env
+        )
+        resolved["CVA_VAL_SPLIT_PATH"] = self._resolve_rel_setting(
+            "CVA_VAL_SPLIT_PATH", f"{splits_rel}/val.txt", resolved, raw_env
+        )
+        resolved["CVA_TEST_SPLIT_PATH"] = self._resolve_rel_setting(
+            "CVA_TEST_SPLIT_PATH", f"{splits_rel}/test.txt", resolved, raw_env
+        )
+        return resolved
 
     @property
     def env_file(self) -> Path:
@@ -324,24 +473,229 @@ class ProjectPaths:
         return self.configs_dir / "lifecycle.yaml"
 
     @property
+    def data_rel(self) -> str:
+        return self._resolved_tree()["CVA_DATA_DIR"]
+
+    @property
     def data_dir(self) -> Path:
-        return self.repo_root / "data"
+        return self.repo_root / self.data_rel
 
     @property
     def runtime_dir(self) -> Path:
-        return self.data_dir / "runtime"
+        return self.repo_root / self._resolved_tree()["CVA_RUNTIME_DIR"]
 
     @property
     def lifecycle_override_yaml(self) -> Path:
         return self.runtime_dir / "lifecycle.override.yaml"
 
     @property
+    def raw_videos_rel_dirs(self) -> tuple[str, ...]:
+        resolved = self._resolved_tree()
+        raw_env = self._raw_env_map()
+        raw_spec = (
+            (os.environ.get("CVA_RAW_VIDEOS_DIRS") or "").strip()
+            or (os.environ.get("CVA_RAW_VIDEOS_DIR") or "").strip()
+            or (raw_env.get("CVA_RAW_VIDEOS_DIRS") or "").strip()
+            or (raw_env.get("CVA_RAW_VIDEOS_DIR") or "").strip()
+        )
+        if not raw_spec:
+            data_rel = resolved["CVA_DATA_DIR"]
+            return (f"{data_rel}/datasets/video_records", f"{data_rel}/raw/video_records")
+        lookup = {**raw_env, **resolved}
+        var_used = (
+            "CVA_RAW_VIDEOS_DIRS"
+            if (os.environ.get("CVA_RAW_VIDEOS_DIRS") or raw_env.get("CVA_RAW_VIDEOS_DIRS"))
+            else "CVA_RAW_VIDEOS_DIR"
+        )
+        out: list[str] = []
+        for token in raw_spec.split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            expanded = _expand_env_placeholders(tok, lookup)
+            norm = normalize_configured_rel_path(expanded, var_name=var_used)
+            if norm not in out:
+                out.append(norm)
+        if not out:
+            raise ValueError(f"{var_used} must specify at least one valid directory.")
+        return tuple(out)
+
+    @property
+    def raw_videos_dirs(self) -> tuple[Path, ...]:
+        return tuple(self.repo_root / rel for rel in self.raw_videos_rel_dirs)
+
+    @property
+    def primary_raw_videos_rel(self) -> str:
+        return self.raw_videos_rel_dirs[0]
+
+    @property
+    def primary_raw_videos_dir(self) -> Path:
+        return self.repo_root / self.primary_raw_videos_rel
+
+    @property
+    def raw_uploads_rel(self) -> str:
+        return self._resolved_tree()["CVA_RAW_UPLOADS_DIR"]
+
+    @property
+    def raw_uploads_dir(self) -> Path:
+        return self.repo_root / self.raw_uploads_rel
+
+    @property
+    def interim_rel(self) -> str:
+        return self._resolved_tree()["CVA_INTERIM_DIR"]
+
+    @property
+    def interim_dir(self) -> Path:
+        return self.repo_root / self.interim_rel
+
+    @property
+    def tracking_gt_rel(self) -> str:
+        return self._resolved_tree()["CVA_TRACKING_GT_DIR"]
+
+    @property
+    def tracking_gt_dir(self) -> Path:
+        return self.repo_root / self.tracking_gt_rel
+
+    @property
+    def annotations_rel(self) -> str:
+        return self._resolved_tree()["CVA_ANNOTATIONS_DIR"]
+
+    @property
+    def annotations_dir(self) -> Path:
+        return self.repo_root / self.annotations_rel
+
+    @property
+    def datasets_rel(self) -> str:
+        return self._resolved_tree()["CVA_DATASETS_DIR"]
+
+    @property
     def datasets_dir(self) -> Path:
-        return self.data_dir / "datasets"
+        return self.repo_root / self.datasets_rel
+
+    @property
+    def active_dataset_rel(self) -> str:
+        return self._resolved_tree()["CVA_ACTIVE_DATASET_DIR"]
+
+    @property
+    def active_dataset_dir(self) -> Path:
+        return self.repo_root / self.active_dataset_rel
 
     @property
     def campus6_dir(self) -> Path:
-        return self.datasets_dir / "campus6"
+        """Backward-compatible alias for `active_dataset_dir`."""
+        return self.active_dataset_dir
+
+    @property
+    def dataset_yaml_rel(self) -> str:
+        return self._resolved_tree()["CVA_DATASET_YAML"]
+
+    @property
+    def dataset_yaml(self) -> Path:
+        return self.repo_root / self.dataset_yaml_rel
+
+    @property
+    def dataset_images_rel(self) -> str:
+        return self._resolved_tree()["CVA_DATASET_IMAGES_DIR"]
+
+    @property
+    def dataset_images_dir(self) -> Path:
+        return self.repo_root / self.dataset_images_rel
+
+    @property
+    def dataset_labels_rel(self) -> str:
+        return self._resolved_tree()["CVA_DATASET_LABELS_DIR"]
+
+    @property
+    def dataset_labels_dir(self) -> Path:
+        return self.repo_root / self.dataset_labels_rel
+
+    @property
+    def dataset_splits_rel(self) -> str:
+        return self._resolved_tree()["CVA_DATASET_SPLITS_DIR"]
+
+    @property
+    def dataset_splits_dir(self) -> Path:
+        return self.repo_root / self.dataset_splits_rel
+
+    @property
+    def train_split_rel(self) -> str:
+        return self._resolved_tree()["CVA_TRAIN_SPLIT_PATH"]
+
+    @property
+    def train_split_path(self) -> Path:
+        return self.repo_root / self.train_split_rel
+
+    @property
+    def val_split_rel(self) -> str:
+        return self._resolved_tree()["CVA_VAL_SPLIT_PATH"]
+
+    @property
+    def val_split_path(self) -> Path:
+        return self.repo_root / self.val_split_rel
+
+    @property
+    def test_split_rel(self) -> str:
+        return self._resolved_tree()["CVA_TEST_SPLIT_PATH"]
+
+    @property
+    def test_split_path(self) -> Path:
+        return self.repo_root / self.test_split_rel
+
+    def split_rel(self, split_name: str) -> str:
+        norm = str(split_name or "").strip().lower()
+        tree = self._resolved_tree()
+        mapping = {
+            "train": tree["CVA_TRAIN_SPLIT_PATH"],
+            "val": tree["CVA_VAL_SPLIT_PATH"],
+            "test": tree["CVA_TEST_SPLIT_PATH"],
+        }
+        if norm not in mapping:
+            raise ValueError(f"Unsupported dataset split {split_name!r}; expected train, val, or test.")
+        return mapping[norm]
+
+    def split_path(self, split_name: str) -> Path:
+        return self.repo_root / self.split_rel(split_name)
+
+    def split_rel_for_data_yaml(self, split_name: str) -> str:
+        """Return split path relative to `active_dataset_dir` for YOLO `data.yaml`."""
+        return os.path.relpath(self.split_path(split_name), self.active_dataset_dir).replace("\\", "/")
+
+    def media_prefixes(self) -> tuple[str, ...]:
+        """Return normalized trailing-slash repo-relative prefixes allowed for vault media streaming."""
+        tree = self._resolved_tree()
+        raw_prefixes = [
+            "data/raw/",
+            "data/datasets/",
+            "data/interim/",
+            "data/tracking_gt/",
+            f"{tree['CVA_DATA_DIR']}/raw/",
+            *(f"{rel}/" for rel in self.raw_videos_rel_dirs),
+            f"{tree['CVA_RAW_UPLOADS_DIR']}/",
+            f"{tree['CVA_INTERIM_DIR']}/",
+            f"{tree['CVA_TRACKING_GT_DIR']}/",
+            f"{tree['CVA_DATASETS_DIR']}/",
+            f"{tree['CVA_ACTIVE_DATASET_DIR']}/",
+            f"{tree['CVA_DATASET_IMAGES_DIR']}/",
+        ]
+        deduped: list[str] = []
+        for pref in raw_prefixes:
+            if pref not in deduped:
+                deduped.append(pref)
+        return tuple(deduped)
+
+    def allowed_media_roots(self) -> tuple[Path, ...]:
+        """Return filesystem roots authorized for `DataVaultService` media resolution."""
+        return (
+            self.repo_root,
+            self.data_dir.resolve(),
+            *(d.resolve() for d in self.raw_videos_dirs),
+            self.raw_uploads_dir.resolve(),
+            self.interim_dir.resolve(),
+            self.tracking_gt_dir.resolve(),
+            self.datasets_dir.resolve(),
+            self.active_dataset_dir.resolve(),
+            self.dataset_images_dir.resolve(),
+        )
 
     @property
     def models_dir(self) -> Path:
@@ -360,6 +714,7 @@ __all__ = [
     "ProjectPaths",
     "get_repo_root",
     "lifecycle_override_path",
+    "normalize_configured_rel_path",
     "read_dotenv_values",
     "resolve_config_workspace_root",
     "resolve_dataset_repo_root",

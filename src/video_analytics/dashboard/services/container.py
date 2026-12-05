@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from video_analytics.capture.video_source import FramePacket
 from video_analytics.common.config import load_lifecycle_config, load_tracker_config
+from video_analytics.common.paths import ProjectPaths
 from video_analytics.dashboard.services.admin_service import AdminOpsService
 from video_analytics.dashboard.services.context import ServiceContext
 from video_analytics.dashboard.services.cvat_service import CvatAnnotationService
@@ -94,13 +95,15 @@ class ServiceContainer:
         owns_engine: bool = False,
     ) -> None:
         self._owns_engine = bool(owns_engine)
-        lifecycle_cfg = load_lifecycle_config(repo_root / "configs" / "lifecycle.yaml")
+        paths = ProjectPaths(repo_root)
+        lifecycle_cfg = load_lifecycle_config(paths.lifecycle_yaml)
         annotator = AnnotationStudioService(
             repo_root=repo_root,
             pre_annotator_override=pre_annotator_override,
             capture_source_factory=capture_source_factory,
+            paths=paths,
         )
-        vault = DataVaultService(repo_root=repo_root)
+        vault = DataVaultService(repo_root=repo_root, paths=paths)
 
         cam_id, det_id, trk_id = _resolve_or_seed_default_entities(
             engine, session_factory, repo_root

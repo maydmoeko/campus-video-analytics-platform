@@ -31,7 +31,8 @@ class DatasetStudioService:
 
     def load_dataset_studio_context(self) -> dict[str, Any]:
         """Return cached 6-Point Dataset Health Profile + 8-Menu & Three Cautions metadata."""
-        ds_dir = self.ctx.repo_root / "data" / "datasets" / "campus6"
+        paths = self.ctx.paths
+        ds_dir = paths.active_dataset_dir
         report_path = ds_dir / "profile_report.json"
         has_cached_report = False
         profile: dict[str, Any] | None = None
@@ -46,7 +47,7 @@ class DatasetStudioService:
         if profile is None:
             splits_counts: dict[str, int] = {"train": 0, "val": 0, "test": 0}
             for sp_name in ("train", "val", "test"):
-                sp_file = ds_dir / "splits" / f"{sp_name}.txt"
+                sp_file = paths.split_path(sp_name)
                 if sp_file.is_file():
                     splits_counts[sp_name] = sum(
                         1
@@ -96,7 +97,7 @@ class DatasetStudioService:
             }
 
         version_registry: list[dict[str, str]] = []
-        readme_path = self.ctx.repo_root / "data" / "README.md"
+        readme_path = paths.data_dir / "README.md"
         if readme_path.is_file():
             in_reg = False
             for ln in readme_path.read_text(encoding="utf-8").splitlines():
@@ -136,7 +137,7 @@ class DatasetStudioService:
             "val_test_synthetic": 0,
         }
         for sp_name in ("train", "val", "test"):
-            sp_file = ds_dir / "splits" / f"{sp_name}.txt"
+            sp_file = paths.split_path(sp_name)
             if not sp_file.is_file():
                 continue
             for raw_ln in sp_file.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -166,7 +167,7 @@ class DatasetStudioService:
                         weather_summary["val_test_synthetic"] += 1
 
         return {
-            "dataset_path": "data/datasets/campus6",
+            "dataset_path": paths.active_dataset_rel,
             "has_cached_report": has_cached_report,
             "splits": profile.get("splits", {"train": 0, "val": 0, "test": 0}),
             "profile": profile,
@@ -227,10 +228,12 @@ class DatasetStudioService:
         self, payload: dict[str, Any], *, created_by: int | None = None
     ) -> dict[str, Any]:
         """Create a mutable `draft` Dataset version record."""
-        name = str(payload.get("name") or "campus6").strip()
+        paths = self.ctx.paths
+        default_name = paths.active_dataset_dir.name or "campus6"
+        name = str(payload.get("name") or default_name).strip()
         version = str(payload.get("version") or "").strip()
         data_yaml_path = (
-            str(payload.get("data_yaml_path") or "data/datasets/campus6/data.yaml")
+            str(payload.get("data_yaml_path") or paths.dataset_yaml_rel)
             .strip()
             .replace("\\", "/")
         )
@@ -324,13 +327,21 @@ class DatasetStudioService:
             )
 
         # Step 2: Disk scan & SHA-256 label hashing OUTSIDE open DB write lock
+        paths = self.ctx.paths
         ds_dir = (self.ctx.repo_root / data_yaml_path).resolve().parent
         repo_resolved = self.ctx.repo_root.resolve()
-        img_dir = ds_dir / "images"
-        lbl_dir = ds_dir / "labels"
-        splits_dir = ds_dir / "splits"
+        is_active_ds = ds_dir == paths.active_dataset_dir.resolve()
+        img_dir = paths.dataset_images_dir if is_active_ds else (ds_dir / "images")
+        lbl_dir = paths.dataset_labels_dir if is_active_ds else (ds_dir / "labels")
+        splits_dir = paths.dataset_splits_dir if is_active_ds else (ds_dir / "splits")
         splits_dir.mkdir(parents=True, exist_ok=True)
         ds_rel_base = ds_dir.relative_to(repo_resolved).as_posix()
+        lbl_rel_base = (
+            paths.dataset_labels_rel if is_active_ds else f"{ds_rel_base}/labels"
+        )
+        img_rel_base = (
+            paths.dataset_images_rel if is_active_ds else f"{ds_rel_base}/images"
+        )
         all_disk_imgs = (
             sorted(
                 p.resolve().relative_to(repo_resolved).as_posix()
@@ -348,8 +359,8 @@ class DatasetStudioService:
 
         def _normalize_item_img(raw_img: str) -> str:
             rel_norm = str(raw_img).replace("\\", "/").lstrip("/")
-            if not rel_norm.startswith("data/"):
-                return f"{ds_rel_base}/images/{Path(rel_norm).name}"
+            if not rel_norm.startswith((f"{paths.data_rel}/", "data/")):
+                return f"{img_rel_base}/{Path(rel_norm).name}"
             return rel_norm
 
         def _queue_split_image(
@@ -424,7 +435,7 @@ class DatasetStudioService:
         for sp_name, sid, clip_id, task_id, cond_tag, rel_img in pending_rows:
             stem = Path(rel_img).stem
             lbl_abs = lbl_dir / f"{stem}.txt"
-            rel_lbl = f"{ds_rel_base}/labels/{stem}.txt"
+            rel_lbl = f"{lbl_rel_base}/{stem}.txt"
             lbl_sha = (
                 hashlib.sha256(lbl_abs.read_bytes()).hexdigest()
                 if lbl_abs.is_file()
@@ -447,7 +458,9 @@ class DatasetStudioService:
         for sp_name, entries in split_paths.items():
             if entries:
                 summary[sp_name] = max(summary[sp_name], len(entries))
-            (splits_dir / f"{sp_name}.txt").write_text(
+            sp_file = paths.split_path(sp_name) if is_active_ds else (splits_dir / f"{sp_name}.txt")
+            sp_file.parent.mkdir(parents=True, exist_ok=True)
+            sp_file.write_text(
                 "\n".join(entries) + ("\n" if entries else ""), encoding="utf-8"
             )
 

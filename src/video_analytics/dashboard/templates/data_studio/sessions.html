@@ -9,7 +9,7 @@
     <h1 class="cva-page-title m-0">Videos &amp; Frames</h1>
   </div>
   <div class="d-flex flex-wrap gap-2">
-    <button type="button" id="scanRawClipsBtn" class="cva-btn-ghost" title="Scan data/raw/ and bulk-register unindexed clips grouped by folder">
+    <button type="button" id="scanRawClipsBtn" class="cva-btn-ghost" title="Scan configured raw video folders and bulk-register unindexed clips grouped by folder">
       {{ icon('layers', 15) }} <span>Scan Raw Clips{% if unregistered_clips %} ({{ unregistered_clips|length }}){% endif %}</span>
     </button>
     <a href="{{ url_for('views.vault_view') }}" class="cva-btn-ghost">{{ icon('vault', 15) }} <span>Vault</span></a>
@@ -20,7 +20,7 @@
 {% if unregistered_clips %}
 <div class="cva-info-banner" role="status">
   <div class="small">
-    <strong>{{ unregistered_clips|length }} raw clip(s)</strong> found in <code>data/raw/</code> are not yet linked to a recording session.
+    <strong>{{ unregistered_clips|length }} raw clip(s)</strong> found in configured raw clip directories are not yet linked to a recording session.
     Use <strong>Scan Raw Clips</strong> to group them automatically by folder into probed sessions.
   </div>
   <span id="scanFeedbackBanner" class="small fw-semibold"></span>
@@ -40,7 +40,7 @@
           <div class="mb-2">
             <label for="sessionClipSelect" class="cva-field-label">Pick Indexed Clip</label>
             <select id="sessionClipSelect" class="form-select form-select-sm">
-              <option value="">-- Select from data/raw/ --</option>
+              <option value="">-- Select raw clip --</option>
               {% for uc in unregistered_clips %}
               <option value="{{ uc.repo_path }}" data-session-code="{{ uc.suggested_session_code }}" data-time-block="{{ uc.suggested_time_block or '' }}">
                 [New] {{ uc.suggested_session_code }} / {{ uc.name }}
@@ -60,7 +60,7 @@
             <label for="sessionClipInput" class="cva-field-label">Clip Relative Path</label>
             <input id="sessionClipInput" list="sessionClipList" class="form-control form-control-sm"
                    value="{{ unregistered_clips[0].repo_path if unregistered_clips else (available_clips[0] if available_clips else '') }}"
-                   placeholder="data/raw/video_records/...">
+                   placeholder="data/datasets/video_records/...">
             <datalist id="sessionClipList">
               {% for clip in available_clips %}<option value="{{ clip }}"></option>{% endfor %}
             </datalist>
@@ -158,7 +158,7 @@
               </td>
             </tr>
             {% else %}
-            <tr><td colspan="8" class="text-center cva-muted py-4">No sessions registered yet. Click <strong>Scan Raw Clips</strong> above to import your <code>data/raw/</code> recordings.</td></tr>
+            <tr><td colspan="8" class="text-center cva-muted py-4">No sessions registered yet. Click <strong>Scan Raw Clips</strong> above to import your raw clip recordings.</td></tr>
             {% endfor %}
           </tbody>
         </table>

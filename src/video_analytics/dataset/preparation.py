@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 
-from video_analytics.common.paths import get_repo_root
+from video_analytics.common.paths import ProjectPaths, get_repo_root, resolve_dataset_roots
 
 REPO_ROOT = get_repo_root()
 CLIP_OR_SESSION_PATTERN = re.compile(r"^(?P<prefix>[A-Za-z0-9]+_[0-9]{8}_[A-Za-z0-9]+)")
@@ -256,24 +256,36 @@ def assign_splits_by_group(
 def write_split_manifests(
     dataset_dir: Path,
     splits: dict[str, Iterable[str]],
+    *,
+    repo_root: Path | None = None,
 ) -> None:
-    """Write `splits/train.txt`, `splits/val.txt`, and `splits/test.txt` under `dataset_dir`."""
-    (dataset_dir / "images").mkdir(parents=True, exist_ok=True)
-    (dataset_dir / "labels").mkdir(parents=True, exist_ok=True)
-    splits_dir = dataset_dir / "splits"
+    """Write `train`/`val`/`test` split manifests under `ProjectPaths` or `dataset_dir/splits/`."""
+    ds_dir, root = resolve_dataset_roots(dataset_dir, repo_root)
+    paths = ProjectPaths(root)
+    use_env_paths = ds_dir == paths.active_dataset_dir or ds_dir.resolve() == paths.active_dataset_dir.resolve()
+    (paths.dataset_images_dir if use_env_paths else (ds_dir / "images")).mkdir(parents=True, exist_ok=True)
+    (paths.dataset_labels_dir if use_env_paths else (ds_dir / "labels")).mkdir(parents=True, exist_ok=True)
+    splits_dir = paths.dataset_splits_dir if use_env_paths else (ds_dir / "splits")
     splits_dir.mkdir(parents=True, exist_ok=True)
     for split_name in ("train", "val", "test"):
         lines = [line.strip() for line in splits.get(split_name, []) if line.strip()]
-        out_path = splits_dir / f"{split_name}.txt"
+        out_path = paths.split_path(split_name) if use_env_paths else (splits_dir / f"{split_name}.txt")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         content = "\n".join(lines) + ("\n" if lines else "")
         out_path.write_text(content, encoding="utf-8")
 
 
 def check_local_raw_assets(repo_root: Path | None = None) -> dict[str, object]:
-    """Inspect optional gitignored local raw media under `data/raw/video_records/2022-05-17_pm`."""
+    """Inspect optional gitignored local raw media across configured `video_records` paths."""
     root = (Path(repo_root) if repo_root is not None else REPO_ROOT).resolve()
-    raw_session_dir = root / "data" / "raw" / "video_records" / "2022-05-17_pm"
-    if not raw_session_dir.is_dir():
+    paths = ProjectPaths(root)
+    raw_session_dir: Path | None = None
+    for base_dir in paths.raw_videos_dirs:
+        cand = base_dir / "2022-05-17_pm"
+        if cand.is_dir() and any(cand.glob("*.mp4")):
+            raw_session_dir = cand
+            break
+    if raw_session_dir is None:
         return {"has_local_raw": False, "unique_clip_count": 0, "errors": []}
 
     mp4_files = sorted(raw_session_dir.glob("*.mp4"))
@@ -317,11 +329,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_extract.add_argument("--max-frames", type=int, default=None, help="Optional cap per clip.")
     p_extract.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root.")
 
+    default_ds_dir = ProjectPaths(REPO_ROOT).active_dataset_dir
     p_split = sub.add_parser("split", help="Generate splits/{train,val,test}.txt without clip leakage.")
     p_split.add_argument(
         "--dataset-dir",
         type=Path,
-        default=REPO_ROOT / "data" / "datasets" / "campus6",
+        default=default_ds_dir,
         help="Dataset directory containing splits/.",
     )
     p_split.add_argument("--images-dir", type=Path, default=None, help="Directory of images to scan.")
@@ -332,7 +345,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Ingest a YOLOv8 export, remap classes to COCO-aligned Campus6 0..5, and rebuild session splits.",
     )
     p_ingest.add_argument("--export-dir", type=Path, required=True, help="Extracted YOLOv8 export directory.")
-    p_ingest.add_argument("--dataset-dir", type=Path, default=REPO_ROOT / "data" / "datasets" / "campus6")
+    p_ingest.add_argument("--dataset-dir", type=Path, default=default_ds_dir)
     p_ingest.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     p_ingest.add_argument("--project-name", default=None)
     p_ingest.add_argument("--dataset-version", default=None)
@@ -343,7 +356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "profile",
         help="Run the single-pass 6-Point Dataset Health Check and emit JSON + thesis Markdown reports.",
     )
-    p_profile.add_argument("--dataset-dir", type=Path, default=REPO_ROOT / "data" / "datasets" / "campus6")
+    p_profile.add_argument("--dataset-dir", type=Path, default=default_ds_dir)
     p_profile.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     p_profile.add_argument("--report-json", type=Path, default=None)
     p_profile.add_argument("--report-md", type=Path, default=None)
@@ -357,7 +370,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "augment-weather",
         help="Generate deterministic night/fog/rain training copies strictly inside splits/train.txt.",
     )
-    p_aug.add_argument("--dataset-dir", type=Path, default=REPO_ROOT / "data" / "datasets" / "campus6")
+    p_aug.add_argument("--dataset-dir", type=Path, default=default_ds_dir)
     p_aug.add_argument("--conditions", default="night,fog,rain")
     p_aug.add_argument("--seed", type=int, default=42)
     p_aug.add_argument("--repo-root", type=Path, default=REPO_ROOT)

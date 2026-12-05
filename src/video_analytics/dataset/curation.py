@@ -26,7 +26,32 @@ import numpy as np
 import yaml
 
 from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES
-from video_analytics.common.paths import resolve_dataset_roots
+from video_analytics.common.paths import ProjectPaths, resolve_dataset_roots
+
+
+def _resolve_curation_layout(
+    ds_root: Path,
+    root: Path,
+) -> tuple[Path, Path, dict[str, Path], Path, dict[str, str], Path]:
+    """Return images, labels, split files, data.yaml, yaml split rels, and README path."""
+    paths = ProjectPaths(root)
+    if ds_root.resolve() == paths.active_dataset_dir.resolve():
+        return (
+            paths.dataset_images_dir,
+            paths.dataset_labels_dir,
+            {sp: paths.split_path(sp) for sp in ("train", "val", "test")},
+            paths.dataset_yaml,
+            {sp: paths.split_rel_for_data_yaml(sp) for sp in ("train", "val", "test")},
+            paths.data_dir / "README.md",
+        )
+    return (
+        ds_root / "images",
+        ds_root / "labels",
+        {sp: ds_root / "splits" / f"{sp}.txt" for sp in ("train", "val", "test")},
+        ds_root / "data.yaml",
+        {sp: f"splits/{sp}.txt" for sp in ("train", "val", "test")},
+        paths.data_dir / "README.md",
+    )
 
 _NAME_TO_CAMPUS_ID: dict[str, int] = {
     name: cid for cid, name in EXPECTED_CAMPUS_CLASSES.items()
@@ -293,12 +318,14 @@ def ingest_yolo_export(
     raw_yaml = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
     id_remap = build_class_id_remap(raw_yaml.get("names") or {})
 
-    dst_images = dst_root / "images"
-    dst_labels = dst_root / "labels"
-    dst_splits = dst_root / "splits"
+    dst_images, dst_labels, split_paths, dst_yaml, yaml_splits, default_readme = (
+        _resolve_curation_layout(dst_root, root)
+    )
     dst_images.mkdir(parents=True, exist_ok=True)
     dst_labels.mkdir(parents=True, exist_ok=True)
-    dst_splits.mkdir(parents=True, exist_ok=True)
+    dst_yaml.parent.mkdir(parents=True, exist_ok=True)
+    for sp_path in split_paths.values():
+        sp_path.parent.mkdir(parents=True, exist_ok=True)
 
     candidate_pairs: list[tuple[Path, Path | None]] = []
     split_subdirs = [exp_root / s for s in ("train", "valid", "val", "test") if (exp_root / s).is_dir()]
@@ -336,7 +363,7 @@ def ingest_yolo_export(
     splits = assign_leakage_free_splits(ingested_rel_paths)
     for sp_name in ("train", "val", "test"):
         rows = splits[sp_name]
-        (dst_splits / f"{sp_name}.txt").write_text(
+        split_paths[sp_name].write_text(
             "\n".join(rows) + ("\n" if rows else ""),
             encoding="utf-8",
         )
@@ -344,15 +371,15 @@ def ingest_yolo_export(
     rel_ds_path = dst_root.relative_to(root).as_posix()
     canonical_yaml_text = (
         f"path: {rel_ds_path}\n"
-        "train: splits/train.txt\n"
-        "val: splits/val.txt\n"
-        "test: splits/test.txt\n"
+        f"train: {yaml_splits['train']}\n"
+        f"val: {yaml_splits['val']}\n"
+        f"test: {yaml_splits['test']}\n"
         "names: {0: person, 1: bicycle, 2: car, 3: motorcycle, 4: bus, 5: truck}\n"
     )
-    (dst_root / "data.yaml").write_text(canonical_yaml_text, encoding="utf-8")
+    dst_yaml.write_text(canonical_yaml_text, encoding="utf-8")
 
     if project_name and dataset_version:
-        target_readme = readme_path or (root / "data" / "README.md")
+        target_readme = readme_path or default_readme
         if target_readme.is_file():
             record_version_in_readme(
                 target_readme,
@@ -438,21 +465,20 @@ def profile_dataset(
 ) -> dict[str, Any]:
     """Execute the single-pass 6-Point Dataset Health Check (`[REQ-CVA-13]`, `[REQ-PERF-01]`)."""
     ds_root, root = resolve_dataset_roots(dataset_dir, repo_root)
-    labels_dir = ds_root / "labels"
-    splits_dir = ds_root / "splits"
+    images_dir, labels_dir, split_paths, _, _, _ = _resolve_curation_layout(ds_root, root)
 
     split_entries: dict[str, list[str]] = {"train": [], "val": [], "test": []}
     for sp_name in ("train", "val", "test"):
-        sp_file = splits_dir / f"{sp_name}.txt"
+        sp_file = split_paths[sp_name]
         if sp_file.is_file():
             split_entries[sp_name] = [
                 ln.strip() for ln in sp_file.read_text(encoding="utf-8").splitlines() if ln.strip()
             ]
 
-    if not any(split_entries.values()) and (ds_root / "images").is_dir():
+    if not any(split_entries.values()) and images_dir.is_dir():
         discovered = [
             p.relative_to(root).as_posix()
-            for p in sorted((ds_root / "images").iterdir())
+            for p in sorted(images_dir.iterdir())
             if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
         ]
         split_entries = assign_leakage_free_splits(discovered)
@@ -943,12 +969,11 @@ def freeze_dataset_version(
 ) -> dict[str, Any]:
     """Validate anti-leakage (`time_block` + `dHash <= 4`) and freeze a deterministic `manifest_sha256`."""
     ds_root, root = resolve_dataset_roots(dataset_dir, repo_root)
-    splits_dir = ds_root / "splits"
-    labels_dir = ds_root / "labels"
+    _, labels_dir, split_paths, data_yaml, _, _ = _resolve_curation_layout(ds_root, root)
 
     split_entries: dict[str, list[str]] = {"train": [], "val": [], "test": []}
     for sp_name in ("train", "val", "test"):
-        sp_file = splits_dir / f"{sp_name}.txt"
+        sp_file = split_paths[sp_name]
         if sp_file.is_file():
             split_entries[sp_name] = sorted(
                 ln.strip().replace("\\", "/")
@@ -957,7 +982,7 @@ def freeze_dataset_version(
             )
 
     if not any(split_entries.values()):
-        raise ValueError(f"No split entries found under {splits_dir}")
+        raise ValueError(f"No split entries found for dataset under {ds_root}")
 
     validate_split_anti_leakage(
         split_entries,
@@ -967,7 +992,6 @@ def freeze_dataset_version(
         expected_resolution=expected_resolution,
     )
 
-    data_yaml = ds_root / "data.yaml"
     yaml_sha = _sha256_file(data_yaml) if data_yaml.is_file() else ""
     manifest_rows: list[dict[str, Any]] = []
     hasher = hashlib.sha256()

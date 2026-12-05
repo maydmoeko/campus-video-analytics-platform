@@ -13,7 +13,7 @@ import yaml
 from video_analytics.common.config import ConfigValidationError, load_model_config
 from video_analytics.common.hardware import detect_host_hardware
 from video_analytics.common.logging import configure_logging, get_logger
-from video_analytics.common.paths import get_repo_root
+from video_analytics.common.paths import ProjectPaths, get_repo_root
 from video_analytics.common.process_lock import acquire_gpu_training_lock
 from video_analytics.storage.repositories import AnalyticsRepository
 from video_analytics.storage.session import (
@@ -55,8 +55,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--data-yaml",
-        default="data/datasets/campus6/data.yaml",
-        help="Relative path to Campus6 data.yaml.",
+        default=None,
+        help="Relative path to active dataset data.yaml (defaults to CVA_DATASET_YAML).",
     )
     parser.add_argument("--dataset-id", type=int, default=None, help="Frozen Dataset ID in DB.")
     parser.add_argument("--job-id", type=int, default=None, help="TrainingJob ID in DB.")
@@ -136,7 +136,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if str(raw_device).strip().lower() == "auto"
         else str(raw_device)
     )
-    rel_data_yaml = _to_repo_relative(args.data_yaml, repo_root=eff_root)
+    rel_data_yaml = _to_repo_relative(
+        args.data_yaml or ProjectPaths(eff_root).dataset_yaml_rel,
+        repo_root=eff_root,
+    )
 
     resolved_dataset_id: int | None = args.dataset_id
     manifest_sha256: str | None = None

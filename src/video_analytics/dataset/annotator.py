@@ -41,6 +41,7 @@ from video_analytics.common.config import (
     VALID_YOLO_SCALES,
     load_model_config,
 )
+from video_analytics.common.paths import ProjectPaths
 from video_analytics.dataset.curation import (
     assign_leakage_free_splits,
     infer_condition_tag,
@@ -118,25 +119,47 @@ class AnnotationStudioService:
         self,
         *,
         repo_root: Path,
-        dataset_rel_dir: str = "data/datasets/campus6",
+        dataset_rel_dir: str | None = None,
         pre_annotator_override: DetectorProtocol | None = None,
         capture_source_factory: Callable[[str], Iterable[FramePacket]] | None = None,
+        paths: ProjectPaths | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
-        self.dataset_rel_dir = dataset_rel_dir.strip("/")
-        self.dataset_dir = (self.repo_root / self.dataset_rel_dir).resolve()
-        self.images_dir = self.dataset_dir / "images"
-        self.labels_dir = self.dataset_dir / "labels"
-        self.splits_dir = self.dataset_dir / "splits"
+        self.paths = paths or ProjectPaths(self.repo_root)
+        if dataset_rel_dir is not None:
+            self.dataset_rel_dir = dataset_rel_dir.strip("/")
+            self.dataset_dir = self.repo_root / self.dataset_rel_dir
+            self.images_dir = self.dataset_dir / "images"
+            self.labels_dir = self.dataset_dir / "labels"
+            self.splits_dir = self.dataset_dir / "splits"
+            self.dataset_yaml_path = self.dataset_dir / "data.yaml"
+            self._uses_env_active_dataset = (
+                self.dataset_dir.resolve() == self.paths.active_dataset_dir.resolve()
+            )
+        else:
+            self.dataset_rel_dir = self.paths.active_dataset_rel
+            self.dataset_dir = self.paths.active_dataset_dir
+            self.images_dir = self.paths.dataset_images_dir
+            self.labels_dir = self.paths.dataset_labels_dir
+            self.splits_dir = self.paths.dataset_splits_dir
+            self.dataset_yaml_path = self.paths.dataset_yaml
+            self._uses_env_active_dataset = True
         self.meta_path = self.dataset_dir / "annotations_meta.json"
         self._pre_annotator_override = pre_annotator_override
         self._capture_source_factory = capture_source_factory
         self._cached_detectors: dict[tuple[str, float], YOLODetector] = {}
 
+    def _split_file(self, split_name: str) -> Path:
+        if self._uses_env_active_dataset:
+            return self.paths.split_path(split_name)
+        return self.splits_dir / f"{split_name}.txt"
+
     def _ensure_dirs(self) -> None:
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self.labels_dir.mkdir(parents=True, exist_ok=True)
         self.splits_dir.mkdir(parents=True, exist_ok=True)
+        for sp_name in ("train", "val", "test"):
+            self._split_file(sp_name).parent.mkdir(parents=True, exist_ok=True)
 
     def load_metadata(self) -> dict[str, Any]:
         if self.meta_path.is_file():
@@ -156,16 +179,25 @@ class AnnotationStudioService:
         )
 
     def _resolve_repo_video(self, video_rel_path: str) -> tuple[Path, str]:
-        raw = str(video_rel_path or "").strip()
-        if not raw:
-            raise ConfigValidationError("video_path must not be empty.")
-        resolved = (self.repo_root / raw).resolve()
+        raw = str(video_rel_path or "").strip().replace("\\", "/")
+        if not raw or raw.startswith("/") or ":" in raw or ".." in Path(raw).parts:
+            raise ConfigValidationError("video_path must be a safe repository-relative path.")
+        cand = self.repo_root / raw
+        resolved = cand.resolve()
         try:
             rel_posix = resolved.relative_to(self.repo_root).as_posix()
         except ValueError as exc:
-            raise ConfigValidationError(
-                "CCTV video path must reside inside the repository directory."
-            ) from exc
+            media_prefixes = self.paths.media_prefixes()
+            allowed_match = any(
+                raw.startswith(pref) and resolved.is_relative_to(ar)
+                for pref in media_prefixes
+                for ar in self.paths.allowed_media_roots()
+            )
+            if not allowed_match:
+                raise ConfigValidationError(
+                    "CCTV video path must reside inside the repository directory."
+                ) from exc
+            rel_posix = raw
         if not resolved.is_file():
             raise FileNotFoundError(f"CCTV video file not found: {rel_posix}")
         if resolved.suffix.lower() not in VALID_VIDEO_FILE_EXTS:
@@ -654,23 +686,42 @@ class AnnotationStudioService:
         for entry in sorted(os.scandir(self.images_dir), key=lambda e: e.name):
             if not entry.is_file() or Path(entry.name).suffix.lower() not in _IMAGE_EXTS:
                 continue
-            img_p = Path(entry.path).resolve()
-            rel_images.append(img_p.relative_to(self.repo_root).as_posix())
+            img_p = Path(os.path.abspath(entry.path))
+            if img_p.is_relative_to(self.repo_root):
+                rel_images.append(img_p.relative_to(self.repo_root).as_posix())
+            else:
+                rel_images.append(img_p.resolve().relative_to(self.repo_root).as_posix())
 
         splits = assign_leakage_free_splits(rel_images)
         for sp_name in ("train", "val", "test"):
             rows = splits[sp_name]
-            (self.splits_dir / f"{sp_name}.txt").write_text(
+            self._split_file(sp_name).write_text(
                 "\n".join(rows) + ("\n" if rows else ""),
                 encoding="utf-8",
             )
 
         rel_ds = self.dataset_dir.relative_to(self.repo_root).as_posix()
-        (self.dataset_dir / "data.yaml").write_text(
+        train_rel = (
+            self.paths.split_rel_for_data_yaml("train")
+            if self._uses_env_active_dataset
+            else "splits/train.txt"
+        )
+        val_rel = (
+            self.paths.split_rel_for_data_yaml("val")
+            if self._uses_env_active_dataset
+            else "splits/val.txt"
+        )
+        test_rel = (
+            self.paths.split_rel_for_data_yaml("test")
+            if self._uses_env_active_dataset
+            else "splits/test.txt"
+        )
+        self.dataset_yaml_path.parent.mkdir(parents=True, exist_ok=True)
+        self.dataset_yaml_path.write_text(
             f"path: {rel_ds}\n"
-            "train: splits/train.txt\n"
-            "val: splits/val.txt\n"
-            "test: splits/test.txt\n"
+            f"train: {train_rel}\n"
+            f"val: {val_rel}\n"
+            f"test: {test_rel}\n"
             "names: {0: person, 1: bicycle, 2: car, 3: motorcycle, 4: bus, 5: truck}\n",
             encoding="utf-8",
         )
@@ -721,7 +772,7 @@ class AnnotationStudioService:
                 "No extracted frames found in Campus6 images directory; sample frames first."
             )
 
-        imports_dir = self.repo_root / "data" / "annotations" / "imports"
+        imports_dir = self.paths.annotations_dir / "imports"
         imports_dir.mkdir(parents=True, exist_ok=True)
         tmp_zip = imports_dir / f"._direct_{secrets.token_hex(6)}.zip"
         written = 0

@@ -41,4 +41,4 @@ lifecycle:
     sahi_tile_size: 640
     sahi_overlap: 0.2
     dhash_threshold: 4
-    cvat_url: http://127.0.0.1:8080
+    cvat_url: "${CVAT_BASE_URL:-http://127.0.0.1:8080}"

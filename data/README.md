@@ -4,15 +4,17 @@ This directory follows the leakage-free detection and multi-object tracking layo
 
 ```text
 data/
-├── raw/                                  # Gitignored source media
-│   ├── video_records/
-│   │   ├── 2022-05-17_pm/                # 22 unique RTSP gate clips (16:57–17:54)
-│   │   └── <YYYY-MM-DD_session>/         # Additional morning/day/night/crowded sessions
+├── raw/                                  # Gitignored local upload & staging media
+│   ├── video_records/                    # Optional legacy raw video location (also scanned)
+│   ├── uploads/                          # Dashboard-uploaded MP4/MOV/MKV clips
 │   ├── web_supplement/                   # Supplementary web images (training-only)
 │   └── legacy_classification_crops/      # Archived single-object crops (not used for YOLO detection)
 ├── interim/
 │   └── frames/<session>/                 # Extracted full frames grouped by session (gitignored)
 ├── datasets/
+│   ├── video_records/
+│   │   ├── 2022-05-17_pm/                # 22 unique RTSP gate clips (16:57–17:54)
+│   │   └── <YYYY-MM-DD_session>/         # Additional morning/day/night/crowded sessions
 │   └── campus6/
 │       ├── images/                       # Flat full-frame images (gitignored)
 │       ├── labels/                       # Flat YOLO .txt labels matching image basenames (gitignored)
@@ -24,6 +26,8 @@ data/
 └── tracking_gt/
     └── <clip>/gt/gt.txt                  # MOTChallenge format ground truth for MOTA / IDF1 (E2)
 ```
+
+> **Env-Driven Overrides (`[REQ-013-01]`):** Every directory and split manifest above can be overridden repo-relatively via `CVA_DATA_DIR`, `CVA_RAW_VIDEOS_DIR(S)`, `CVA_ACTIVE_DATASET_DIR`, `CVA_TRAIN_SPLIT_PATH`, `CVA_VAL_SPLIT_PATH`, `CVA_TEST_SPLIT_PATH`, and `CVA_DATASET_YAML` in `.env` (documented in `docs/reference/configuration.md`).
 
 ## Naming & Split Rules
 

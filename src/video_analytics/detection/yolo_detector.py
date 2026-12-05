@@ -15,6 +15,7 @@ from video_analytics.common.config import (
     ModelConfig,
     load_model_config,
 )
+from video_analytics.common.hardware import detect_host_hardware
 from video_analytics.common.paths import get_repo_root
 
 
@@ -105,12 +106,18 @@ class YOLODetector:
             else max(1e-4, min(1.0, float(conf_threshold)))
         )
 
+        raw_dev = str(self.config.device or "auto").strip()
+        eff_device = (
+            detect_host_hardware().recommended_device
+            if raw_dev.lower() == "auto"
+            else raw_dev
+        )
         results = self._model.predict(
             source=frame,
             imgsz=self.config.imgsz,
             conf=eff_conf,
             iou=self.config.iou_threshold,
-            device=self.config.device,
+            device=eff_device,
             half=False,
             verbose=False,
         )

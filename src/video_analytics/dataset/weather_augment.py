@@ -16,7 +16,7 @@ from typing import Any, Sequence
 import cv2
 import numpy as np
 
-from video_analytics.common.paths import resolve_dataset_roots
+from video_analytics.common.paths import ProjectPaths, resolve_dataset_roots
 
 SUPPORTED_WEATHER_CONDITIONS = ("night", "fog", "rain")
 
@@ -98,9 +98,12 @@ def augment_train_split_all_weather(
     Never reads or modifies `val.txt` or `test.txt` so held-out evaluation splits remain leak-free.
     """
     ds_dir, root = resolve_dataset_roots(dataset_dir, repo_root)
-    train_manifest = ds_dir / "splits" / "train.txt"
-    images_dir = ds_dir / "images"
-    labels_dir = ds_dir / "labels"
+    paths = ProjectPaths(root)
+    use_env_paths = ds_dir == paths.active_dataset_dir or ds_dir.resolve() == paths.active_dataset_dir.resolve()
+    train_manifest = paths.train_split_path if use_env_paths else (ds_dir / "splits" / "train.txt")
+    images_dir = paths.dataset_images_dir if use_env_paths else (ds_dir / "images")
+    labels_dir = paths.dataset_labels_dir if use_env_paths else (ds_dir / "labels")
+    train_manifest.parent.mkdir(parents=True, exist_ok=True)
     images_dir.mkdir(parents=True, exist_ok=True)
     labels_dir.mkdir(parents=True, exist_ok=True)
 

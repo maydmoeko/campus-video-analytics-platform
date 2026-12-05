@@ -98,9 +98,9 @@ class CvatAnnotationService:
         self, task_id: int, images: Sequence[str] | None = None
     ) -> Path:
         task_frames_dir = (
-            self.ctx.repo_root / "data" / "annotations" / "tasks" / f"task_{task_id}" / "frames"
+            self.ctx.paths.annotations_dir / "tasks" / f"task_{task_id}" / "frames"
         )
-        src_images_dir = self.ctx.repo_root / "data" / "datasets" / "campus6" / "images"
+        src_images_dir = self.ctx.paths.dataset_images_dir
         if images:
             task_frames_dir.mkdir(parents=True, exist_ok=True)
             for name in images:
@@ -285,14 +285,14 @@ class CvatAnnotationService:
             for p in frames_dir.iterdir()
             if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
         }
-        human_dir = self.ctx.repo_root / "data" / "annotations" / "human" / f"task_{task_id}"
+        human_dir = self.ctx.paths.annotations_dir / "human" / f"task_{task_id}"
         imp_res = import_cvat_yolo_zip(
             zip_path=zip_abs,
             dest_labels_dir=human_dir,
             expected_stems=expected_stems,
         )
 
-        campus_lbls = self.ctx.repo_root / "data" / "datasets" / "campus6" / "labels"
+        campus_lbls = self.ctx.paths.dataset_labels_dir
         campus_lbls.mkdir(parents=True, exist_ok=True)
         for txt_p in human_dir.glob("*.txt"):
             shutil.copy2(txt_p, campus_lbls / txt_p.name)

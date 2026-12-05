@@ -17,7 +17,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 import yaml
 
-from video_analytics.common.paths import get_repo_root, read_dotenv_values
+from video_analytics.common.paths import ProjectPaths, get_repo_root, read_dotenv_values
 from video_analytics.common.security import decrypt_secret, is_encrypted_secret
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -174,7 +174,16 @@ def resolve_database_url(
             )
 
     if not resolved:
-        resolved = _DEFAULT_DB_URL
+        data_rel = ProjectPaths(anchor_root).data_rel
+        resolved = f"sqlite:///{data_rel}/campus_monitoring_system.db"
+    elif (
+        resolved == _DEFAULT_DB_URL
+        and not explicit_arg
+        and not os.environ.get("DATABASE_URL", "").strip()
+        and not str(env_file_vals.get("DATABASE_URL") or "").strip()
+    ):
+        data_rel = ProjectPaths(anchor_root).data_rel
+        resolved = f"sqlite:///{data_rel}/campus_monitoring_system.db"
 
     parsed = make_url(resolved)
     if parsed.password and is_encrypted_secret(parsed.password):

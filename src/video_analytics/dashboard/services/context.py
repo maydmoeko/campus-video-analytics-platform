@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from video_analytics.capture.video_source import FramePacket
 from video_analytics.common.config import ConfigValidationError, LifecycleConfig
+from video_analytics.common.paths import ProjectPaths
 from video_analytics.dataset.annotator import AnnotationStudioService
 from video_analytics.dataset.vault import DataVaultService
 from video_analytics.detection.yolo_detector import DetectorProtocol
@@ -60,16 +61,27 @@ class ServiceContext:
         with session_scope(self.session_factory) as worker_sess:
             yield worker_sess
 
+    @property
+    def paths(self) -> ProjectPaths:
+        """Return centralized env-aware `ProjectPaths` anchored to `repo_root`."""
+        return ProjectPaths(self.repo_root)
+
     def resolve_repo_rel_path(self, rel_path: str) -> Path:
         """Resolve `rel_path` as a strict relative path inside `repo_root`."""
         raw = str(rel_path or "").strip().replace("\\", "/")
         if not raw or raw.startswith("/") or ":" in raw or ".." in Path(raw).parts:
             raise ConfigValidationError(f"Unsafe or non-relative path: {rel_path!r}")
-        resolved = (self.repo_root / raw).resolve()
+        cand = self.repo_root / raw
+        resolved = cand.resolve()
         try:
             resolved.relative_to(self.repo_root.resolve())
+            return resolved
         except ValueError as exc:
+            media_prefixes = self.paths.media_prefixes()
+            if any(raw.startswith(pref) or f"{raw}/" == pref for pref in media_prefixes):
+                for allowed_root in self.paths.allowed_media_roots():
+                    if resolved.is_relative_to(allowed_root):
+                        return cand if cand.exists() else resolved
             raise ConfigValidationError(
                 f"Path escapes repository root: {rel_path!r}"
             ) from exc
-        return resolved

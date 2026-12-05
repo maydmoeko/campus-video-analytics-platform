@@ -11,7 +11,7 @@ import subprocess
 from typing import Any
 
 from video_analytics.common.config import ConfigValidationError
-from video_analytics.common.paths import get_repo_root
+from video_analytics.common.paths import ProjectPaths, get_repo_root
 from video_analytics.storage.repositories import AnalyticsRepository
 from video_analytics.storage.session import (
     build_engine,
@@ -53,7 +53,7 @@ def to_repo_relative(path_val: str | Path, *, repo_root: Path) -> str:
 def build_train_kwargs(
     *,
     scale: str = "yolov8s",
-    data_yaml: str | Path = "data/datasets/campus6/data.yaml",
+    data_yaml: str | Path | None = None,
     epochs: int = 50,
     imgsz: int = 640,
     batch: int = 8,
@@ -99,7 +99,10 @@ def build_train_kwargs(
         )
 
     root = repo_root or _default_repo_root()
-    rel_yaml = to_repo_relative(data_yaml, repo_root=root)
+    effective_data_yaml = (
+        data_yaml if data_yaml is not None else ProjectPaths(root).dataset_yaml_rel
+    )
+    rel_yaml = to_repo_relative(effective_data_yaml, repo_root=root)
     yaml_file = root / rel_yaml
     if not yaml_file.is_file():
         raise ConfigValidationError(f"Dataset YAML not found: {yaml_file}")

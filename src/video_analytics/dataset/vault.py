@@ -27,6 +27,7 @@ import cv2
 
 from video_analytics.capture.video_source import VALID_VIDEO_FILE_EXTS
 from video_analytics.common.config import ConfigValidationError, VALID_YOLO_SCALES
+from video_analytics.common.paths import ProjectPaths
 
 VALID_VAULT_CATEGORIES: tuple[str, ...] = (
     "raw_videos",
@@ -113,13 +114,20 @@ def _count_nonempty_lines(lbl_path: Path) -> int:
 class DataVaultService:
     """Fast paginated indexer, media path guard, and atomic video uploader for `/vault`."""
 
-    def __init__(self, *, repo_root: Path, cache_ttl_s: float = 15.0) -> None:
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        cache_ttl_s: float = 15.0,
+        paths: ProjectPaths | None = None,
+    ) -> None:
         self.repo_root = Path(repo_root).resolve()
+        self.paths = paths or ProjectPaths(self.repo_root)
         self.cache_ttl_s = float(cache_ttl_s)
         self._lock = threading.Lock()
         self._cached_at: float = 0.0
         self._cached_index: dict[str, list[dict[str, Any]]] | None = None
-        self._thumb_dir = self.repo_root / "data" / "interim" / "vault_thumbs"
+        self._thumb_dir = self.paths.interim_dir / "vault_thumbs"
 
     def invalidate_cache(self) -> None:
         with self._lock:
@@ -127,14 +135,18 @@ class DataVaultService:
             self._cached_at = 0.0
 
     def _rel_posix(self, p: Path) -> str:
+        lex = Path(os.path.abspath(p))
+        if lex.is_relative_to(self.repo_root):
+            return lex.relative_to(self.repo_root).as_posix()
         return p.resolve().relative_to(self.repo_root).as_posix()
 
     def resolve_media_file(self, rel_path: str) -> Path:
-        """Validate `rel_path` strictly inside allowlisted `data/` media folders."""
+        """Validate `rel_path` strictly inside allowlisted `data/` or configured media folders."""
         clean = str(rel_path or "").strip().replace("\\", "/")
         if not clean or clean.startswith("/") or ".." in clean.split("/"):
             raise ConfigValidationError(f"Unsafe media path: {rel_path!r}")
-        if not any(clean.startswith(pref) for pref in ALLOWED_MEDIA_PREFIXES):
+        allowed_prefixes = self.paths.media_prefixes()
+        if not any(clean.startswith(pref) for pref in allowed_prefixes):
             raise ConfigValidationError(
                 f"Media path {clean!r} is outside allowed data directories."
             )
@@ -142,11 +154,18 @@ class DataVaultService:
         resolved = (self.repo_root / clean).resolve()
         try:
             norm_rel = resolved.relative_to(self.repo_root).as_posix()
+            if not any(norm_rel.startswith(pref) for pref in allowed_prefixes):
+                raise ConfigValidationError("Media path escapes allowed data prefix.")
         except ValueError as exc:
-            raise ConfigValidationError("Media path escapes repository root.") from exc
+            configured_root_matches = any(
+                clean.startswith(pref)
+                and resolved.is_relative_to((self.repo_root / pref.rstrip("/")).resolve())
+                for pref in allowed_prefixes
+            )
+            if not configured_root_matches:
+                raise ConfigValidationError("Media path escapes repository root.") from exc
+            norm_rel = clean
 
-        if not any(norm_rel.startswith(pref) for pref in ALLOWED_MEDIA_PREFIXES):
-            raise ConfigValidationError("Media path escapes allowed data prefix.")
         if resolved.name.startswith(".") or resolved.suffix.lower() not in _ALLOWED_MEDIA_EXTS:
             raise ConfigValidationError(
                 f"Unsupported media file type: {resolved.suffix!r}"
@@ -156,7 +175,7 @@ class DataVaultService:
         return resolved
 
     def _load_campus6_meta(self) -> dict[str, Any]:
-        meta_file = self.repo_root / "data" / "datasets" / "campus6" / "annotations_meta.json"
+        meta_file = self.paths.active_dataset_dir / "annotations_meta.json"
         if meta_file.is_file():
             try:
                 data = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -167,50 +186,53 @@ class DataVaultService:
         return {}
 
     def _read_split_entries(self, split_name: str) -> list[Path]:
-        sp_file = (
-            self.repo_root / "data" / "datasets" / "campus6" / "splits" / f"{split_name}.txt"
-        )
+        sp_file = self.paths.split_path(split_name)
         if not sp_file.is_file():
             return []
         paths: list[Path] = []
+        allowed_roots = self.paths.allowed_media_roots()
         for raw_ln in sp_file.read_text(encoding="utf-8", errors="ignore").splitlines():
             ln = raw_ln.strip()
             if not ln:
                 continue
-            p = (self.repo_root / ln).resolve()
-            try:
-                p.relative_to(self.repo_root)
-            except ValueError:
+            cand = self.repo_root / ln
+            p = cand.resolve()
+            if not any(p.is_relative_to(root) for root in allowed_roots):
                 continue
             if p.is_file():
-                paths.append(p)
+                paths.append(cand if cand.is_file() else p)
         return paths
 
     def _build_index(
         self, db_models: list[dict[str, Any]] | None = None
     ) -> dict[str, list[dict[str, Any]]]:
         """Build lightweight file entry descriptors across all 6 categories."""
-        # 1. Raw Videos (`uploads` newest first + `video_records`)
-        uploads_dir = self.repo_root / "data" / "raw" / "uploads"
-        records_dir = self.repo_root / "data" / "raw" / "video_records"
+        # 1. Raw Videos (`uploads` newest first + configured `video_records` dirs)
+        uploads_dir = self.paths.raw_uploads_dir
         upload_vids = sorted(
             _iter_files_fast(uploads_dir, _VIDEO_EXTS),
             key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
             reverse=True,
         )
-        record_vids = _iter_files_fast(records_dir, _VIDEO_EXTS)
+        record_vids: list[Path] = []
+        for rec_dir in self.paths.raw_videos_dirs:
+            record_vids.extend(_iter_files_fast(rec_dir, _VIDEO_EXTS))
 
         raw_items: list[dict[str, Any]] = []
-        for grp, paths in (("upload", upload_vids), ("cctv_record", record_vids)):
-            for p in paths:
+        seen_raw_paths: set[str] = set()
+        for grp, paths_list in (("upload", upload_vids), ("cctv_record", record_vids)):
+            for p in paths_list:
                 st = p.stat()
                 rel = self._rel_posix(p)
+                if rel in seen_raw_paths:
+                    continue
+                seen_raw_paths.add(rel)
                 raw_items.append(
                     {
                         "kind": "video",
                         "name": p.name,
                         "repo_path": rel,
-                        "folder": p.parent.relative_to(self.repo_root).as_posix(),
+                        "folder": self._rel_posix(p.parent),
                         "source_group": grp,
                         "size_bytes": int(st.st_size),
                         "modified_utc": datetime.fromtimestamp(
@@ -219,12 +241,15 @@ class DataVaultService:
                     }
                 )
 
-        # 2–4. Train / Val / Test Data (`campus6` splits + `legacy_classification_crops` + `tracking_gt`)
+        # 2–4. Train / Val / Test Data (active dataset splits + legacy crops + tracking_gt)
         split_buckets: dict[str, list[dict[str, Any]]] = {
             "train_data": [],
             "val_data": [],
             "test_data": [],
         }
+        dataset_tier = self.paths.active_dataset_dir.name or "campus6"
+        labels_dir = self.paths.dataset_labels_dir
+        legacy_crops_base = self.paths.data_dir / "raw" / "legacy_classification_crops"
         for sp_short, bucket_key in (
             ("train", "train_data"),
             ("val", "val_data"),
@@ -232,32 +257,18 @@ class DataVaultService:
         ):
             for p in self._read_split_entries(sp_short):
                 rel = self._rel_posix(p)
-                lbl = (
-                    self.repo_root
-                    / "data"
-                    / "datasets"
-                    / "campus6"
-                    / "labels"
-                    / f"{p.stem}.txt"
-                )
+                lbl = labels_dir / f"{p.stem}.txt"
                 split_buckets[bucket_key].append(
                     {
                         "kind": "image",
                         "name": p.name,
                         "repo_path": rel,
-                        "dataset_tier": "campus6",
+                        "dataset_tier": dataset_tier,
                         "split": sp_short,
                         "_label_path": lbl,
                     }
                 )
-            leg_dir = (
-                self.repo_root
-                / "data"
-                / "raw"
-                / "legacy_classification_crops"
-                / sp_short
-                / "images"
-            )
+            leg_dir = legacy_crops_base / sp_short / "images"
             leg_lbl_dir = leg_dir.parent / "labels"
             for p in _iter_files_fast(leg_dir, _IMAGE_EXTS):
                 rel = self._rel_posix(p)
@@ -272,7 +283,7 @@ class DataVaultService:
                     }
                 )
 
-        trk_gt_dir = self.repo_root / "data" / "tracking_gt"
+        trk_gt_dir = self.paths.tracking_gt_dir
         for p in _iter_files_fast(trk_gt_dir, None):
             rel = self._rel_posix(p)
             split_buckets["test_data"].append(
@@ -288,7 +299,7 @@ class DataVaultService:
 
         # 5. Pretrained Models (`yolov8n/s/m.pt` + `web_supplement`)
         pretrained_items: list[dict[str, Any]] = []
-        weights_dir = self.repo_root / "models" / "weights"
+        weights_dir = self.paths.weights_dir
         for sc in sorted(VALID_YOLO_SCALES):
             w_file = weights_dir / f"{sc}.pt"
             is_cached = w_file.is_file()
@@ -303,7 +314,7 @@ class DataVaultService:
                     "precision": "FP32",
                 }
             )
-        web_sup_dir = self.repo_root / "data" / "raw" / "web_supplement"
+        web_sup_dir = self.paths.data_dir / "raw" / "web_supplement"
         for p in _iter_files_fast(web_sup_dir, _IMAGE_EXTS):
             pretrained_items.append(
                 {
@@ -356,7 +367,7 @@ class DataVaultService:
                 }
             )
 
-        train_runs_dir = self.repo_root / "models" / "training"
+        train_runs_dir = self.paths.training_dir
         for p in _iter_files_fast(train_runs_dir, {".pt", ".csv", ".yaml", ".png", ".jpg"}):
             rel = self._rel_posix(p)
             if rel in seen_weights:
@@ -446,7 +457,7 @@ class DataVaultService:
         src = self.resolve_media_file(rel_path)
         st = src.stat()
         safe_w = max(80, min(640, int(max_width)))
-        norm_rel = src.relative_to(self.repo_root).as_posix()
+        norm_rel = str(rel_path or "").strip().replace("\\", "/")
         key = hashlib.sha1(
             f"{norm_rel}|{st.st_mtime_ns}|{st.st_size}|{safe_w}".encode("utf-8")
         ).hexdigest()
@@ -611,7 +622,7 @@ class DataVaultService:
 
         safe_stem = _SAFE_STEM_RE.sub("_", stem).strip("_")[:48] or "clip"
         now_utc = datetime.now(timezone.utc)
-        day_dir = self.repo_root / "data" / "raw" / "uploads" / now_utc.strftime("%Y-%m-%d")
+        day_dir = self.paths.raw_uploads_dir / now_utc.strftime("%Y-%m-%d")
         day_dir.mkdir(parents=True, exist_ok=True)
 
         ts_prefix = now_utc.strftime("%H%M%S")

@@ -40,6 +40,7 @@ from video_analytics.common.math_utils import (
     linear_sum_assignment,
     match_with_gate,
 )
+from video_analytics.common.paths import ProjectPaths
 from video_analytics.counting.virtual_line import VirtualLineCounter
 from video_analytics.dataset.curation import infer_condition_tag, profile_dataset
 from video_analytics.detection.photometric import (
@@ -242,14 +243,22 @@ class GateEvaluationRunner:
         *,
         session_factory: sessionmaker[Session],
         repo_root: Path,
-        dataset_rel_dir: str = "data/datasets/campus6",
+        dataset_rel_dir: str | None = None,
         promotion_thresholds: PromotionGateConfig | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.repo_root = Path(repo_root).resolve()
-        self.dataset_rel_dir = dataset_rel_dir.strip("/")
+        self.paths = ProjectPaths(self.repo_root)
+        self.dataset_rel_dir = (
+            dataset_rel_dir.strip("/")
+            if dataset_rel_dir is not None
+            else self.paths.active_dataset_rel
+        )
         self.dataset_dir = (self.repo_root / self.dataset_rel_dir).resolve()
         self.thresholds = promotion_thresholds or PromotionGateConfig()
+
+    def _uses_configured_active_dataset(self) -> bool:
+        return self.dataset_dir == self.paths.active_dataset_dir.resolve()
 
     def _load_annotations_meta(self) -> dict[str, dict[str, Any]]:
         meta_file = self.dataset_dir / "annotations_meta.json"
@@ -289,9 +298,14 @@ class GateEvaluationRunner:
         }
 
     def _resolve_eval_split_entries(self) -> tuple[str, list[str]]:
+        use_paths = self._uses_configured_active_dataset()
         splits_dir = self.dataset_dir / "splits"
         for sp_name in ("test", "val", "train"):
-            sp_file = splits_dir / f"{sp_name}.txt"
+            sp_file = (
+                self.paths.split_path(sp_name)
+                if use_paths
+                else splits_dir / f"{sp_name}.txt"
+            )
             if sp_file.is_file():
                 rows = [
                     ln.strip()
@@ -308,7 +322,11 @@ class GateEvaluationRunner:
         meta_frames: dict[str, dict[str, Any]],
     ) -> tuple[dict[str, Any], list[dict[str, Any]], float]:
         eval_split, rel_entries = self._resolve_eval_split_entries()
-        labels_dir = self.dataset_dir / "labels"
+        labels_dir = (
+            self.paths.dataset_labels_dir
+            if self._uses_configured_active_dataset()
+            else self.dataset_dir / "labels"
+        )
         det_cfg = getattr(detector, "config", None)
         op_conf = float(getattr(det_cfg, "conf_threshold", 0.25))
 
@@ -905,7 +923,11 @@ class GateEvaluationRunner:
             and gate_t4["passed"]
         )
 
-        rel_yaml = f"{self.dataset_rel_dir}/data.yaml"
+        rel_yaml = (
+            self.paths.dataset_yaml_rel
+            if self._uses_configured_active_dataset()
+            else f"{self.dataset_rel_dir}/data.yaml"
+        )
         norm_clip: str | None = None
         if clip_ref:
             raw_clip = str(clip_ref).strip().replace("\\", "/")

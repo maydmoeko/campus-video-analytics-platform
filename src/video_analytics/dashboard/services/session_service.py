@@ -207,7 +207,7 @@ class VideoSessionService:
             raise ValueError("session_code is required.")
         if not source_dir and clip_path:
             source_dir = Path(clip_path).parent.as_posix()
-        self.ctx.resolve_repo_rel_path(source_dir or "data/raw")
+        self.ctx.resolve_repo_rel_path(source_dir or f"{self.ctx.paths.data_rel}/raw")
 
         clip_meta: dict[str, Any] | None = None
         if clip_path:

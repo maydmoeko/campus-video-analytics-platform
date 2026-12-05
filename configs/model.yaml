@@ -5,7 +5,7 @@ model:
   imgsz: 640
   conf_threshold: 0.25
   iou_threshold: 0.45
-  device: "cuda:0"
+  device: "${YOLO_DEVICE:-auto}"
   half: false  # Pascal GP104 has no Tensor Cores; FP16 runs at 1/64 of FP32 speed
   # Six campus gate classes (mapped from COCO indices 0, 1, 2, 3, 5, 7 -> 0..5)
   classes:
