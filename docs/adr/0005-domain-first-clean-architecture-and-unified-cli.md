@@ -11,7 +11,7 @@ Following `ADR-0004` (`SPEC-010`), the Flask web tier achieved clean domain blue
 2. **Script Entrypoint Fragmentation & Heavy Base Packaging:** Seven standalone `scripts/*.py` files duplicated `sys.path` bootstrap logic and held 1,500+ LOC of application orchestration, while `pyproject.toml` listed `ultralytics`, `scipy`, and `motmetrics` as mandatory base dependencies—forcing `--no-deps` workarounds in `Makefile`, Docker, and CI.
 3. **Flat Templates, Tracked Config Drift & WSGI Defaults:** Twenty Jinja2 templates sat flat in `dashboard/templates/`, Admin UI routing saves overwrote git-tracked `configs/lifecycle.yaml`, `wsgi.py` defaulted `CVA_ENV` to `development`, Docker lacked a dedicated `/healthz` readiness probe, and `Path(__file__).resolve().parents[...]` was duplicated across 9 modules.
 4. **Unindexed Foreign Keys & Test Boilerplate:** Hot foreign keys on `evaluation_runs`, `model_versions`, `pipeline_runs`, and `dataset_splits` lacked B-tree indexes, `Base.metadata.create_all()` omitted `v_count_validations` on fresh SQLite databases, and `tests/` lacked shared `conftest.py` fixtures.
-5. **Documentation & Schema Reference Drift:** Root governance docs (`AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`), Diátaxis guides/runbooks, a text-diffable Mermaid ERD, and `0003`–`0005` parity in `docs/schema_full_erd.sql` were missing.
+5. **Documentation & Schema Reference Drift:** Root governance docs (`CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`), Diátaxis guides/runbooks, a text-diffable Mermaid ERD, and `0003`–`0005` parity in `docs/schema_full_erd.sql` were missing.
 
 ## Decision
 1. **Domain-First Clean Modular Monolith (`src/video_analytics/`):**
@@ -27,7 +27,7 @@ Following `ADR-0004` (`SPEC-010`), the Flask web tier achieved clean domain blue
    - Default `wsgi.py` to `CVA_ENV=production` on port `5050` (failing closed without `FLASK_SECRET_KEY` or `waitress` in production, shutting down `service_container` cleanly before raising `RuntimeError`), expose `/healthz`, enforce `0600` permissions on `.env`, and escape `'` in all JS `escHtml` helpers.
 4. **Alembic `0005` Foreign-Key Indexes, SQLite View Helper & Shared Fixtures:**
    - Add reversible migration `0005` indexing 17 foreign keys across `evaluation_runs`, `model_versions`, `pipeline_runs`, and `dataset_splits`, add `ensure_sqlite_schema_and_views()`, and provide shared `tests/conftest.py` fixtures.
-5. **Trellis Diátaxis Documentation & `docs/schema_*.sql` Parity:**
+5. **Diátaxis Documentation & `docs/schema_*.sql` Parity:**
    - Scaffold Diátaxis documentation (`docs/{index,how-to,reference,runbooks}`), Mermaid `erDiagram` (zero binary `.png`/`.jpg` diagrams), root governance docs, and keep `docs/schema_seminar2.sql` and `docs/schema_full_erd.sql` synced at their existing paths for `campus-video-analytics-learning-log` cross-repo compatibility.
 
 ## Consequences

@@ -5,7 +5,7 @@
 - **Status:** `APPROVED` (Author / Developer: `May D <maydmoeko@gmail.com>`)
 - **Supersedes / Evolves:** Retires custom browser box-drawing UI from `SPEC-002`/`SPEC-003`/`SPEC-004` via `ADR-0003`
 - **Target Hardware Baseline:** NVIDIA GTX 1080 (`8 GB Pascal GP104` — strictly `FP32`: `amp=False`, `half=False`)
-- **Locked Architecture Decisions (`/grill-me` 1/5 – 5/5):**
+- **Locked Architecture Decisions (1/5 – 5/5):**
   1. **Dataset & Anti-Leakage:** Collect multi-session/multi-day campus footage (`morning`, `noon`, `night`) and enforce strict `video_sessions.time_block` split boundaries (plus `dHash <= 4` zero cross-split check).
   2. **Canvas Retirement & `Data` IA:** Retire `annotator.js` HTML5 box-drawing canvas via `ADR-0003`; consolidate `/vault`, `/annotate`, and `/dataset` into **`Data` (`Videos and frames`, `Datasets`, `Annotation`)** while preserving collision-free frame extraction, COCO pre-label export, and read-only box preview.
   3. **CVAT Contract & Anti-Bias Rule:** File-based **`Ultralytics YOLO Detection 1.0`** and **`MOT 1.1`** ZIP bundles as the canonical interface (plus optional CPU-only Docker CVAT & `cvat-sdk`), strictly **skipping COCO/SAHI pre-labeling on `test` tasks**.

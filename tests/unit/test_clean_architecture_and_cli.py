@@ -1336,7 +1336,6 @@ class TestCleanArchitectureAndDxUnit:
         """`[REQ-011-10]` Root governance docs, Diátaxis guides/reference/runbooks, Mermaid ERD, synced SQL, and zero broken links/images."""
         required_docs = (
             "README.md",
-            "AGENTS.md",
             "CONTRIBUTING.md",
             "SECURITY.md",
             "CHANGELOG.md",
@@ -1357,8 +1356,8 @@ class TestCleanArchitectureAndDxUnit:
             p = REPO_ROOT / rel_doc
             assert p.is_file(), f"Missing required documentation file: {rel_doc}"
 
-        agents_lines = len((REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines())
-        assert agents_lines <= 100, f"AGENTS.md must stay <= 100 lines, got {agents_lines}"
+        contrib_lines = len((REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8").splitlines())
+        assert contrib_lines <= 100, f"CONTRIBUTING.md must stay <= 100 lines, got {contrib_lines}"
 
         erd_text = (REPO_ROOT / "docs" / "reference" / "database-erd.md").read_text(encoding="utf-8")
         assert "```mermaid" in erd_text and "erDiagram" in erd_text

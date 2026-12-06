@@ -1,4 +1,4 @@
-"""Failing-first (`Red -> Green`) tests for Milestone M0 `/pb-rca` root-cause fixes (`[REQ-RCA-01]`..`[REQ-RCA-04]`)."""
+"""Failing-first (`Red -> Green`) tests for Milestone M0 root-cause fixes (`[REQ-RCA-01]`..`[REQ-RCA-04]`)."""
 
 from __future__ import annotations
 

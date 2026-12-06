@@ -94,7 +94,7 @@ MENUS_REFERENCE: tuple[dict[str, str], ...] = (
     },
     {
         "area": "Annotate",
-        "use_for": "Draw boxes with annotation history and Label Assist (AI labeling).",
+        "use_for": "Draw boxes with annotation history and automated pre-labeling.",
         "thesis_link": "Annotation protocol",
         "priority": "Core",
     },

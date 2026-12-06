@@ -2,7 +2,7 @@
 
 ## 1. Two-Repository Deployment Split ([ADR-0001](docs/adr/0001-split-edge-and-server-repos.md))
 
-- **`campus-video-analytics-edge` (Raspberry Pi 3 Model B+):** Thin RTSP stream relay at the campus gate. Performs **no AI inference**; relays H.264 stream over TCP/IP and reconnects on drop.
+- **`campus-video-analytics-edge` (Raspberry Pi 3 Model B+):** Thin RTSP stream relay at the campus gate. Performs **no on-device detection inference**; relays H.264 stream over TCP/IP and reconnects on drop.
 - **`campus-video-analytics-platform` (NVIDIA GTX 1080 8 GB GPU Baseline / Tensor-Core Ready):** Runs the `decode -> detect -> track -> count -> store` pipeline (`FP32` enforced on Pascal GP104; `AMP` auto-enabled on `CC >= 7.0` Tensor-Core GPUs) and serves the Flask 3.x + Chart.js dashboard.
 
 ## 2. Six Target Classes (COCO-Aligned)

@@ -29,24 +29,29 @@
     <div class="cva-card h-100">
       <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2">
         <div class="d-flex flex-wrap gap-1">
-          <button type="button" class="cva-source-pill active" data-source-mode="file" title="Select project video clip">
+          <button type="button" class="cva-source-pill active" data-source-mode="file"
+            title="Select project video clip">
             {{ icon('video', 14) }} <span>Clip</span>
           </button>
-          <button type="button" class="cva-source-pill" data-source-mode="upload" title="Upload video or record browser camera">
+          <button type="button" class="cva-source-pill" data-source-mode="upload"
+            title="Upload video or record browser camera">
             {{ icon('upload', 14) }} <span>Upload</span>
           </button>
           <button type="button" class="cva-source-pill" data-source-mode="rtsp" title="Sample frames from CCTV RTSP">
             {{ icon('cctv', 14) }} <span>CCTV</span>
           </button>
-          <button type="button" class="cva-source-pill" data-source-mode="webcam" title="Sample frames from USB/Laptop Webcam">
+          <button type="button" class="cva-source-pill" data-source-mode="webcam"
+            title="Sample frames from USB/Laptop Webcam">
             {{ icon('webcam', 14) }} <span>Webcam</span>
           </button>
-          <button type="button" class="cva-source-pill" data-source-mode="phone" title="Sample frames from Phone IP stream">
+          <button type="button" class="cva-source-pill" data-source-mode="phone"
+            title="Sample frames from Phone IP stream">
             {{ icon('phone', 14) }} <span>Phone</span>
           </button>
         </div>
         <span id="computedStrideBadge" class="cva-soft-badge cva-icon-sky" title="Calculated frame extraction stride">
-          Stride ×{{ (routing_ctx.fps_profile.native_fps / routing_ctx.fps_profile.sample_fps)|round(0)|int if routing_ctx.fps_profile.sample_fps else 1 }}
+          Stride ×{{ (routing_ctx.fps_profile.native_fps / routing_ctx.fps_profile.sample_fps)|round(0)|int if
+          routing_ctx.fps_profile.sample_fps else 1 }}
         </span>
       </div>
 
@@ -57,7 +62,8 @@
             {{ icon('upload', 14) }} <span>Choose Video</span>
           </label>
           <input id="annotateUploadInput" type="file" accept=".mp4,.mov,.avi,.mkv,.webm" hidden>
-          <button type="button" id="browserRecordBtn" class="cva-btn-ghost" title="Record 5s clip from browser camera/phone">
+          <button type="button" id="browserRecordBtn" class="cva-btn-ghost"
+            title="Record 5s clip from browser camera/phone">
             {{ icon('record', 14) }} <span id="browserRecordLabel">Cam Rec</span>
           </button>
           <video id="browserCamPreview" class="d-none rounded border" style="height: 38px;" muted playsinline></video>
@@ -67,35 +73,36 @@
           <div class="col-md-5">
             <label for="extractVideoInput" class="cva-field-label">Source Clip / Stream URI</label>
             <input id="extractVideoInput" list="annotateClipList" class="form-control form-control-sm"
-                   placeholder="data/raw/... | rtsp://... | webcam:0"
-                   value="{{ selected_clip or (available_clips[0] if available_clips else '') }}" required>
+              placeholder="data/raw/... | rtsp://... | webcam:0"
+              value="{{ selected_clip or (available_clips[0] if available_clips else '') }}" required>
             <datalist id="annotateClipList">
               {% for clip in available_clips %}
-                <option value="{{ clip }}"></option>
+              <option value="{{ clip }}"></option>
               {% endfor %}
             </datalist>
           </div>
           <div class="col-4 col-md-2">
             <label for="extractNativeFps" class="cva-field-label" id="extractNativeFpsLabel">Native FPS</label>
             <input id="extractNativeFps" type="number" step="0.5" min="1" max="120"
-                   value="{{ routing_ctx.fps_profile.native_fps }}" class="form-control form-control-sm" required>
+              value="{{ routing_ctx.fps_profile.native_fps }}" class="form-control form-control-sm" required>
           </div>
           <div class="col-4 col-md-1">
             <label for="extractSampleFps" class="cva-field-label">Sample</label>
             <input id="extractSampleFps" type="number" step="0.5" min="0.5" max="60"
-                   value="{{ routing_ctx.fps_profile.sample_fps }}" class="form-control form-control-sm" required>
+              value="{{ routing_ctx.fps_profile.sample_fps }}" class="form-control form-control-sm" required>
           </div>
           <div class="col-4 col-md-2">
             <label for="extractConditionSelect" class="cva-field-label">Condition</label>
             <select id="extractConditionSelect" class="form-select form-select-sm">
               {% for cond in conditions %}
-                <option value="{{ cond }}">{{ cond|replace('_', ' ') }}</option>
+              <option value="{{ cond }}">{{ cond|replace('_', ' ') }}</option>
               {% endfor %}
             </select>
           </div>
           <input id="extractPrefixInput" type="hidden" value="gateA">
           <div class="col-12 col-md-2 d-grid">
-            <button type="submit" id="extractSubmitBtn" class="cva-btn-charcoal justify-content-center" title="Extract / capture frames">
+            <button type="submit" id="extractSubmitBtn" class="cva-btn-charcoal justify-content-center"
+              title="Extract / capture frames">
               {{ icon('scissors', 14) }} <span>Sample</span>
             </button>
           </div>
@@ -107,7 +114,8 @@
   <div class="col-xl-5">
     <div class="cva-card h-100">
       <div class="cva-card-header d-flex justify-content-between align-items-center py-2">
-        <span class="d-inline-flex align-items-center gap-2">{{ icon('sparkles', 15) }} <span>COCO Auto-Label</span></span>
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('sparkles', 15) }} <span>COCO
+            Auto-Label</span></span>
         <span class="cva-soft-badge cva-icon-sky" title="Active inference backend">{{ host_hw.precision_badge }}</span>
       </div>
       <div class="p-3">
@@ -116,24 +124,28 @@
             <label for="autoModelScaleSelect" class="cva-field-label">Pretrained Model</label>
             <select id="autoModelScaleSelect" class="form-select form-select-sm">
               {% for sc in routing_ctx.scales %}
-                <option value="{{ sc }}" {% if sc == routing_ctx.routing.pre_annotation_model %}selected{% endif %}>{{ sc }} · COCO</option>
+              <option value="{{ sc }}" {% if sc==routing_ctx.routing.pre_annotation_model %}selected{% endif %}>{{ sc }}
+                · COCO</option>
               {% endfor %}
             </select>
           </div>
           <div class="col-5">
             <label for="autoConfInput" class="cva-field-label">Confidence</label>
             <input id="autoConfInput" type="number" step="0.05" min="0.05" max="0.95" value="0.25"
-                   class="form-control form-control-sm">
+              class="form-control form-control-sm">
           </div>
         </div>
         <div class="d-flex flex-wrap align-items-center gap-2">
-          <button type="button" id="autoLabelCurrentBtn" class="cva-btn-charcoal py-1 px-3" title="COCO auto-label current frame">
+          <button type="button" id="autoLabelCurrentBtn" class="cva-btn-charcoal py-1 px-3"
+            title="COCO auto-label current frame">
             {{ icon('sparkles', 14) }} <span>Auto-Label (COCO)</span>
           </button>
-          <button type="button" id="autoLabelUnlabeledBtn" class="cva-btn-ghost py-1 px-3" title="Batch auto-label unlabeled frames only">
+          <button type="button" id="autoLabelUnlabeledBtn" class="cva-btn-ghost py-1 px-3"
+            title="Batch auto-label unlabeled frames only">
             {{ icon('layers', 14) }} <span>Batch Auto-Label</span>
           </button>
-          <button type="button" id="finalizeDatasetBtn" class="cva-btn-ghost py-1 px-3 ms-auto" title="Rebuild 64/20/16 session splits &amp; health profile">
+          <button type="button" id="finalizeDatasetBtn" class="cva-btn-ghost py-1 px-3 ms-auto"
+            title="Rebuild 64/20/16 session splits &amp; health profile">
             {{ icon('split', 14) }} <span>Build Splits</span>
           </button>
         </div>
@@ -155,15 +167,19 @@
           <span id="activeFrameProvenanceBadge" class="cva-soft-badge cva-icon-sky">Unlabeled</span>
         </div>
         <div class="d-flex align-items-center gap-1">
-          <button type="button" id="acceptFrameReviewBtn" class="cva-btn-ghost py-1 px-2 small" title="Mark current frame boxes as human-reviewed" aria-label="Accept current frame labels">
+          <button type="button" id="acceptFrameReviewBtn" class="cva-btn-ghost py-1 px-2 small"
+            title="Mark current frame boxes as human-reviewed" aria-label="Accept current frame labels">
             {{ icon('check', 13) }} <span>Accept</span>
           </button>
-          <button type="button" id="acceptAllFramesReviewBtn" class="cva-btn-ghost py-1 px-2 small" title="Mark all labeled frames as human-reviewed" aria-label="Accept all labeled frames">
+          <button type="button" id="acceptAllFramesReviewBtn" class="cva-btn-ghost py-1 px-2 small"
+            title="Mark all labeled frames as human-reviewed" aria-label="Accept all labeled frames">
             <span>Accept All</span>
           </button>
           <span class="cva-muted d-none d-md-inline mx-1" style="font-size: 0.72rem;">Keys: Left / Right</span>
-          <button type="button" id="prevFrameBtn" class="cva-btn-ghost py-1 px-2" title="Previous frame (Left Arrow)" aria-label="Previous frame">{{ icon('arrow-left', 14) }}</button>
-          <button type="button" id="nextFrameBtn" class="cva-btn-ghost py-1 px-2" title="Next frame (Right Arrow)" aria-label="Next frame">{{ icon('arrow-right', 14) }}</button>
+          <button type="button" id="prevFrameBtn" class="cva-btn-ghost py-1 px-2" title="Previous frame (Left Arrow)"
+            aria-label="Previous frame">{{ icon('arrow-left', 14) }}</button>
+          <button type="button" id="nextFrameBtn" class="cva-btn-ghost py-1 px-2" title="Next frame (Right Arrow)"
+            aria-label="Next frame">{{ icon('arrow-right', 14) }}</button>
         </div>
       </div>
       <div class="p-3">
@@ -172,7 +188,8 @@
         </div>
         <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-2">
           <div id="activeFrameLegend" class="d-flex flex-wrap align-items-center gap-1 small cva-muted">
-            {{ 'Box overlay preview (Auto-Label saves .txt directly)' if is_seminar2_ui else 'Read-only QA box overlay (edit labels inside local CVAT)' }}
+            {{ 'Box overlay preview (Auto-Label saves .txt directly)' if is_seminar2_ui else 'Read-only QA box overlay
+            (edit labels inside local CVAT)' }}
           </div>
           <span class="d-inline-flex align-items-center gap-1 small cva-muted">
             <span>Boxes:</span>
@@ -191,19 +208,26 @@
       </div>
       <div class="p-2 border-bottom" style="border-color: var(--cva-border-soft) !important;">
         <div class="cva-search-box m-0 mb-2 py-1 px-2">
-          <input id="frameSearchInput" type="search" placeholder="Filter frame or condition..." aria-label="Filter frames">
+          <input id="frameSearchInput" type="search" placeholder="Filter frame or condition..."
+            aria-label="Filter frames">
         </div>
         <div class="d-flex flex-wrap gap-1">
-          <button type="button" class="cva-class-chip active" data-frame-filter="all">All (<span id="filterCountAll">{{ frames|length }}</span>)</button>
-          <button type="button" class="cva-class-chip" data-frame-filter="unlabeled" aria-label="Show unlabeled frames">Unlabeled (<span id="filterCountUnlabeled">0</span>)</button>
-          <button type="button" class="cva-class-chip" data-frame-filter="labeled" aria-label="Show labeled frames">Labeled (<span id="filterCountLabeled">0</span>)</button>
+          <button type="button" class="cva-class-chip active" data-frame-filter="all">All (<span id="filterCountAll">{{
+              frames|length }}</span>)</button>
+          <button type="button" class="cva-class-chip" data-frame-filter="unlabeled"
+            aria-label="Show unlabeled frames">Unlabeled (<span id="filterCountUnlabeled">0</span>)</button>
+          <button type="button" class="cva-class-chip" data-frame-filter="labeled"
+            aria-label="Show labeled frames">Labeled (<span id="filterCountLabeled">0</span>)</button>
         </div>
       </div>
       <div id="frameListContainer" class="p-2 cva-frame-queue flex-grow-1"></div>
-      <div id="framePageControls" class="d-flex justify-content-between align-items-center px-2 py-2 border-top" style="border-color: var(--cva-border-soft) !important;">
-        <button type="button" id="framePrevPageBtn" class="cva-btn-ghost py-0 px-2" aria-label="Previous frame queue page">{{ icon('arrow-left', 12) }}</button>
+      <div id="framePageControls" class="d-flex justify-content-between align-items-center px-2 py-2 border-top"
+        style="border-color: var(--cva-border-soft) !important;">
+        <button type="button" id="framePrevPageBtn" class="cva-btn-ghost py-0 px-2"
+          aria-label="Previous frame queue page">{{ icon('arrow-left', 12) }}</button>
         <span id="framePageReadout" class="small cva-muted">1 / 1</span>
-        <button type="button" id="frameNextPageBtn" class="cva-btn-ghost py-0 px-2" aria-label="Next frame queue page">{{ icon('arrow-right', 12) }}</button>
+        <button type="button" id="frameNextPageBtn" class="cva-btn-ghost py-0 px-2"
+          aria-label="Next frame queue page">{{ icon('arrow-right', 12) }}</button>
       </div>
     </div>
   </div>
@@ -212,127 +236,148 @@
 {% if is_seminar2_ui %}
 <div class="cva-card">
   <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2">
-    <span class="d-inline-flex align-items-center gap-2">{{ icon('upload', 15) }} <span>Direct YOLO Labels Import (.zip)</span></span>
+    <span class="d-inline-flex align-items-center gap-2">{{ icon('upload', 15) }} <span>Direct YOLO Labels Import
+        (.zip)</span></span>
     <span class="cva-soft-badge cva-icon-mint">4 Validation Gates · Zero Docker</span>
   </div>
   <div class="p-3">
     <div class="row g-3 align-items-end">
-      <div class="col-lg-6">
-        <label for="directYoloZipInput" class="cva-field-label">Upload YOLO 1.0 Labels Archive (.zip from LabelImg, Roboflow, or Makesense)</label>
-        <input id="directYoloZipInput" type="file" accept=".zip" class="form-control form-control-sm">
-      </div>
-      <div class="col-lg-3">
-        <div class="form-check mb-1">
-          <input id="directYoloZipReviewedCheck" class="form-check-input" type="checkbox" checked>
-          <label for="directYoloZipReviewedCheck" class="form-check-label small">Human-reviewed labels</label>
+        <div class="col-lg-6">
+          <label for="directYoloZipInput" class="cva-field-label">Upload YOLO 1.0 Labels Archive (.zip from LabelImg,
+            Roboflow, or Makesense)</label>
+          <input id="directYoloZipInput" type="file" accept=".zip" class="form-control form-control-sm">
         </div>
-      </div>
-      <div class="col-lg-3 d-grid">
-        <button type="button" id="directYoloZipBtn" class="cva-btn-charcoal justify-content-center">
-          {{ icon('upload', 14) }} <span>Import YOLO Labels (.zip)</span>
-        </button>
-      </div>
-    </div>
-    <div id="directYoloZipSummary" class="small cva-muted mt-2">
-      Optional: upload external reviewed <code>.txt</code> bounding boxes matching sampled frame stems, or use <strong>Auto-Label (COCO)</strong> above to generate labels directly in browser.
-    </div>
-  </div>
-</div>
-{% else %}
-<!-- Row 3: Unified 2-Column CVAT Bridge (Export Tasks alongside Reviewed ZIP Import) -->
-<div class="cva-card">
-  <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2">
-    <span class="d-inline-flex align-items-center gap-2">{{ icon('annotate', 15) }} <span>CVAT Bridge &amp; 4-Gate QA Import</span></span>
-    <div class="d-flex align-items-center gap-2">
-      <span class="cva-soft-badge cva-icon-mint">4 Validation Gates</span>
-      <a href="{{ cvat_cfg.cvat_url }}" target="_blank" rel="noopener" class="cva-btn-ghost py-1 px-2 small">Open Local CVAT</a>
-    </div>
-  </div>
-  <div class="p-3">
-    <div class="row g-4">
-      <div class="col-lg-7">
-        <form id="cvatCreateTaskForm" class="row g-2 align-items-end mb-3">
-          <div class="col-6">
-            <label for="cvatTaskSessionSelect" class="cva-field-label">Video Session</label>
-            <select id="cvatTaskSessionSelect" class="form-select form-select-sm">
-              {% for s in sessions %}
-                <option value="{{ s.session_id }}" data-clip-id="{{ s.clips[0].clip_id if s.clips else '' }}">{{ s.session_code }} ({{ s.clips|length }} clips)</option>
-              {% else %}
-                <option value="">No sessions registered yet</option>
-              {% endfor %}
-            </select>
+          <div class="col-lg-3">
+            <div class="form-check mb-1">
+              <input id="directYoloZipReviewedCheck" class="form-check-input" type="checkbox" checked>
+              <label for="directYoloZipReviewedCheck" class="form-check-label small">Human-reviewed labels</label>
+            </div>
           </div>
-          <div class="col-3">
-            <label for="cvatTaskSplitSelect" class="cva-field-label">Target Split</label>
-            <select id="cvatTaskSplitSelect" class="form-select form-select-sm">
-              <option value="train">train</option>
-              <option value="val">val</option>
-              <option value="test">test (no prelabel)</option>
-              <option value="audit">audit</option>
-            </select>
+          <div class="col-lg-3 d-grid">
+            <button type="button" id="directYoloZipBtn" class="cva-btn-charcoal justify-content-center">
+              {{ icon('upload', 14) }} <span>Import YOLO Labels (.zip)</span>
+            </button>
           </div>
-          <div class="col-3 d-grid">
-            <button type="submit" class="cva-btn-charcoal justify-content-center" title="Create CVAT task">+ Create Task</button>
-          </div>
-        </form>
-
-        <div class="table-responsive" style="max-height: 200px; overflow-y: auto;">
-          <table class="table table-sm align-middle mb-0">
-            <thead>
-              <tr><th>#</th><th>Session</th><th>Split</th><th>Status</th><th>QA Edit</th><th class="text-end">Actions</th></tr>
-            </thead>
-            <tbody id="cvatTaskRows">
-              {% for t in tasks %}
-              <tr>
-                <td>#{{ t.task_id }}</td>
-                <td class="small"><code>{{ t.session_code }}</code></td>
-                <td><span class="cva-soft-badge cva-icon-lavender">{{ t.split_purpose }}</span></td>
-                <td>{{ t.status }}</td>
-                <td>{{ "%.1f%%"|format(t.edit_rate_union * 100) if t.edit_rate_union is not none else "—" }}</td>
-                <td class="text-end">
-                  <div class="d-inline-flex gap-1">
-                    {% if t.split_purpose != 'test' %}
-                    <button type="button" class="cva-action-pill js-prelabel-task" data-task-id="{{ t.task_id }}" title="Run COCO pre-label snapshot">Pre-label</button>
-                    {% endif %}
-                    <a href="{{ url_for('api.api_export_annotation_task_cvat', task_id=t.task_id) }}" class="cva-action-pill" title="Download YOLO 1.0 ZIP">ZIP</a>
-                  </div>
-                </td>
-              </tr>
-              {% else %}
-              <tr><td colspan="6" class="text-center cva-muted py-3">No CVAT tasks yet. Select a session above and click <strong>+ Create Task</strong>.</td></tr>
-              {% endfor %}
-            </tbody>
-          </table>
         </div>
-      </div>
-
-      <div class="col-lg-5 border-start-lg">
-        <div class="fw-semibold small mb-2 d-flex align-items-center gap-2">
-          {{ icon('upload', 14) }} <span>Import Reviewed CVAT YOLO ZIP</span>
+        <div id="directYoloZipSummary" class="small cva-muted mt-2">
+          Optional: upload external reviewed <code>.txt</code> bounding boxes matching sampled frame stems, or use
+          <strong>Auto-Label (COCO)</strong> above to generate labels directly in browser.
         </div>
-        <div class="mb-2">
-          <label for="importTaskIdSelect" class="cva-field-label">Target CVAT Task</label>
-          <select id="importTaskIdSelect" class="form-select form-select-sm">
-            {% for t in tasks %}
-              <option value="{{ t.task_id }}">Task #{{ t.task_id }} · {{ t.session_code }} ({{ t.split_purpose }})</option>
-            {% else %}
-              <option value="">Create a CVAT task first</option>
-            {% endfor %}
-          </select>
-        </div>
-        <div class="mb-2">
-          <label for="cvatImportZipInput" class="cva-field-label">Reviewed Ultralytics YOLO 1.0 ZIP</label>
-          <input id="cvatImportZipInput" type="file" accept=".zip" class="form-control form-control-sm">
-        </div>
-        <button type="button" id="cvatImportZipBtn" class="cva-btn-charcoal w-100 justify-content-center">{{ icon('upload', 14) }} <span>Import &amp; Run 4-Gate QA</span></button>
-        <div id="cvatImportSummary" class="small cva-muted mt-2"></div>
       </div>
     </div>
-  </div>
-</div>
-{% endif %}
+    {% else %}
+    <!-- Row 3: Unified 2-Column CVAT Bridge (Export Tasks alongside Reviewed ZIP Import) -->
+    <div class="cva-card">
+      <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2">
+        <span class="d-inline-flex align-items-center gap-2">{{ icon('annotate', 15) }} <span>CVAT Bridge &amp; 4-Gate
+            QA Import</span></span>
+        <div class="d-flex align-items-center gap-2">
+          <span class="cva-soft-badge cva-icon-mint">4 Validation Gates</span>
+          <a href="{{ cvat_cfg.cvat_url }}" target="_blank" rel="noopener" class="cva-btn-ghost py-1 px-2 small">Open
+            Local CVAT</a>
+        </div>
+      </div>
+      <div class="p-3">
+        <div class="row g-4">
+          <div class="col-lg-7">
+            <form id="cvatCreateTaskForm" class="row g-2 align-items-end mb-3">
+              <div class="col-6">
+                <label for="cvatTaskSessionSelect" class="cva-field-label">Video Session</label>
+                <select id="cvatTaskSessionSelect" class="form-select form-select-sm">
+                  {% for s in sessions %}
+                  <option value="{{ s.session_id }}" data-clip-id="{{ s.clips[0].clip_id if s.clips else '' }}">{{
+                    s.session_code }} ({{ s.clips|length }} clips)</option>
+                  {% else %}
+                  <option value="">No sessions registered yet</option>
+                  {% endfor %}
+                </select>
+              </div>
+              <div class="col-3">
+                <label for="cvatTaskSplitSelect" class="cva-field-label">Target Split</label>
+                <select id="cvatTaskSplitSelect" class="form-select form-select-sm">
+                  <option value="train">train</option>
+                  <option value="val">val</option>
+                  <option value="test">test (no prelabel)</option>
+                  <option value="audit">audit</option>
+                </select>
+              </div>
+              <div class="col-3 d-grid">
+                <button type="submit" class="cva-btn-charcoal justify-content-center" title="Create CVAT task">+ Create
+                  Task</button>
+              </div>
+            </form>
 
-<script id="annotateInitialData" type="application/json">
+            <div class="table-responsive" style="max-height: 200px; overflow-y: auto;">
+              <table class="table table-sm align-middle mb-0">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Session</th>
+                    <th>Split</th>
+                    <th>Status</th>
+                    <th>QA Edit</th>
+                    <th class="text-end">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="cvatTaskRows">
+                  {% for t in tasks %}
+                  <tr>
+                    <td>#{{ t.task_id }}</td>
+                    <td class="small"><code>{{ t.session_code }}</code></td>
+                    <td><span class="cva-soft-badge cva-icon-lavender">{{ t.split_purpose }}</span></td>
+                    <td>{{ t.status }}</td>
+                    <td>{{ "%.1f%%"|format(t.edit_rate_union * 100) if t.edit_rate_union is not none else "—" }}</td>
+                    <td class="text-end">
+                      <div class="d-inline-flex gap-1">
+                        {% if t.split_purpose != 'test' %}
+                        <button type="button" class="cva-action-pill js-prelabel-task" data-task-id="{{ t.task_id }}"
+                          title="Run COCO pre-label snapshot">Pre-label</button>
+                        {% endif %}
+                        <a href="{{ url_for('api.api_export_annotation_task_cvat', task_id=t.task_id) }}"
+                          class="cva-action-pill" title="Download YOLO 1.0 ZIP">ZIP</a>
+                      </div>
+                    </td>
+                  </tr>
+                  {% else %}
+                  <tr>
+                    <td colspan="6" class="text-center cva-muted py-3">No CVAT tasks yet. Select a session above and
+                      click <strong>+ Create Task</strong>.</td>
+                  </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="col-lg-5 border-start-lg">
+            <div class="fw-semibold small mb-2 d-flex align-items-center gap-2">
+              {{ icon('upload', 14) }} <span>Import Reviewed CVAT YOLO ZIP</span>
+            </div>
+            <div class="mb-2">
+              <label for="importTaskIdSelect" class="cva-field-label">Target CVAT Task</label>
+              <select id="importTaskIdSelect" class="form-select form-select-sm">
+                {% for t in tasks %}
+                <option value="{{ t.task_id }}">Task #{{ t.task_id }} · {{ t.session_code }} ({{ t.split_purpose }})
+                </option>
+                {% else %}
+                <option value="">Create a CVAT task first</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="mb-2">
+              <label for="cvatImportZipInput" class="cva-field-label">Reviewed Ultralytics YOLO 1.0 ZIP</label>
+              <input id="cvatImportZipInput" type="file" accept=".zip" class="form-control form-control-sm">
+            </div>
+            <button type="button" id="cvatImportZipBtn" class="cva-btn-charcoal w-100 justify-content-center">{{
+              icon('upload', 14) }} <span>Import &amp; Run 4-Gate QA</span></button>
+            <div id="cvatImportSummary" class="small cva-muted mt-2"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    {% endif %}
+
+    <script id="annotateInitialData" type="application/json">
 {{ {
   "frames": frames,
   "tasks": tasks,
@@ -343,8 +388,8 @@
   "ui_profile": ui_profile
 }|tojson }}
 </script>
-{% endblock %}
+    {% endblock %}
 
-{% block extra_scripts %}
-<script src="{{ url_for('static', filename='js/annotator.js') }}"></script>
-{% endblock %}
+    {% block extra_scripts %}
+    <script src="{{ url_for('static', filename='js/annotator.js') }}"></script>
+    {% endblock %}

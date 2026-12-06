@@ -21,7 +21,7 @@ make db-setup
    - `feat/<short-kebab>`, `fix/<short-kebab>`, `refactor/<short-kebab>`, `sec/<short-kebab>`, `docs/<short-kebab>`.
 2. Format commit headers per Conventional Commits (`<= 72` characters, lowercase imperative, no trailing period):
    - Allowed types: `feat`, `fix`, `sec`, `audit`, `refactor`, `perf`, `build`, `ci`, `test`, `docs`, `style`, `chore`.
-   - Do **not** include AI tool attribution or co-author trailers in commit messages.
+   - Keep commit messages concise and free of co-author or external tool trailers.
 
 ## 3. Spec-Driven & Test-First Workflow
 

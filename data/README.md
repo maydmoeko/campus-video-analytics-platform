@@ -41,7 +41,7 @@ data/
 | :--- | :--- | :--- | :--- |
 | **Upload** (Images, Videos, Annotations) | Upload extracted frames with provenance filenames, or pre-labelled YOLO annotations | Dataset collection chapter | Core |
 | **Dataset batches, classes, tags** | Use one batch per recording session or time block. Fix the class order here. Tag images with time of day and crowding. | Leakage-free split; per-condition results in E1 | Core |
-| **Annotate** | Draw boxes. Annotation history and Label Assist (AI labeling) are listed. | Annotation protocol | Core |
+| **Annotate** | Draw boxes. Annotation history and automated pre-labeling are listed. | Annotation protocol | Core |
 | **Annotation Insights** | Labeling counts and effort | Methodology (annotation effort) | Useful |
 | **Dataset Analytics** (Health Check) | Class balance, image sizes, box distribution | Dataset statistics chapter | Core |
 | **Dataset Versions** (preprocess, augment) | Freeze a version; resize 640 | Reproducibility | Core, with caution |

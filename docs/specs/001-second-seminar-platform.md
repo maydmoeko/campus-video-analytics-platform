@@ -1,16 +1,16 @@
-# Specification (`pb-spec`): Second Seminar End-to-End Video Analytics Platform & Dashboard
+# Specification: Second Seminar End-to-End Video Analytics Platform & Dashboard
 
 - **Spec ID:** `SPEC-001`
 - **Title:** `Second Seminar Recorded-Video Detection, ByteTrack Tracking, Virtual Line Counting & Flask Web Dashboard`
 - **Author:** `HTA` (Ma May D Moe Ko, `M.C.Sc-BIS_52`)
 - **Date:** `2026-11-10`
-- **Task Cost Class (`trellis_budget` / `quota-efficiency`):** `Class L: Full Spec` (Decomposed into 4 Class M Implementation Phases)
-- **AI Boundary Tier (`ai-boundary`):** `Tier 2: Human Approval Required`
+- **Scope Class:** `Class L: Full Spec` (Decomposed into 4 Class M Implementation Phases)
+- **Review Gate:** `Human Review Required`
 - **Status:** `READY FOR APPROVAL`
 
 > [!IMPORTANT]
-> **Dual-Tier Spec Gate (`F12` / `/pb-spec`):**
-> This Full 10-Section Specification defines the requirements, 4-domain normalized database schema, relative file-path storage policy, and test traceability for the **Second Seminar** milestone of `campus-video-analytics-platform`. Per Trellis rules, human approval (`HTA`) is required before writing production implementation code.
+> **Specification Gate:**
+> This Full 10-Section Specification defines the requirements, 4-domain normalized database schema, relative file-path storage policy, and test traceability for the **Second Seminar** milestone of `campus-video-analytics-platform`. Explicit author review (`HTA`) is required before writing production implementation code.
 
 ---
 
@@ -65,9 +65,9 @@
 
 ---
 
-### 3. Security, Privacy & AI-Boundary Check (`ai-boundary`)
+### 3. Security, Privacy & Scope Check
 
-- [x] **No Tier 3 Violations:** No production secrets, unredacted customer PII/PAN data, production DB mutations, or test weakening delegated to AI. Passwords for seeded local roles use salted password hashes (`werkzeug.security`), and session secret keys + DB credentials are read from environment variables (`.env`).
+- [x] **Security & Test Integrity:** No production secrets, unredacted customer PII/PAN data, production DB mutations, or test weakening permitted. Passwords for seeded local roles use salted password hashes (`werkzeug.security`), and session secret keys + DB credentials are read from environment variables (`.env`).
 - **Tier 2 Human Review Areas Touched:**
   - `Feature / business logic` (`VirtualLineCounter`, `PipelineOrchestrator`, `prepare_dataset.py`)
   - `Database schema / ORM models` (`storage/models.py`, `storage/repository.py`, 4-domain schema)

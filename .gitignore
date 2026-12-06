@@ -34,9 +34,5 @@ data/datasets/**/profile_report.json
 *.sqlite3
 note.txt
 LOCAL_RUN_NOTE.md
-
-
-AGENTS.md
-
 .DS_Store
 

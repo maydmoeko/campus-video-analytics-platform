@@ -4,7 +4,7 @@
 - **Author:** `HTA` (Ma May D Moe Ko, `M.C.Sc-BIS_52`, UCSY)
 - **Date:** `2026-11-12`
 - **Task Cost Class:** `Class L: Full Spec`
-- **AI Boundary Tier:** `Tier 2: Human Approval Required`
+- **Review Gate:** `Human Review Required`
 - **Status:** `APPROVED`
 
 ---
@@ -49,7 +49,7 @@
   - **When** `GateEvaluationRunner.run_all_gates(...)` (or `POST /api/evaluate/run`) executes,
   - **Then** the runner evaluates **Gate T1** (Dataset 6-point health & zero split leakage), **Gate T2** (Overall + Stratified Per-Condition `day` / `low_light` / `glare` / `shadow_reflection` Precision, Recall, F1, `mAP@0.5` + hard-negative false-positive count), **Gate T3** (`MOTA`, `IDF1`, `IDSW%` + simulated FPS stride stress test), and **Gate T4** (`IN`/`OUT` Counting Accuracy), persisting append-only rows in `evaluation_runs`, `evaluation_metrics_by_class`, and `count_validations`.
 
-### 3. Security, Privacy & AI-Boundary Check
+### 3. Security, Privacy & Scope Check
 
 - **Zero Tier 3 Violations:** Never read `.env` or `note.txt`; enforce repo-relative paths, sanitized image filenames, normalized `[0,1]` box bounds, session CSRF tokens, and `@roles_required("Admin")` guards.
 - **GTX 1080 Guard:** Enforce `half=False` and `amp=False` across pre-annotation, training, evaluation, and live streaming.

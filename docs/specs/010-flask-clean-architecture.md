@@ -1,8 +1,8 @@
 # `SPEC-010`: Clean Idiomatic Flask 3.x Architecture, Service Composition & Operational Hardening
 
 - **Spec ID:** `SPEC-010`
-- **Task Cost Class (`trellis_budget`):** `Class L: Full Spec`
-- **AI Boundary Tier:** `Tier 2: Human Approval Required`
+- **Scope Class:** `Class L: Full Spec`
+- **Review Gate:** `Human Review Required`
 - **Status:** `APPROVED` (Approved by `MayD` on `2026-12-04`)
 - **Related ADR:** [ADR 0004](../adr/0004-idiomatic-flask-domain-blueprints-and-service-composition.md)
 
@@ -25,9 +25,9 @@
 - **`[REQ-010-07]`:** SQL `GROUP BY` / `OUTER JOIN` queries for dataset splits, annotation tasks, and pipeline runs, plus lock-free `dHash` dataset freezing outside DB write transactions.
 - **`[REQ-010-08]`:** Reversible Alembic migration `0004` adding `training_jobs.allow_tensor_core_amp` and composite indexes `ix_dataset_splits_dataset_type` & `ix_pipeline_runs_cam_started`.
 - **`[REQ-010-09]`:** `@app.after_request` HTTP security headers (`CSP`, `nosniff`, `DENY`, `Referrer-Policy`), chunk-streamed CVAT ZIP uploads, and zero decrypted `DATABASE_URL` in CLI argv.
-- **`[REQ-010-10]`:** Workspace documentation link hygiene (`trellis_doctor` `HEALTHY`), `ADR-0004`, and 100% passing unit + integration test suite.
+- **`[REQ-010-10]`:** Workspace documentation link hygiene, `ADR-0004`, and 100% passing unit + integration test suite.
 
-### 3. Security, Privacy & AI-Boundary Check
+### 3. Security, Privacy & Scope Check
 - [x] **No Tier 3 Violations:** Zero production secrets, customer PII/PANs, production DB execution, or weakened/skipped tests.
 
 ### 4. Traceability Matrix

@@ -1,8 +1,8 @@
 # `SPEC-011`: Domain-First Clean Architecture, Unified `cva` CLI, Runtime Config Isolation & Diátaxis DX
 
 - **Spec ID:** `SPEC-011`
-- **Task Cost Class (`trellis_budget`):** `Class L: Full Spec`
-- **AI Boundary Tier:** `Tier 2: Human Approval Required`
+- **Scope Class:** `Class L: Full Spec`
+- **Review Gate:** `Human Review Required`
 - **Status:** `APPROVED` (Approved by `MayD` on `2026-12-04`)
 - **Related ADR:** [ADR 0005](../adr/0005-domain-first-clean-architecture-and-unified-cli.md)
 
@@ -12,7 +12,7 @@
 
 ### 1. Problem, Goal & Non-Goals
 - **Problem Statement:** After `SPEC-010` modernized Flask blueprints and `ServiceContainer`, five structural and developer-experience bottlenecks remained across the wider repository: (1) monolithic `storage/models.py` (`1,117 LOC`) and `storage/repository.py` (`1,196 LOC`) alongside inline SQLAlchemy `select()`/`delete()` queries scattered across `dashboard/services`, `auth`, `training`, and `evaluation`; (2) 7 standalone `scripts/*.py` entrypoints with `sys.path` boilerplate and heavy GPU packages (`ultralytics`, `scipy`, `motmetrics`) forcing `pip install -e . --no-deps`; (3) 20 flat Jinja2 templates, UI config edits dirtying tracked `configs/lifecycle.yaml`, `wsgi.py` defaulting to `development`, missing `/healthz`, unguarded `.env` permissions, and missing `'` escaping in two JS `escHtml` helpers; (4) unindexed foreign keys on `evaluation_runs`, `model_versions`, `pipeline_runs`, and `dataset_splits`, missing `v_count_validations` on `create_all()` SQLite databases, and no shared `tests/conftest.py`; and (5) incomplete Diátaxis documentation and out-of-sync `docs/schema_full_erd.sql`.
-- **Goals:** Upgrade the repository to a clean, domain-first modular monolith with strict storage-layer SQL encapsulation, a unified `cva` CLI + `<= 20`-line script shims, optional `[ml]` packaging without `--no-deps`, domain-grouped Jinja2 templates, gitignored runtime lifecycle overrides, hardened production defaults, Alembic migration `0005` FK indexes, shared pytest fixtures, and complete Trellis Diátaxis documentation with Mermaid ERD.
+- **Goals:** Upgrade the repository to a clean, domain-first modular monolith with strict storage-layer SQL encapsulation, a unified `cva` CLI + `<= 20`-line script shims, optional `[ml]` packaging without `--no-deps`, domain-grouped Jinja2 templates, gitignored runtime lifecycle overrides, hardened production defaults, Alembic migration `0005` FK indexes, shared pytest fixtures, and complete Diátaxis documentation with Mermaid ERD.
 - **Non-Goals:** Splitting the single-server deployment into network microservices, replacing Jinja2/Chart.js with an external SPA framework, or moving `docs/schema_*.sql` away from paths referenced by `campus-video-analytics-learning-log`.
 
 ### 2. Numbered Requirements (`[REQ-011-01]` .. `[REQ-011-10]`)
@@ -25,9 +25,9 @@
 - **`[REQ-011-07]` (Production `wsgi.py`, `/healthz`, `0600` `.env` & JS Escaping):** Given production startup and security controls, when `wsgi.create_wsgi_app()`, `wsgi.main()`, or `cva serve --prod` run, then `wsgi.py` defaults to `CVA_ENV=production` on port `5050` while `cva serve --prod` explicitly forces `CVA_ENV=production` and `resolve_config_class` rejects unrecognized `CVA_ENV`/`FLASK_ENV` values fail-closed (failing closed without `FLASK_SECRET_KEY`, and failing closed in `wsgi.main()` when `waitress` is unavailable under `ENV_NAME == "production"` after shutting down `service_container` cleanly while valid non-production `CVA_ENV` may fall back to `wsgi_app.run`), `GET /healthz` returns `200 {"status": "ok", "db": "ok"}`, `configure-env` writes `.env` with `0600` permissions, and `escHtml` in `annotator.js`, `vault.js`, and `dashboard.js` escapes `'` as `&#39;`.
 - **`[REQ-011-08]` (Alembic `0005` Hot FK Indexes & SQLite View Helper):** Given PostgreSQL 18 and SQLite schemas, when `alembic upgrade head` runs, then reversible migration `0005` creates 17 foreign-key indexes across `evaluation_runs`, `model_versions`, `pipeline_runs`, and `dataset_splits` (`EXPECTED_ALEMBIC_HEAD = "0005"`), and `ensure_sqlite_schema_and_views()` creates both tables and `v_count_validations` idempotently.
 - **`[REQ-011-09]` (Shared `tests/conftest.py` Fixtures):** Given unit and integration test authors, when writing pytest suites, then `tests/conftest.py` provides reusable synthetic-only fixtures (`repo_root`, `sqlite_db_url`, `sqlite_engine`, `db_session`, `seeded_db`, `isolated_workspace`, `flask_app`, `authenticated_admin_client`) with clean container shutdown.
-- **`[REQ-011-10]` (Diátaxis Documentation, Mermaid ERD & SQL Parity):** Given contributor and thesis documentation audits, when inspecting repository docs, then `README.md`, `AGENTS.md` (`<= 100` lines), `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, `ADR-0005`, `docs/{index,how-to,reference,runbooks}`, a valid Mermaid `erDiagram` (`docs/reference/database-erd.md` with zero `.png`/`.jpg` files), and synced `docs/schema_*.sql` exist with zero broken relative links.
+- **`[REQ-011-10]` (Diátaxis Documentation, Mermaid ERD & SQL Parity):** Given contributor and thesis documentation audits, when inspecting repository docs, then `README.md`, `CONTRIBUTING.md` (`<= 100` lines), `SECURITY.md`, `CHANGELOG.md`, `ADR-0005`, `docs/{index,how-to,reference,runbooks}`, a valid Mermaid `erDiagram` (`docs/reference/database-erd.md` with zero `.png`/`.jpg` files), and synced `docs/schema_*.sql` exist with zero broken relative links.
 
-### 3. Security, Privacy & AI-Boundary Check
+### 3. Security, Privacy & Scope Check
 - [x] **No Tier 3 Violations:** Zero real secrets, customer PII/PANs, production DB mutations, or deleted/skipped/weakened tests.
 - [x] **Fail-Closed & Least Privilege:** `wsgi.py` defaults to `ProductionConfig` and refuses Werkzeug dev-server fallback in production if `waitress` is missing, `.env` enforces `0600` owner-only permissions, `/healthz` omits internal paths/credentials, and JS `escHtml` neutralizes single-quote attribute sinks.
 

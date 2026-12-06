@@ -1,15 +1,15 @@
-# Specification (`pb-spec`): Dataset Curation Studio, 6-Point Health Profiler & Bright-White Minimalist Dashboard UI
+# Specification: Dataset Curation Studio, 6-Point Health Profiler & Bright-White Minimalist Dashboard UI
 
 - **Spec ID:** `SPEC-002`
 - **Title:** `Roboflow YOLOv8 Export Remapper, 6-Point Dataset Health Profiler, and Bright-White Minimalist Sidebar UI Redesign`
 - **Author:** `HTA` (Ma May D Moe Ko, `M.C.Sc-BIS_52`)
 - **Date:** `2026-11-12`
-- **Task Cost Class (`trellis_budget` / `quota-efficiency`):** `Class L: Full Spec` (Cross-module Dataset Curation + Full Dashboard App-Shell & Palette Redesign)
-- **AI Boundary Tier (`ai-boundary`):** `Tier 2: Human Approval Required`
+- **Scope Class:** `Class L: Full Spec` (Cross-module Dataset Curation + Full Dashboard App-Shell & Palette Redesign)
+- **Review Gate:** `Human Review Required`
 - **Status:** `DRAFT — READY FOR HTA APPROVAL`
 
 > [!IMPORTANT]
-> **Dual-Tier Spec Rule (`F12` / `/pb-spec`):**
+> **Specification Scope:**
 > Because `SPEC-002` spans both the Dataset Curation/Health-Profiling subsystem (`dataset/`, `scripts/prepare_dataset.py`, `data/README.md`) and a full UI/UX App-Shell & Colour Palette redesign (`dashboard/templates/`, `static/css/theme.css`, `static/js/dashboard.js`, `/dataset` routes), this Full 10-Section Specification defines all requirements (`[REQ-CVA-12]`–`[REQ-CVA-15]`), complexity budgets (`[REQ-PERF-01]`), and test traceability prior to coding.
 
 ---
@@ -57,7 +57,7 @@
 
 ---
 
-### 3. Security, Privacy & AI-Boundary Check (`ai-boundary`)
+### 3. Security, Privacy & Scope Check
 
 - [x] **No Tier 3 Violations:** Zero cloud API keys, zero `.env` or `note.txt` reads, zero weakening of existing `41` tests, and path-traversal guards enforcing that ingested/profiled paths stay inside the target directory.
 - **Tier 2 Human Review Areas Touched:**

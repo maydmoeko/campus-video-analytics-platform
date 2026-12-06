@@ -5,7 +5,7 @@
 - **Author:** `HTA`
 - **Date:** `2026-11-12`
 - **Task Cost Class:** `Class L: Full Spec`
-- **AI Boundary Tier:** `Tier 2: Human Approval Required`
+- **Review Gate:** `Human Review Required`
 - **Status:** `APPROVED`
 
 ---
@@ -49,7 +49,7 @@
   - **When** rendered in Light or Dark mode
   - **Then** inline SVG icons (`cva-icon-svg`) + 1–2 word micro-labels replace verbose `<p class="cva-page-subtitle">` descriptions, `body.cva-app-body` keeps `overflow: hidden` (`#cvaWorkspace`-only scroll), and all `51` prior `SPEC-001`–`SPEC-003` tests remain green.
 
-### 3. Security, Privacy & AI-Boundary Check
+### 3. Security, Privacy & Scope Check
 - Zero access to `.env` or `note.txt`; strict repo-root + media-prefix allowlist; SSRF link-local/loopback block; OpenCV decode verification on uploaded files.
 
 ### 4. Traceability Matrix
