@@ -1,7 +1,7 @@
 # UCSY Campus6 — 6-Point Dataset Health Profile
 
-- **Generated (UTC):** `2026-11-15T11:09:07.151722+00:00`
-- **Images:** `33` (`train=33`, `val=0`, `test=0`)
+- **Generated (UTC):** `2026-12-05T15:29:03.326861+00:00`
+- **Images:** `17` (`train=17`, `val=0`, `test=0`)
 - **Total Annotations:** `0`
 
 ## 1. Class Counts & Imbalance
@@ -20,7 +20,7 @@
 
 ## 2. Empty-Label (Background) Images
 
-- **Empty Frames:** `33 / 33` (`100.00%`) — `train=33`, `val=0`, `test=0`
+- **Empty Frames:** `17 / 17` (`100.00%`) — `train=17`, `val=0`, `test=0`
 
 ## 3. Box Size Distribution (Scaled to 640×640)
 
@@ -32,7 +32,7 @@
 
 | Session / Batch Key | Condition Tag | Assigned Split(s) | Images | Boxes |
 | :--- | :--- | :--- | ---: | ---: |
-| `gateA_20220517_vlcrecord2022051716h` | `unspecified` | `train` | 33 | 0 |
+| `gateA_20220517_16h57m24sfd6b` | `unspecified` | `train` | 17 | 0 |
 
 ## 5. Near-Duplicate & Split Leakage Check
 
