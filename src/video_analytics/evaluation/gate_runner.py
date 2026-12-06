@@ -42,7 +42,11 @@ from video_analytics.common.math_utils import (
 )
 from video_analytics.common.paths import ProjectPaths
 from video_analytics.counting.virtual_line import VirtualLineCounter
-from video_analytics.dataset.curation import infer_condition_tag, profile_dataset
+from video_analytics.dataset.curation import (
+    infer_condition_tag,
+    profile_dataset,
+    verify_dataset_manifest,
+)
 from video_analytics.detection.photometric import (
     PhotometricPreconditioner,
     filter_detections_by_roi_and_geometry,
@@ -286,7 +290,32 @@ class GateEvaluationRunner:
         hard_neg = sum(
             1 for v in meta_frames.values() if bool(v.get("is_hard_negative"))
         )
-        passed = prof["total_images"] > 0 and overlaps == 0 and issues == 0
+        unreviewed_eval = 0
+        use_paths = self._uses_configured_active_dataset()
+        for sp_name in ("val", "test"):
+            sp_file = (
+                self.paths.split_path(sp_name)
+                if use_paths
+                else (self.dataset_dir / "splits" / f"{sp_name}.txt")
+            )
+            if not sp_file.is_file():
+                continue
+            for ln in sp_file.read_text(encoding="utf-8").splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                fname = Path(s.replace("\\", "/")).name
+                fm = meta_frames.get(fname) or {}
+                src = str(fm.get("label_source") or "curated").strip().lower()
+                rev = bool(fm["reviewed"]) if "reviewed" in fm else (src != "auto")
+                if not rev:
+                    unreviewed_eval += 1
+        passed = (
+            prof["total_images"] > 0
+            and overlaps == 0
+            and issues == 0
+            and unreviewed_eval == 0
+        )
         return {
             "passed": bool(passed),
             "total_images": int(prof["total_images"]),
@@ -295,6 +324,7 @@ class GateEvaluationRunner:
             "session_split_overlaps": overlaps,
             "annotation_issues": issues,
             "hard_negative_frames": hard_neg,
+            "unreviewed_eval_frames": unreviewed_eval,
         }
 
     def _resolve_eval_split_entries(self) -> tuple[str, list[str]]:
@@ -896,6 +926,38 @@ class GateEvaluationRunner:
         max_aspect_ratio: float = 0.0,
     ) -> dict[str, Any]:
         """Run Gates `T1..T4`, persist Domain 3 audit records, and stamp certification."""
+        rel_yaml = (
+            self.paths.dataset_yaml_rel
+            if self._uses_configured_active_dataset()
+            else f"{self.dataset_rel_dir}/data.yaml"
+        )
+        expected_frozen_sha: str | None = None
+        if (self.repo_root / rel_yaml).is_file():
+            with session_scope(self.session_factory) as session:
+                ds_chk = AnalyticsRepository(session).get_or_create_dataset_by_yaml(rel_yaml)
+                if ds_chk.status == "frozen" and ds_chk.manifest_sha256:
+                    expected_frozen_sha = str(ds_chk.manifest_sha256)
+
+        use_paths_chk = self._uses_configured_active_dataset()
+        split_cands = (
+            [self.paths.split_path(sp) for sp in ("train", "val", "test")]
+            if use_paths_chk
+            else [self.dataset_dir / "splits" / f"{sp}.txt" for sp in ("train", "val", "test")]
+        )
+        has_disk_manifest_or_splits = (self.dataset_dir / "freeze_manifest.json").is_file() or any(
+            sp_f.is_file() and bool(sp_f.read_text(encoding="utf-8").strip())
+            for sp_f in split_cands
+        )
+        if has_disk_manifest_or_splits and (
+            expected_frozen_sha is not None
+            or (self.dataset_dir / "freeze_manifest.json").is_file()
+        ):
+            verify_dataset_manifest(
+                self.dataset_dir,
+                expected_sha256=expected_frozen_sha,
+                repo_root=self.repo_root,
+            )
+
         meta_frames = self._load_annotations_meta()
         gate_t1 = self._run_gate_t1(meta_frames)
         gate_t2, per_class_rows, det_lat_ms = self._run_gate_t2(detector, meta_frames)
@@ -923,11 +985,6 @@ class GateEvaluationRunner:
             and gate_t4["passed"]
         )
 
-        rel_yaml = (
-            self.paths.dataset_yaml_rel
-            if self._uses_configured_active_dataset()
-            else f"{self.dataset_rel_dir}/data.yaml"
-        )
         norm_clip: str | None = None
         if clip_ref:
             raw_clip = str(clip_ref).strip().replace("\\", "/")

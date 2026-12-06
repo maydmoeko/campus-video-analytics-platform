@@ -15,6 +15,7 @@ from video_analytics.common.hardware import detect_host_hardware
 from video_analytics.common.logging import configure_logging, get_logger
 from video_analytics.common.paths import ProjectPaths, get_repo_root
 from video_analytics.common.process_lock import acquire_gpu_training_lock
+from video_analytics.dataset.curation import verify_dataset_manifest
 from video_analytics.storage.repositories import AnalyticsRepository
 from video_analytics.storage.session import (
     build_engine,
@@ -186,6 +187,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     manifest_sha256 = ds_row.manifest_sha256
         finally:
             engine.dispose()
+
+        if resolved_dataset_id is not None and manifest_sha256:
+            ds_yaml_abs = (eff_root / rel_data_yaml).resolve()
+            ds_dir = ds_yaml_abs.parent
+            if (not args.dry_run) or (ds_dir / "freeze_manifest.json").is_file():
+                verify_dataset_manifest(
+                    ds_dir,
+                    expected_sha256=manifest_sha256,
+                    repo_root=eff_root,
+                )
 
     scale = scale or base_cfg.scale
     epochs = int(epochs) if epochs is not None else 50

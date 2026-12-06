@@ -166,12 +166,29 @@ class DatasetStudioService:
                     if is_syn:
                         weather_summary["val_test_synthetic"] += 1
 
+        freeze_info: dict[str, Any] | None = None
+        frz_path = ds_dir / "freeze_manifest.json"
+        if frz_path.is_file():
+            try:
+                raw_frz = json.loads(frz_path.read_text(encoding="utf-8"))
+                freeze_info = {
+                    "manifest_sha256": raw_frz.get("manifest_sha256"),
+                    "manifest_hash_version": raw_frz.get("manifest_hash_version", 1),
+                    "quality_tier": raw_frz.get("quality_tier"),
+                    "thesis_eval_ready": raw_frz.get("thesis_eval_ready"),
+                    "provenance": raw_frz.get("provenance"),
+                    "snapshot_dir": raw_frz.get("snapshot_dir"),
+                }
+            except (OSError, ValueError, TypeError):
+                freeze_info = None
+
         return {
             "dataset_path": paths.active_dataset_rel,
             "has_cached_report": has_cached_report,
             "splits": profile.get("splits", {"train": 0, "val": 0, "test": 0}),
             "profile": profile,
             "weather_summary": weather_summary,
+            "freeze_info": freeze_info,
             "menus_reference": list(MENUS_REFERENCE),
             "three_cautions": list(THREE_CAUTIONS),
             "version_registry": version_registry,
@@ -504,6 +521,8 @@ class DatasetStudioService:
             repo_root=self.ctx.repo_root,
             max_hamming=max_hamming,
             time_block_map=time_block_map or None,
+            require_thesis_grade=bool(opts.get("require_thesis_grade", False)),
+            snapshot_on_freeze=bool(opts.get("snapshot_on_freeze", False)),
         )
 
         with self.ctx.db_scope() as session:
@@ -516,6 +535,11 @@ class DatasetStudioService:
                 "dataset_id": int(frozen_ds.dataset_id),
                 "status": frozen_ds.status,
                 "manifest_sha256": frozen_ds.manifest_sha256,
+                "manifest_hash_version": manifest["manifest_hash_version"],
+                "quality_tier": manifest["quality_tier"],
+                "thesis_eval_ready": manifest["thesis_eval_ready"],
+                "provenance": manifest["provenance"],
+                "snapshot_dir": manifest["snapshot_dir"],
                 "total_images": manifest["total_images"],
                 "splits": manifest["splits"],
                 "frozen_at": frozen_ds.frozen_at.isoformat() if frozen_ds.frozen_at else None,

@@ -20,6 +20,7 @@ from video_analytics.dataset.curation import (
     render_profile_markdown,
     strip_roboflow_hash,
     validate_split_anti_leakage,
+    verify_dataset_manifest,
 )
 from video_analytics.dataset.cvat_bridge import (
     CvatBridge,
@@ -64,4 +65,5 @@ __all__ = [
     "render_profile_markdown",
     "strip_roboflow_hash",
     "validate_split_anti_leakage",
+    "verify_dataset_manifest",
 ]

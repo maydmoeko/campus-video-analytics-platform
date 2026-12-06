@@ -471,12 +471,24 @@ class AnnotationStudioService:
                 if inferred_cond in VALID_ANNOTATION_CONDITIONS
                 else "day"
             )
+            has_lbl = lbl_name in label_files
+            label_source = str(
+                m.get("label_source") or ("curated" if has_lbl else "unlabeled")
+            ).strip().lower()
+            reviewed = (
+                bool(m["reviewed"])
+                if "reviewed" in m
+                else (has_lbl and label_source != "auto")
+            )
             items.append(
                 {
                     "image_name": entry.name,
                     "condition": m.get("condition", default_cond),
                     "is_hard_negative": bool(m.get("is_hard_negative", False)),
-                    "annotated": bool(m.get("annotated", bool(boxes))),
+                    "annotated": bool(m.get("annotated", has_lbl)),
+                    "has_label_file": has_lbl,
+                    "label_source": label_source,
+                    "reviewed": reviewed,
                     "box_count": len(boxes),
                     "boxes": boxes,
                     "width": m.get("width"),
@@ -598,6 +610,8 @@ class AnnotationStudioService:
                     boxes=fboxes,
                     condition=str(raw_cond),
                     is_hard_negative=False,
+                    label_source="auto",
+                    reviewed=False,
                 )
                 persisted_count += 1
 
@@ -616,11 +630,18 @@ class AnnotationStudioService:
         boxes: Sequence[dict[str, Any]],
         condition: str = "day",
         is_hard_negative: bool = False,
+        label_source: str = "human",
+        reviewed: bool = True,
     ) -> dict[str, Any]:
-        """Persist human-verified normalized YOLO `.txt` boxes (or empty hard-negative `.txt`)."""
+        """Persist normalized YOLO `.txt` boxes with provenance (`label_source` & `reviewed`)."""
         img_path = self.resolve_image_file(image_name)
         norm_cond = _normalize_condition(condition)
         hard_neg = bool(is_hard_negative)
+        norm_source = str(label_source or "human").strip().lower()
+        if norm_source not in {"auto", "human", "imported"}:
+            raise ConfigValidationError(
+                f"Invalid label_source={label_source!r}; expected 'auto', 'human', or 'imported'."
+            )
 
         yolo_lines: list[str] = []
         if not hard_neg:
@@ -666,6 +687,8 @@ class AnnotationStudioService:
             "condition": norm_cond,
             "is_hard_negative": hard_neg,
             "annotated": True,
+            "label_source": norm_source,
+            "reviewed": bool(reviewed),
             "box_count": len(yolo_lines),
             "updated_at_utc": datetime.now(timezone.utc).isoformat(),
         }
@@ -676,7 +699,54 @@ class AnnotationStudioService:
             "image_name": img_path.name,
             "condition": norm_cond,
             "is_hard_negative": hard_neg,
+            "label_source": norm_source,
+            "reviewed": bool(reviewed),
             "box_count": len(yolo_lines),
+        }
+
+    def mark_frames_reviewed(
+        self,
+        image_names: Sequence[str],
+        *,
+        reviewed: bool = True,
+    ) -> dict[str, Any]:
+        """Mark one or more labeled frames as human-reviewed (`[REQ-014-03]`)."""
+        if not image_names:
+            raise ConfigValidationError("Provide at least one frame image filename to review.")
+        self._ensure_dirs()
+        meta = self.load_metadata()
+        frames_meta = meta.setdefault("frames", {})
+        now_iso = datetime.now(timezone.utc).isoformat()
+        updated: list[str] = []
+
+        for raw_name in image_names:
+            img_path = self.resolve_image_file(raw_name)
+            lbl_path = self.labels_dir / f"{img_path.stem}.txt"
+            if not lbl_path.is_file():
+                raise ConfigValidationError(
+                    f"Cannot mark {img_path.name!r} reviewed before its .txt label file exists."
+                )
+            boxes = self._parse_yolo_boxes(lbl_path.read_text(encoding="utf-8"))
+            prev = frames_meta.get(img_path.name) or {}
+            prev_source = str(prev.get("label_source") or "human").strip().lower()
+            frames_meta[img_path.name] = {
+                **prev,
+                "annotated": True,
+                "is_hard_negative": bool(prev.get("is_hard_negative", len(boxes) == 0)),
+                "box_count": len(boxes),
+                "label_source": prev_source if prev_source in {"auto", "human", "imported"} else "human",
+                "reviewed": bool(reviewed),
+                "reviewed_at_utc": now_iso if reviewed else None,
+                "updated_at_utc": now_iso,
+            }
+            updated.append(img_path.name)
+
+        self._save_metadata(meta)
+        return {
+            "status": "updated",
+            "reviewed": bool(reviewed),
+            "reviewed_count": len(updated),
+            "images": updated,
         }
 
     def finalize_splits_and_profile(self) -> dict[str, Any]:
@@ -759,6 +829,8 @@ class AnnotationStudioService:
         *,
         zip_stream: BinaryIO,
         max_upload_bytes: int = 512 * 1024 * 1024,
+        mark_reviewed: bool = True,
+        max_entries: int = 10_000,
     ) -> dict[str, Any]:
         """Stream and validate a standard YOLO `.txt`/`.zip` archive directly into `campus6/labels/` without CVAT."""
         self._ensure_dirs()
@@ -795,6 +867,7 @@ class AnnotationStudioService:
                 zip_path=tmp_zip,
                 dest_labels_dir=self.labels_dir,
                 expected_stems=expected_stems,
+                max_entries=max_entries,
             )
         except zipfile.BadZipFile as exc:
             raise ConfigValidationError("Invalid or corrupted ZIP archive.") from exc
@@ -815,6 +888,8 @@ class AnnotationStudioService:
                     **prev,
                     "annotated": True,
                     "is_hard_negative": len(boxes) == 0,
+                    "label_source": "imported",
+                    "reviewed": bool(mark_reviewed),
                     "box_count": len(boxes),
                     "updated_at_utc": now_iso,
                 }
@@ -825,6 +900,7 @@ class AnnotationStudioService:
             "labeled_frames": int(imp_res["accepted_frames"]),
             "accepted_boxes": int(imp_res["accepted_boxes"]),
             "empty_negative_frames": int(imp_res["empty_negative_frames"]),
+            "reviewed": bool(mark_reviewed),
             "quarantined": imp_res["quarantined"],
         }
 

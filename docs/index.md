@@ -28,7 +28,7 @@ Structured per the **Diátaxis** documentation framework for rapid onboarding, d
   - [ADR 0004: Idiomatic Flask 3.x Domain Blueprints & `ServiceContainer`](adr/0004-idiomatic-flask-domain-blueprints-and-service-composition.md)
   - [ADR 0005: Domain-First Clean Modular Monolith, Unified `cva` CLI & Runtime Overrides](adr/0005-domain-first-clean-architecture-and-unified-cli.md)
 - **Approved Specifications (`docs/specs/`):**
-  - [SPEC-001](specs/001-second-seminar-platform.md) · [SPEC-002](specs/002-dataset-studio-and-minimalist-ui.md) · [SPEC-003](specs/003-cctv-lifecycle-annotation-training-testing.md) · [SPEC-004](specs/004-data-vault-multisource-and-icon-ui.md) · [SPEC-005](specs/005-ml-lifecycle-and-cvat-integration.md) · [SPEC-010](specs/010-flask-clean-architecture.md) · [SPEC-011](specs/011-clean-architecture-and-dx.md)
+  - [SPEC-001](specs/001-second-seminar-platform.md) · [SPEC-002](specs/002-dataset-studio-and-minimalist-ui.md) · [SPEC-003](specs/003-cctv-lifecycle-annotation-training-testing.md) · [SPEC-004](specs/004-data-vault-multisource-and-icon-ui.md) · [SPEC-005](specs/005-ml-lifecycle-and-cvat-integration.md) · [SPEC-010](specs/010-flask-clean-architecture.md) · [SPEC-011](specs/011-clean-architecture-and-dx.md) · [SPEC-012](specs/012-second-seminar-core-profile.md) · [SPEC-013](specs/013-env-dataset-paths-and-config-alignment.md) · [SPEC-014](specs/014-freeze-verify-and-label-provenance.md)
 
 ## 5. Operations Runbooks (`docs/runbooks/`)
 - **[Deployment, Migrations & Incident Runbook](runbooks/deployment-and-operations.md)** — Production Waitress/Docker startup, `/healthz` readiness checks, Alembic `0005` expand/rollback procedures, orphaned training lock recovery, and RBAC lockout resets.

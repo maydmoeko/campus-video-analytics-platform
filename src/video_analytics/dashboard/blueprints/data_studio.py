@@ -206,10 +206,17 @@ def api_annotate_import_yolo_zip() -> tuple[Response, int]:
     up_file = request.files.get("file") or request.files.get("zip")
     if up_file is None or not up_file.filename:
         return jsonify({"error": "Provide a YOLO .zip file upload."}), 400
+    raw_rev = request.form.get("mark_reviewed")
+    mark_reviewed = (
+        True
+        if raw_rev is None
+        else str(raw_rev).strip().lower() not in {"0", "false", "no", "off"}
+    )
     try:
         res = container.annotator.import_direct_yolo_zip(
             zip_stream=up_file.stream,
             max_upload_bytes=container.ctx.max_upload_bytes,
+            mark_reviewed=mark_reviewed,
         )
     except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
         return jsonify({"error": sanitize_error_message(str(exc))}), 400
@@ -234,6 +241,28 @@ def api_annotate_save() -> tuple[Response, int]:
         ),
         410,
     )
+
+
+@data_studio_bp.post("/api/annotate/review")
+@roles_required("Admin", "Operator")
+def api_annotate_review() -> tuple[Response, int]:
+    """Mark one or more labeled frames as human-reviewed (`[REQ-014-03]`)."""
+    container = get_container()
+    payload = read_json_object()
+    images = payload.get("images")
+    if not isinstance(images, list) or not images:
+        return jsonify({"error": "'images' must be a non-empty list of filenames."}), 400
+    reviewed = parse_bool(payload, "reviewed", default=True)
+    assert reviewed is not None
+    try:
+        res = container.annotator.mark_frames_reviewed(
+            [str(x) for x in images],
+            reviewed=bool(reviewed),
+        )
+    except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 400
+    container.vault.invalidate_cache()
+    return jsonify(res), 200
 
 
 @data_studio_bp.post("/api/annotate/finalize")

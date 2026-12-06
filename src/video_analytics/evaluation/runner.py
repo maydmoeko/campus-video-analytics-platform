@@ -20,6 +20,7 @@ from video_analytics.common.config import (
 from video_analytics.common.hardware import detect_host_hardware
 from video_analytics.common.logging import configure_logging, get_logger
 from video_analytics.common.paths import get_repo_root
+from video_analytics.dataset.curation import verify_dataset_manifest
 from video_analytics.evaluation import (
     compute_counting_accuracy,
     compute_id_switch_rate,
@@ -340,6 +341,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--class-metric", action="append", default=[])
     parser.add_argument("--count-check", action="append", default=[])
     parser.add_argument("--auto-eval", action="store_true")
+    parser.add_argument("--verify-manifest", action="store_true")
+    parser.add_argument("--repo-root", default=None)
     parser.add_argument("--native-fps", type=float, default=25.0)
     parser.add_argument("--database-url", default=None)
     return parser
@@ -348,6 +351,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     configure_logging()
     args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    eff_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
 
     class_metrics = [parse_class_metric_arg(item) for item in args.class_metric]
     count_checks = [parse_count_check_arg(item) for item in args.count_check]
@@ -395,11 +399,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cam_row = AnalyticsRepository(session).get_first_active_camera()
                 cam_id = int(cam_row.camera_id) if cam_row is not None else 1
 
-            base_mcfg = load_model_config(REPO_ROOT / "configs" / "model.yaml")
-            lc_cfg = load_lifecycle_config(REPO_ROOT / "configs" / "lifecycle.yaml")
+            base_mcfg = load_model_config(eff_root / "configs" / "model.yaml")
+            lc_cfg = load_lifecycle_config(eff_root / "configs" / "lifecycle.yaml")
             detector = YOLODetector(
                 replace(base_mcfg, scale=det_scale, weights_path=det_weights, half=False),
-                repo_root=REPO_ROOT,
+                repo_root=eff_root,
             )
             expected_map = {
                 (cc.class_id, cc.direction): cc.manual_ground_truth_count
@@ -411,7 +415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resolved_gpu = args.gpu or detect_host_hardware().gpu_name
             runner = GateEvaluationRunner(
                 session_factory=factory,
-                repo_root=REPO_ROOT,
+                repo_root=eff_root,
                 promotion_thresholds=lc_cfg.promotion_gates,
             )
             report = runner.run_all_gates(
@@ -441,6 +445,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.dataset_yaml:
                 ds = repo.get_or_create_dataset_by_yaml(str(args.dataset_yaml))
                 dataset_id = int(ds.dataset_id)
+                if ds.status == "frozen" and ds.manifest_sha256:
+                    ds_yaml_abs = (eff_root / str(args.dataset_yaml)).resolve()
+                    ds_dir = ds_yaml_abs.parent
+                    if args.verify_manifest or (ds_dir / "freeze_manifest.json").is_file():
+                        verify_dataset_manifest(
+                            ds_dir,
+                            expected_sha256=str(ds.manifest_sha256),
+                            repo_root=eff_root,
+                        )
 
             ev_run = record_evaluation_run(
                 session,

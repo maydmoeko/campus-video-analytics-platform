@@ -183,12 +183,20 @@ def prelabel_task_frames(
 
 
 def _validate_zip_members_safe(
-    zf: zipfile.ZipFile, *, max_uncompressed_bytes: int
+    zf: zipfile.ZipFile,
+    *,
+    max_uncompressed_bytes: int,
+    max_entries: int = 10_000,
 ) -> list[zipfile.ZipInfo]:
-    """Gate 1: Inspect every ZIP entry for traversal (`..`), symlinks, bombs, or invalid extensions."""
+    """Gate 1: Inspect every ZIP entry for member count, traversal (`..`), symlinks, bombs, or invalid extensions."""
+    all_infos = zf.infolist()
+    if max_entries > 0 and len(all_infos) > max_entries:
+        raise ConfigValidationError(
+            f"CVAT ZIP exceeds maximum archive member limit ({len(all_infos)} > {max_entries} entries)"
+        )
     total_bytes = 0
     safe_infos: list[zipfile.ZipInfo] = []
-    for info in zf.infolist():
+    for info in all_infos:
         if info.is_dir():
             continue
         raw_name = info.filename.replace("\\", "/")
@@ -212,25 +220,74 @@ def _validate_zip_members_safe(
     return safe_infos
 
 
+def _read_zip_member_text_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    remaining_bytes: int,
+) -> tuple[str, int]:
+    """Stream-decompress a ZIP member while enforcing the actual uncompressed byte budget (`[REQ-014-05]`)."""
+    if remaining_bytes < 0:
+        raise ConfigValidationError(
+            f"CVAT ZIP exceeds uncompressed byte limit before reading {info.filename!r}"
+        )
+    chunks: list[bytes] = []
+    read_total = 0
+    try:
+        with zf.open(info.filename, "r") as member_fp:
+            while True:
+                step = min(65536, max(1, remaining_bytes - read_total + 1))
+                buf = member_fp.read(step)
+                if not buf:
+                    break
+                read_total += len(buf)
+                if read_total > remaining_bytes:
+                    raise ConfigValidationError(
+                        f"CVAT ZIP exceeds uncompressed byte limit while reading {info.filename!r}"
+                    )
+                chunks.append(buf)
+        return b"".join(chunks).decode("utf-8"), read_total
+    except zipfile.BadZipFile as exc:
+        raise ConfigValidationError(
+            f"Corrupted or spoofed ZIP member {info.filename!r} (CRC/size mismatch)"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigValidationError(
+            f"Non-UTF8 text inside ZIP member {info.filename!r}"
+        ) from exc
+
+
 def _resolve_zip_class_remap(
-    zf: zipfile.ZipFile, infos: Sequence[zipfile.ZipInfo]
-) -> dict[int, int]:
+    zf: zipfile.ZipFile,
+    infos: Sequence[zipfile.ZipInfo],
+    *,
+    max_uncompressed_bytes: int,
+) -> tuple[dict[int, int], int]:
     """Gate 2: Extract class mapping from bundled `data.yaml` / `obj.names`, defaulting to Campus6."""
+    consumed = 0
     for info in infos:
         base = Path(info.filename.replace("\\", "/")).name.lower()
         if base == "data.yaml":
-            parsed = yaml.safe_load(zf.read(info).decode("utf-8")) or {}
+            txt, used = _read_zip_member_text_bounded(
+                zf, info, remaining_bytes=max_uncompressed_bytes - consumed
+            )
+            consumed += used
+            parsed = yaml.safe_load(txt) or {}
             if "names" in parsed and parsed["names"]:
-                return build_class_id_remap(parsed["names"])
+                return build_class_id_remap(parsed["names"]), consumed
         elif base == "obj.names":
+            txt, used = _read_zip_member_text_bounded(
+                zf, info, remaining_bytes=max_uncompressed_bytes - consumed
+            )
+            consumed += used
             names = [
                 ln.strip()
-                for ln in zf.read(info).decode("utf-8").splitlines()
+                for ln in txt.splitlines()
                 if ln.strip()
             ]
             if names:
-                return build_class_id_remap(names)
-    return {cid: cid for cid in EXPECTED_CAMPUS_CLASSES}
+                return build_class_id_remap(names), consumed
+    return {cid: cid for cid in EXPECTED_CAMPUS_CLASSES}, consumed
 
 
 def import_cvat_yolo_zip(
@@ -240,6 +297,7 @@ def import_cvat_yolo_zip(
     expected_stems: set[str] | Sequence[str],
     min_box_px_at_640: float = 4.0,
     max_uncompressed_bytes: int = 256 * 1024 * 1024,
+    max_entries: int = 10_000,
 ) -> dict[str, Any]:
     """Validate and import a CVAT Ultralytics YOLO 1.0 ZIP through all 4 mandatory gates."""
     archive_path = Path(zip_path).resolve()
@@ -250,9 +308,13 @@ def import_cvat_yolo_zip(
 
     with zipfile.ZipFile(archive_path, "r") as zf:
         infos = _validate_zip_members_safe(
-            zf, max_uncompressed_bytes=max_uncompressed_bytes
+            zf,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            max_entries=max_entries,
         )
-        id_remap = _resolve_zip_class_remap(zf, infos)
+        id_remap, consumed_bytes = _resolve_zip_class_remap(
+            zf, infos, max_uncompressed_bytes=max_uncompressed_bytes
+        )
 
         label_entries = [
             info
@@ -270,7 +332,11 @@ def import_cvat_yolo_zip(
                 raise ValueError(
                     f"Task frame membership violation: unexpected label frame {stem!r}"
                 )
-            parsed_files.append((stem, zf.read(info).decode("utf-8")))
+            txt, used = _read_zip_member_text_bounded(
+                zf, info, remaining_bytes=max_uncompressed_bytes - consumed_bytes
+            )
+            consumed_bytes += used
+            parsed_files.append((stem, txt))
 
     dst_dir.mkdir(parents=True, exist_ok=True)
     accepted_boxes = 0

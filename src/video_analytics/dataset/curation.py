@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -19,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 from typing import Any, Mapping, Sequence
 
 import cv2
@@ -959,18 +961,45 @@ def validate_split_anti_leakage(
     }
 
 
-def freeze_dataset_version(
-    dataset_dir: Path,
-    *,
-    repo_root: Path | None = None,
-    max_hamming: int = 4,
-    time_block_map: Mapping[str, str] | None = None,
-    expected_resolution: tuple[int, int] | None = None,
-) -> dict[str, Any]:
-    """Validate anti-leakage (`time_block` + `dHash <= 4`) and freeze a deterministic `manifest_sha256`."""
-    ds_root, root = resolve_dataset_roots(dataset_dir, repo_root)
-    _, labels_dir, split_paths, data_yaml, _, _ = _resolve_curation_layout(ds_root, root)
+def _sha256_text_lf_file(path: Path) -> str:
+    """Hash a UTF-8 text file after normalizing CRLF/CR line endings to LF (`[REQ-014-04]`)."""
+    raw_text = path.read_text(encoding="utf-8")
+    norm_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(norm_text.encode("utf-8")).hexdigest()
 
+
+def _validate_portable_data_yaml(data_yaml: Path) -> None:
+    """Ensure `data.yaml` uses a portable repository-relative `path:` (`[REQ-014-04]`)."""
+    if not data_yaml.is_file():
+        return
+    parsed = yaml.safe_load(data_yaml.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict) or parsed.get("path") is None:
+        return
+    raw_p = str(parsed["path"]).strip().replace("\\", "/")
+    segs = [s for s in raw_p.split("/") if s]
+    if raw_p.startswith("/") or ":" in raw_p or ".." in segs:
+        raise ValueError(
+            f"Dataset data.yaml 'path' must be repository-relative for portable freezes, got {parsed['path']!r}"
+        )
+
+
+def _load_frames_provenance(ds_root: Path) -> dict[str, dict[str, Any]]:
+    meta_file = ds_root / "annotations_meta.json"
+    if not meta_file.is_file():
+        return {}
+    try:
+        raw = json.loads(meta_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("frames"), dict):
+            return raw["frames"]
+    except (OSError, ValueError, TypeError):
+        return {}
+    return {}
+
+
+def _load_sorted_split_entries(
+    split_paths: Mapping[str, Path],
+    ds_root: Path,
+) -> dict[str, list[str]]:
     split_entries: dict[str, list[str]] = {"train": [], "val": [], "test": []}
     for sp_name in ("train", "val", "test"):
         sp_file = split_paths[sp_name]
@@ -980,9 +1009,210 @@ def freeze_dataset_version(
                 for ln in sp_file.read_text(encoding="utf-8").splitlines()
                 if ln.strip()
             )
-
     if not any(split_entries.values()):
         raise ValueError(f"No split entries found for dataset under {ds_root}")
+    return split_entries
+
+
+def _compute_dataset_manifest_state(
+    ds_root: Path,
+    root: Path,
+    split_entries: Mapping[str, Sequence[str]],
+) -> dict[str, Any]:
+    """Compute both `v1` and `v2` hashes, validate label presence, and summarize provenance."""
+    _, labels_dir, _, data_yaml, _, _ = _resolve_curation_layout(ds_root, root)
+    _validate_portable_data_yaml(data_yaml)
+    frames_meta = _load_frames_provenance(ds_root)
+
+    yaml_sha_v1 = _sha256_file(data_yaml) if data_yaml.is_file() else ""
+    yaml_sha_v2 = _sha256_text_lf_file(data_yaml) if data_yaml.is_file() else ""
+
+    hasher_v1 = hashlib.sha256()
+    hasher_v1.update(f"data.yaml:{yaml_sha_v1}\n".encode("utf-8"))
+
+    manifest_rows: list[dict[str, Any]] = []
+    canonical_v2_entries: list[dict[str, str]] = []
+    unreviewed_eval: list[str] = []
+    eval_total = 0
+    eval_reviewed = 0
+    train_auto_unreviewed = 0
+    total_reviewed = 0
+
+    for sp_name in ("train", "val", "test"):
+        for img_rel in split_entries[sp_name]:
+            img_abs = (root / img_rel).resolve()
+            if not img_abs.is_file():
+                raise FileNotFoundError(f"Split entry image missing: {img_rel}")
+            lbl_abs = labels_dir / f"{img_abs.stem}.txt"
+            if not lbl_abs.is_file():
+                raise FileNotFoundError(
+                    f"Split {sp_name!r} image {img_rel!r} is missing required label file: {lbl_abs.name}"
+                )
+            lbl_rel = lbl_abs.relative_to(root).as_posix()
+            img_sha = _sha256_file(img_abs)
+            lbl_sha_v1 = _sha256_file(lbl_abs)
+            lbl_sha_v2 = _sha256_text_lf_file(lbl_abs)
+
+            img_name = Path(img_rel).name
+            fmeta = frames_meta.get(img_name) or {}
+            label_source = str(fmeta.get("label_source") or "curated").strip().lower()
+            reviewed = (
+                bool(fmeta["reviewed"])
+                if "reviewed" in fmeta
+                else (label_source != "auto")
+            )
+            if reviewed:
+                total_reviewed += 1
+            if sp_name in {"val", "test"}:
+                eval_total += 1
+                if reviewed:
+                    eval_reviewed += 1
+                else:
+                    unreviewed_eval.append(img_name)
+            elif label_source == "auto" and not reviewed:
+                train_auto_unreviewed += 1
+
+            row_entry = {
+                "split": sp_name,
+                "image_path": img_rel,
+                "label_path": lbl_rel,
+                "image_sha256": img_sha,
+                "label_sha256": lbl_sha_v2,
+                "label_source": label_source,
+                "reviewed": reviewed,
+            }
+            manifest_rows.append(row_entry)
+            canonical_v2_entries.append(
+                {
+                    "image_path": img_rel,
+                    "image_sha256": img_sha,
+                    "label_path": lbl_rel,
+                    "label_sha256": lbl_sha_v2,
+                    "split": sp_name,
+                }
+            )
+            hasher_v1.update(
+                f"{sp_name}|{img_rel}|{img_sha}|{lbl_sha_v1}\n".encode("utf-8")
+            )
+
+    canonical_v2_doc = {
+        "data_yaml_lf_sha256": yaml_sha_v2,
+        "entries": canonical_v2_entries,
+        "manifest_hash_version": 2,
+    }
+    sha_v2 = hashlib.sha256(
+        json.dumps(canonical_v2_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    sha_v1 = hasher_v1.hexdigest()
+
+    thesis_eval_ready = bool(
+        len(split_entries["val"]) > 0
+        and len(split_entries["test"]) > 0
+        and len(unreviewed_eval) == 0
+    )
+    if thesis_eval_ready:
+        quality_tier = "thesis_reviewed"
+    elif train_auto_unreviewed > 0:
+        quality_tier = "bootstrap_auto_only"
+    else:
+        quality_tier = "partial_splits"
+
+    eval_ratio = round(eval_reviewed / eval_total, 4) if eval_total > 0 else 0.0
+    total_cnt = len(manifest_rows)
+    overall_ratio = round(total_reviewed / total_cnt, 4) if total_cnt > 0 else 0.0
+
+    return {
+        "sha_v1": sha_v1,
+        "sha_v2": sha_v2,
+        "data_yaml": data_yaml,
+        "manifest_rows": manifest_rows,
+        "unreviewed_eval": unreviewed_eval,
+        "thesis_eval_ready": thesis_eval_ready,
+        "quality_tier": quality_tier,
+        "provenance": {
+            "total_images": total_cnt,
+            "total_reviewed": total_reviewed,
+            "overall_reviewed_ratio": overall_ratio,
+            "eval_total": eval_total,
+            "eval_reviewed": eval_reviewed,
+            "eval_human_reviewed_ratio": eval_ratio,
+            "train_auto_unreviewed": train_auto_unreviewed,
+        },
+    }
+
+
+def _link_or_copy_readonly(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        with contextlib.suppress(OSError):
+            dst.chmod(stat.S_IWUSR | stat.S_IRUSR)
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+        with contextlib.suppress(OSError):
+            dst.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+
+
+def _create_immutable_freeze_snapshot(
+    *,
+    ds_root: Path,
+    root: Path,
+    data_yaml: Path,
+    split_paths: Mapping[str, Path],
+    manifest_payload: Mapping[str, Any],
+) -> str:
+    """Create a snapshot directory under `<datasets_dir>/.snapshots/<sha12>/` (`[REQ-014-05]`)."""
+    sha12 = str(manifest_payload["manifest_sha256"])[:12]
+    snap_base = ds_root.parent if ds_root != root else (ds_root / ".snapshots_store")
+    snap_dir = snap_base / ".snapshots" / sha12
+    snap_dir.mkdir(parents=True, exist_ok=True)
+
+    if data_yaml.is_file():
+        shutil.copy2(data_yaml, snap_dir / "data.yaml")
+        with contextlib.suppress(OSError):
+            (snap_dir / "data.yaml").chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+
+    for sp_name, sp_file in split_paths.items():
+        if sp_file.is_file():
+            dst_sp = snap_dir / "splits" / f"{sp_name}.txt"
+            dst_sp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(sp_file, dst_sp)
+            with contextlib.suppress(OSError):
+                dst_sp.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+
+    for row in manifest_payload["entries"]:
+        img_src = (root / row["image_path"]).resolve()
+        lbl_src = (root / row["label_path"]).resolve()
+        _link_or_copy_readonly(img_src, snap_dir / "images" / img_src.name)
+        _link_or_copy_readonly(lbl_src, snap_dir / "labels" / lbl_src.name)
+
+    snap_manifest = snap_dir / "freeze_manifest.json"
+    if snap_manifest.exists():
+        with contextlib.suppress(OSError):
+            snap_manifest.chmod(stat.S_IWUSR | stat.S_IRUSR)
+    snap_manifest.write_text(json.dumps(manifest_payload, indent=2), encoding="utf-8")
+    with contextlib.suppress(OSError):
+        snap_manifest.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+
+    return snap_dir.relative_to(root).as_posix()
+
+
+def freeze_dataset_version(
+    dataset_dir: Path,
+    *,
+    repo_root: Path | None = None,
+    max_hamming: int = 4,
+    time_block_map: Mapping[str, str] | None = None,
+    expected_resolution: tuple[int, int] | None = None,
+    require_thesis_grade: bool = False,
+    snapshot_on_freeze: bool = False,
+) -> dict[str, Any]:
+    """Validate anti-leakage, label presence, and eval review provenance, then freeze `v2` `manifest_sha256`."""
+    ds_root, root = resolve_dataset_roots(dataset_dir, repo_root)
+    _, _, split_paths, _, _, _ = _resolve_curation_layout(ds_root, root)
+    split_entries = _load_sorted_split_entries(split_paths, ds_root)
 
     validate_split_anti_leakage(
         split_entries,
@@ -992,42 +1222,110 @@ def freeze_dataset_version(
         expected_resolution=expected_resolution,
     )
 
-    yaml_sha = _sha256_file(data_yaml) if data_yaml.is_file() else ""
-    manifest_rows: list[dict[str, Any]] = []
-    hasher = hashlib.sha256()
-    hasher.update(f"data.yaml:{yaml_sha}\n".encode("utf-8"))
+    state = _compute_dataset_manifest_state(ds_root, root, split_entries)
+    if state["unreviewed_eval"]:
+        sample = ", ".join(state["unreviewed_eval"][:5])
+        raise ValueError(
+            f"Cannot freeze dataset: {len(state['unreviewed_eval'])} val/test evaluation frame(s) "
+            f"contain unreviewed auto-generated labels ({sample}). Accept/review val and test frames first."
+        )
+    if require_thesis_grade and not state["thesis_eval_ready"]:
+        raise ValueError(
+            "Dataset is not thesis-grade evaluation ready: requires non-empty val and test splits "
+            "with 100% human-reviewed labels."
+        )
 
-    for sp_name in ("train", "val", "test"):
-        for img_rel in split_entries[sp_name]:
-            img_abs = (root / img_rel).resolve()
-            if not img_abs.is_file():
-                raise FileNotFoundError(f"Split entry image missing: {img_rel}")
-            lbl_abs = labels_dir / f"{img_abs.stem}.txt"
-            lbl_rel = lbl_abs.relative_to(root).as_posix()
-            img_sha = _sha256_file(img_abs)
-            lbl_sha = _sha256_file(lbl_abs) if lbl_abs.is_file() else ""
-            manifest_rows.append(
-                {
-                    "split": sp_name,
-                    "image_path": img_rel,
-                    "label_path": lbl_rel,
-                    "image_sha256": img_sha,
-                    "label_sha256": lbl_sha,
-                }
-            )
-            hasher.update(
-                f"{sp_name}|{img_rel}|{img_sha}|{lbl_sha}\n".encode("utf-8")
-            )
-
-    manifest_sha256 = hasher.hexdigest()
-    payload = {
+    manifest_sha256 = state["sha_v2"]
+    payload: dict[str, Any] = {
+        "manifest_hash_version": 2,
         "manifest_sha256": manifest_sha256,
         "dataset_dir": ds_root.relative_to(root).as_posix(),
-        "total_images": len(manifest_rows),
+        "total_images": len(state["manifest_rows"]),
         "splits": {k: len(v) for k, v in split_entries.items()},
-        "entries": manifest_rows,
+        "quality_tier": state["quality_tier"],
+        "thesis_eval_ready": state["thesis_eval_ready"],
+        "provenance": state["provenance"],
+        "snapshot_dir": None,
+        "entries": state["manifest_rows"],
     }
+    if snapshot_on_freeze:
+        payload["snapshot_dir"] = _create_immutable_freeze_snapshot(
+            ds_root=ds_root,
+            root=root,
+            data_yaml=state["data_yaml"],
+            split_paths=split_paths,
+            manifest_payload=payload,
+        )
+
     (ds_root / "freeze_manifest.json").write_text(
         json.dumps(payload, indent=2), encoding="utf-8"
     )
     return payload
+
+
+def verify_dataset_manifest(
+    dataset_dir: Path,
+    *,
+    expected_sha256: str | None = None,
+    repo_root: Path | None = None,
+    require_thesis_grade: bool = False,
+) -> dict[str, Any]:
+    """Recompute and verify a frozen dataset's `manifest_sha256` (`v1` or `v2`) before train/eval (`[REQ-014-01]`)."""
+    ds_root, root = resolve_dataset_roots(dataset_dir, repo_root)
+    _, _, split_paths, _, _, _ = _resolve_curation_layout(ds_root, root)
+    split_entries = _load_sorted_split_entries(split_paths, ds_root)
+    state = _compute_dataset_manifest_state(ds_root, root, split_entries)
+
+    manifest_file = ds_root / "freeze_manifest.json"
+    stored_ver: int | None = None
+    stored_sha = ""
+    if manifest_file.is_file():
+        raw_doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+        stored_ver = int(raw_doc.get("manifest_hash_version", 1))
+        stored_sha = str(raw_doc.get("manifest_sha256") or "").strip().lower()
+
+    target_sha = str(expected_sha256 or stored_sha).strip().lower()
+    if not target_sha:
+        raise ValueError(
+            f"Cannot verify dataset manifest under {ds_root}: missing expected_sha256 and freeze_manifest.json."
+        )
+    if expected_sha256 and stored_sha and stored_sha != target_sha:
+        raise ValueError(
+            f"Frozen dataset manifest_sha256 mismatch between database ({target_sha}) "
+            f"and freeze_manifest.json ({stored_sha})."
+        )
+
+    if stored_ver is not None:
+        recomputed = state["sha_v2"] if stored_ver >= 2 else state["sha_v1"]
+        matched_ver = stored_ver
+        verified = recomputed == target_sha
+    else:
+        if target_sha == state["sha_v2"]:
+            verified = True
+            matched_ver = 2
+        elif target_sha == state["sha_v1"]:
+            verified = True
+            matched_ver = 1
+        else:
+            verified = False
+            matched_ver = 2
+
+    if not verified:
+        raise ValueError(
+            f"Frozen dataset manifest_sha256 mismatch (files modified or tampered after freeze): "
+            f"expected {target_sha}, recomputed {state['sha_v2']}."
+        )
+    if require_thesis_grade and not state["thesis_eval_ready"]:
+        raise ValueError(
+            "Dataset failed thesis-grade verification: val/test evaluation splits must be non-empty and human-reviewed."
+        )
+
+    return {
+        "verified": True,
+        "manifest_sha256": target_sha,
+        "manifest_hash_version": matched_ver,
+        "total_images": len(state["manifest_rows"]),
+        "thesis_eval_ready": state["thesis_eval_ready"],
+        "quality_tier": state["quality_tier"],
+        "provenance": state["provenance"],
+    }

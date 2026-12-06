@@ -152,9 +152,16 @@
         <div class="d-flex align-items-center gap-2 min-w-0">
           <span id="activeFramePos" class="cva-soft-badge cva-icon-lavender">0 / 0</span>
           <span id="activeFrameTitle" class="small fw-semibold text-truncate" style="max-width: 360px;">—</span>
+          <span id="activeFrameProvenanceBadge" class="cva-soft-badge cva-icon-sky">Unlabeled</span>
         </div>
         <div class="d-flex align-items-center gap-1">
-          <span class="cva-muted d-none d-md-inline me-1" style="font-size: 0.72rem;">Keys: Left / Right</span>
+          <button type="button" id="acceptFrameReviewBtn" class="cva-btn-ghost py-1 px-2 small" title="Mark current frame boxes as human-reviewed" aria-label="Accept current frame labels">
+            {{ icon('check', 13) }} <span>Accept</span>
+          </button>
+          <button type="button" id="acceptAllFramesReviewBtn" class="cva-btn-ghost py-1 px-2 small" title="Mark all labeled frames as human-reviewed" aria-label="Accept all labeled frames">
+            <span>Accept All</span>
+          </button>
+          <span class="cva-muted d-none d-md-inline mx-1" style="font-size: 0.72rem;">Keys: Left / Right</span>
           <button type="button" id="prevFrameBtn" class="cva-btn-ghost py-1 px-2" title="Previous frame (Left Arrow)" aria-label="Previous frame">{{ icon('arrow-left', 14) }}</button>
           <button type="button" id="nextFrameBtn" class="cva-btn-ghost py-1 px-2" title="Next frame (Right Arrow)" aria-label="Next frame">{{ icon('arrow-right', 14) }}</button>
         </div>
@@ -210,11 +217,17 @@
   </div>
   <div class="p-3">
     <div class="row g-3 align-items-end">
-      <div class="col-lg-8">
+      <div class="col-lg-6">
         <label for="directYoloZipInput" class="cva-field-label">Upload YOLO 1.0 Labels Archive (.zip from LabelImg, Roboflow, or Makesense)</label>
         <input id="directYoloZipInput" type="file" accept=".zip" class="form-control form-control-sm">
       </div>
-      <div class="col-lg-4 d-grid">
+      <div class="col-lg-3">
+        <div class="form-check mb-1">
+          <input id="directYoloZipReviewedCheck" class="form-check-input" type="checkbox" checked>
+          <label for="directYoloZipReviewedCheck" class="form-check-label small">Human-reviewed labels</label>
+        </div>
+      </div>
+      <div class="col-lg-3 d-grid">
         <button type="button" id="directYoloZipBtn" class="cva-btn-charcoal justify-content-center">
           {{ icon('upload', 14) }} <span>Import YOLO Labels (.zip)</span>
         </button>

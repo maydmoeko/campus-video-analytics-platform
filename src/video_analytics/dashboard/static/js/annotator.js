@@ -88,6 +88,9 @@
     const frameCountBadge = document.getElementById("frameCountBadge");
     const activeFrameTitle = document.getElementById("activeFrameTitle");
     const activeFramePos = document.getElementById("activeFramePos");
+    const activeFrameProvBadge = document.getElementById("activeFrameProvenanceBadge");
+    const acceptFrameBtn = document.getElementById("acceptFrameReviewBtn");
+    const acceptAllFramesBtn = document.getElementById("acceptAllFramesReviewBtn");
     const activeFrameLegend = document.getElementById("activeFrameLegend");
     const boxCountEl = document.getElementById("inspectorBoxCount");
     const videoInput = document.getElementById("extractVideoInput");
@@ -109,7 +112,7 @@
 
     function setBusy(busy, label) {
       isBusy = busy;
-      ["extractSubmitBtn", "autoLabelCurrentBtn", "autoLabelUnlabeledBtn", "finalizeDatasetBtn", "cvatImportZipBtn", "directYoloZipBtn"].forEach((id) => {
+      ["extractSubmitBtn", "autoLabelCurrentBtn", "autoLabelUnlabeledBtn", "finalizeDatasetBtn", "cvatImportZipBtn", "directYoloZipBtn", "acceptFrameReviewBtn", "acceptAllFramesReviewBtn"].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.disabled = busy;
       });
@@ -262,12 +265,28 @@
       });
     }
 
+    function updateProvenanceBadge(fr) {
+      if (!activeFrameProvBadge) return;
+      if (!fr || !fr.has_label_file) {
+        activeFrameProvBadge.textContent = "Unlabeled";
+        activeFrameProvBadge.className = "cva-soft-badge cva-icon-sky";
+        if (acceptFrameBtn) acceptFrameBtn.disabled = true;
+        return;
+      }
+      const src = fr.label_source || "curated";
+      const rev = Boolean(fr.reviewed);
+      activeFrameProvBadge.textContent = rev ? (src + " · Reviewed") : (src + " · Needs Review");
+      activeFrameProvBadge.className = "cva-soft-badge " + (rev ? "cva-icon-mint" : "cva-icon-lavender");
+      if (acceptFrameBtn) acceptFrameBtn.disabled = isBusy || rev;
+    }
+
     function selectFrame(idx) {
       if (idx < 0 || idx >= frames.length) {
         activeFrameIdx = -1;
         loadedImg = null;
         if (activeFrameTitle) activeFrameTitle.textContent = "—";
         if (activeFramePos) activeFramePos.textContent = "0 / 0";
+        updateProvenanceBadge(null);
         renderReadOnlyPreview();
         return;
       }
@@ -278,6 +297,7 @@
         activeFrameTitle.title = fr.image_name;
       }
       if (activeFramePos) activeFramePos.textContent = (idx + 1) + " / " + frames.length;
+      updateProvenanceBadge(fr);
       const img = new Image();
       img.onload = function () {
         loadedImg = img;
@@ -475,6 +495,45 @@
         runAutoLabel(unlabeledNames);
       });
     }
+    async function markFramesReviewed(targetImages) {
+      if (isBusy || !targetImages.length) return;
+      setBusy(true, "Marking " + targetImages.length + " frame(s) as human-reviewed...");
+      try {
+        const res = await apiJson("/api/annotate/review", "POST", {
+          images: targetImages,
+          reviewed: true,
+        });
+        if (!res.ok) {
+          setFeedback(res.data.error || "Review update failed.", true);
+          return;
+        }
+        setFeedback("Marked " + res.data.reviewed_count + " frame(s) as human-reviewed.", false);
+        await refreshFrames();
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    if (acceptFrameBtn) {
+      acceptFrameBtn.addEventListener("click", function () {
+        if (activeFrameIdx >= 0 && frames[activeFrameIdx] && frames[activeFrameIdx].has_label_file) {
+          markFramesReviewed([frames[activeFrameIdx].image_name]);
+        }
+      });
+    }
+    if (acceptAllFramesBtn) {
+      acceptAllFramesBtn.addEventListener("click", function () {
+        const pending = frames
+          .filter((f) => f.has_label_file && !f.reviewed)
+          .map((f) => f.image_name);
+        if (!pending.length) {
+          setFeedback("All labeled frames are already marked human-reviewed.", false);
+          return;
+        }
+        markFramesReviewed(pending);
+      });
+    }
+
     if (finBtn) {
       finBtn.addEventListener("click", async function () {
         if (isBusy) return;
@@ -544,6 +603,8 @@
         }
         const fd = new FormData();
         fd.append("file", file);
+        const revChk = document.getElementById("directYoloZipReviewedCheck");
+        fd.append("mark_reviewed", revChk && !revChk.checked ? "false" : "true");
         setBusy(true, "Importing & validating CVAT YOLO ZIP...");
         try {
           const resp = await fetch("/api/annotation-tasks/" + encodeURIComponent(taskId) + "/import-cvat", {
@@ -577,6 +638,8 @@
         }
         const fd = new FormData();
         fd.append("file", file);
+        const revChk = document.getElementById("directYoloZipReviewedCheck");
+        fd.append("mark_reviewed", revChk && !revChk.checked ? "false" : "true");
         setBusy(true, "Importing & validating YOLO labels (.zip)...");
         try {
           const resp = await fetch("/api/annotate/import-yolo-zip", {
