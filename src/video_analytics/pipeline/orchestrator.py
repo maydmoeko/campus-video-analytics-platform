@@ -12,7 +12,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -89,6 +89,8 @@ class PipelineSnapshot:
     recent_events: tuple[RecentCrossing, ...]
     latest_jpeg: bytes | None
     updated_at: datetime
+    active_tracks: tuple[dict[str, Any], ...] = ()
+    last_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -292,6 +294,7 @@ class PipelineOrchestrator:
         self.min_box_area_px = float(min_box_area_px)
         self.max_aspect_ratio = float(max_aspect_ratio)
         self._detector_lock = threading.Lock()
+        self._counter_lock = threading.Lock()
         if counter is not None:
             self.counter = counter
         else:
@@ -319,6 +322,7 @@ class PipelineOrchestrator:
         self._ema_fps: float = 0.0
         self._last_frame_wall_t: float | None = None
         self._frames_processed: int = 0
+        self._last_error: str | None = None
 
         self._snapshot: PipelineSnapshot = self._build_snapshot(
             status="idle",
@@ -342,7 +346,8 @@ class PipelineOrchestrator:
             return cam.name, specs
 
     def _summary_counts_dict(self) -> tuple[int, int, int, dict[str, dict[str, int]]]:
-        summary = self.counter.get_summary()
+        with self._counter_lock:
+            summary = self.counter.get_summary()
         by_name: dict[str, dict[str, int]] = {}
         for cid, cname in EXPECTED_CAMPUS_CLASSES.items():
             entry = summary.by_class.get(cid, {"IN": 0, "OUT": 0})
@@ -361,6 +366,8 @@ class PipelineOrchestrator:
         inference_ms: float,
         active_tracks_count: int,
         latest_jpeg: bytes | None,
+        active_tracks: tuple[dict[str, Any], ...] = (),
+        last_error: str | None = None,
     ) -> PipelineSnapshot:
         total_in, total_out, active_inside, counts_by_class = self._summary_counts_dict()
         return PipelineSnapshot(
@@ -380,6 +387,8 @@ class PipelineOrchestrator:
             recent_events=tuple(self._recent_events),
             latest_jpeg=latest_jpeg,
             updated_at=utcnow(),
+            active_tracks=active_tracks,
+            last_error=last_error if last_error is not None else self._last_error,
         )
 
     def get_snapshot(self) -> PipelineSnapshot:
@@ -402,6 +411,81 @@ class PipelineOrchestrator:
             self.detector = detector
             self.detector_model_id = int(detector_model_id)
 
+    def update_counting_lines(
+        self,
+        specs: Sequence[CountingLineSpec],
+        *,
+        preserve_counts: bool = True,
+    ) -> None:
+        """Atomically swap active counting line geometry without racing `process_frame` (`[REQ-015-09]`)."""
+        if not specs:
+            return
+        with self._counter_lock:
+            min_frames = getattr(self.counter, "min_track_frames", 2)
+            prev_counts = (
+                {cid: dict(v) for cid, v in self.counter._counts_by_class.items()}
+                if preserve_counts and hasattr(self.counter, "_counts_by_class")
+                else None
+            )
+            prev_counted = (
+                set(self.counter._counted)
+                if preserve_counts and hasattr(self.counter, "_counted")
+                else None
+            )
+            next_counter = VirtualLineCounter(specs, min_track_frames=min_frames)
+            if prev_counts is not None:
+                for cid, dirs in prev_counts.items():
+                    if cid in next_counter._counts_by_class:
+                        next_counter._counts_by_class[cid]["IN"] = int(dirs.get("IN", 0))
+                        next_counter._counts_by_class[cid]["OUT"] = int(dirs.get("OUT", 0))
+            if prev_counted is not None:
+                valid_lids = {ln.line_id for ln in next_counter.lines}
+                next_counter._counted = {
+                    pair for pair in prev_counted if pair[0] in valid_lids
+                }
+            self.counter = next_counter
+
+    def switch_camera_context(
+        self,
+        *,
+        camera_id: int,
+        camera_name: str,
+        specs: Sequence[CountingLineSpec],
+    ) -> None:
+        """Switch active camera context and counting lines cleanly before starting a stream."""
+        with self._lock:
+            self.camera_id = int(camera_id)
+            self.camera_name = str(camera_name)
+        self.update_counting_lines(specs, preserve_counts=False)
+        with self._lock:
+            self._snapshot = self._build_snapshot(
+                status=self._snapshot.status,
+                frame_index=self._snapshot.frame_index,
+                fps=self._snapshot.fps,
+                inference_ms=self._snapshot.inference_ms,
+                active_tracks_count=self._snapshot.active_tracks_count,
+                latest_jpeg=self._snapshot.latest_jpeg,
+                active_tracks=self._snapshot.active_tracks,
+            )
+
+    def record_failure(self, error_message: str, *, source_uri: str | None = None) -> None:
+        """Record a background stream/inference error in the live snapshot (`[REQ-015-01]`)."""
+        msg = str(error_message or "Pipeline stream failed.").strip()
+        with self._lock:
+            self._last_error = msg
+            if source_uri:
+                self._source_uri = str(source_uri)
+            self._snapshot = self._build_snapshot(
+                status="failed",
+                frame_index=self._snapshot.frame_index,
+                fps=0.0,
+                inference_ms=self._snapshot.inference_ms,
+                active_tracks_count=0,
+                latest_jpeg=self._snapshot.latest_jpeg,
+                active_tracks=(),
+                last_error=msg,
+            )
+
     def start_run(
         self,
         *,
@@ -412,12 +496,14 @@ class PipelineOrchestrator:
         """Reset per-run tracker/counter state and insert a `PipelineRun(status='running')` row."""
         self._stop_event.clear()
         self.tracker.reset()
-        self.counter.reset()
+        with self._counter_lock:
+            self.counter.reset()
         self._persisted_track_map.clear()
         self._recent_events.clear()
         self._ema_fps = 0.0
         self._last_frame_wall_t = None
         self._frames_processed = 0
+        self._last_error = None
 
         norm_uri = normalize_source_uri(source_uri, repo_root=self._repo_root)
         rec_utc = (
@@ -506,12 +592,14 @@ class PipelineOrchestrator:
         expired_tracks = self.tracker.pop_closed_tracks()
 
         # 3. Directional virtual line counting O(T * L)
-        crossing_events = self.counter.update(
-            active_tracks,
-            frame_index=packet.frame_index,
-            video_time_s=packet.video_time_s,
-            frame_size=(packet.width, packet.height),
-        )
+        with self._counter_lock:
+            active_counter = self.counter
+            crossing_events = active_counter.update(
+                active_tracks,
+                frame_index=packet.frame_index,
+                video_time_s=packet.video_time_s,
+                frame_size=(packet.width, packet.height),
+            )
 
         # 4. Write-on-crossing / track-closure persistence (zero DB round-trips on quiet frames)
         expired_persisted = [
@@ -599,10 +687,12 @@ class PipelineOrchestrator:
         inst_fps = 1.0 / frame_dt
         self._ema_fps = inst_fps if self._ema_fps <= 0.0 else (0.8 * self._ema_fps + 0.2 * inst_fps)
 
+        with self._counter_lock:
+            hud_counter = self.counter
         annotated = draw_analytics_hud(
             packet.frame,
             tracks=active_tracks,
-            counter=self.counter,
+            counter=hud_counter,
             crossing_events=crossing_events,
             camera_name=self.camera_name,
             fps=self._ema_fps,
@@ -619,6 +709,19 @@ class PipelineOrchestrator:
             if ok:
                 jpeg_bytes = encoded.tobytes()
 
+        active_track_dicts = tuple(
+            {
+                "tracker_track_id": int(t.tracker_track_id),
+                "class_id": int(t.class_id),
+                "class_name": str(t.class_name),
+                "confidence": round(float(t.confidence), 3),
+                "frames_seen": int(t.frames_seen),
+                "centroid": [round(float(t.centroid[0]), 1), round(float(t.centroid[1]), 1)],
+                "frame_index": int(packet.frame_index),
+            }
+            for t in active_tracks
+        )
+
         self._frames_processed += 1
         with self._lock:
             prev_jpeg = self._snapshot.latest_jpeg
@@ -629,6 +732,7 @@ class PipelineOrchestrator:
                 inference_ms=inference_ms,
                 active_tracks_count=len(active_tracks),
                 latest_jpeg=jpeg_bytes if jpeg_bytes is not None else prev_jpeg,
+                active_tracks=active_track_dicts,
             )
 
         return FrameProcessResult(
@@ -716,7 +820,8 @@ class PipelineOrchestrator:
                 if self._stop_event.is_set():
                     terminal_status = "stopped"
                     break
-        except Exception:
+        except Exception as exc:
+            self._last_error = str(exc)
             self.finish_run(status="failed")
             raise
 

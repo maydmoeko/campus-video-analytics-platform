@@ -76,6 +76,67 @@ class OperationsRepository(BaseRepository):
         )
         return list(self.session.scalars(stmt).all())
 
+    def register_camera_with_default_line(
+        self,
+        *,
+        name: str,
+        source_type: str,
+        location: str | None = None,
+        rtsp_url: str | None = None,
+        resolution_width: int = 1280,
+        resolution_height: int = 720,
+    ) -> tuple[Camera, CountingLine]:
+        """Create an active `rtsp` or `file` `Camera` with a default horizontal `CountingLine` (`[REQ-015-02]`)."""
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("Camera name is required.")
+        src_type = str(source_type or "").strip().lower()
+        if src_type not in {"rtsp", "file"}:
+            raise ValueError("source_type must be 'rtsp' or 'file'.")
+        clean_rtsp = str(rtsp_url or "").strip() or None
+        if src_type == "rtsp":
+            if not clean_rtsp or not clean_rtsp.lower().startswith("rtsp://"):
+                raise ValueError("RTSP camera requires an rtsp:// stream URL.")
+            if "@" in clean_rtsp.split("://", 1)[1].split("/", 1)[0]:
+                raise ValueError(
+                    "rtsp_url must not embed credentials; configure CAMERA_RTSP_USER/PASSWORD in .env."
+                )
+        else:
+            clean_rtsp = None
+
+        existing = self.get_active_camera_by_name(clean_name)
+        if existing is not None:
+            raise ValueError(f"Active camera {clean_name!r} already exists.")
+
+        w = max(64, int(resolution_width or 1280))
+        h = max(64, int(resolution_height or 720))
+        cam = Camera(
+            name=clean_name,
+            location=str(location or "").strip() or None,
+            source_type=src_type,
+            rtsp_url=clean_rtsp,
+            resolution_width=w,
+            resolution_height=h,
+            status="active",
+        )
+        self.session.add(cam)
+        self.session.flush()
+
+        line = CountingLine(
+            camera_id=int(cam.camera_id),
+            name=f"{clean_name}_line",
+            frame_width=w,
+            frame_height=h,
+            coordinates=[
+                {"x": int(round(w * 0.12)), "y": int(round(h * 0.58))},
+                {"x": int(round(w * 0.88)), "y": int(round(h * 0.58))},
+            ],
+            in_direction="negative",
+        )
+        self.session.add(line)
+        self.session.flush()
+        return cam, line
+
     # ------------------------------------------------------------------
     # ModelVersion registry & routing queries
     # ------------------------------------------------------------------
@@ -565,6 +626,7 @@ class OperationsRepository(BaseRepository):
                 DetectionEvent.frame_index,
                 DetectionEvent.video_time_s,
                 DetectionEvent.confidence_score,
+                Track.pipeline_run_id,
                 Track.tracker_track_id,
                 ObjectClass.class_name,
                 CountingLine.name.label("line_name"),
@@ -602,6 +664,7 @@ class OperationsRepository(BaseRepository):
                     if row.confidence_score is not None
                     else None
                 ),
+                "pipeline_run_id": int(row.pipeline_run_id),
                 "tracker_track_id": int(row.tracker_track_id),
                 "class_name": row.class_name,
                 "line_name": row.line_name,
@@ -709,6 +772,7 @@ class OperationsRepository(BaseRepository):
                 DetectionEvent.frame_index,
                 DetectionEvent.video_time_s,
                 DetectionEvent.confidence_score,
+                Track.pipeline_run_id,
                 Track.tracker_track_id,
                 ObjectClass.class_name,
                 CountingLine.name.label("line_name"),
@@ -739,6 +803,7 @@ class OperationsRepository(BaseRepository):
                     if row.confidence_score is not None
                     else None
                 ),
+                "pipeline_run_id": int(row.pipeline_run_id),
                 "tracker_track_id": int(row.tracker_track_id),
                 "class_name": row.class_name,
                 "line_name": row.line_name,

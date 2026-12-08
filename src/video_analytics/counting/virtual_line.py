@@ -20,6 +20,195 @@ _EPS = 1e-6
 VALID_ANCHOR_MODES = frozenset({"centroid", "bottom_center"})
 
 
+def compute_contain_viewport(
+    *,
+    canvas_width: float,
+    canvas_height: float,
+    video_width: int,
+    video_height: int,
+) -> tuple[float, float, float, float, float]:
+    """Compute `(scale, offset_x, offset_y, drawn_w, drawn_h)` for `object-fit: contain` (`[REQ-015-09]`)."""
+    if canvas_width <= 0.0 or canvas_height <= 0.0:
+        raise ValueError(f"Canvas dimensions must be positive, got ({canvas_width}, {canvas_height})")
+    if video_width <= 0 or video_height <= 0:
+        raise ValueError(f"Video dimensions must be positive, got ({video_width}, {video_height})")
+    scale = min(float(canvas_width) / float(video_width), float(canvas_height) / float(video_height))
+    drawn_w = float(video_width) * scale
+    drawn_h = float(video_height) * scale
+    offset_x = (float(canvas_width) - drawn_w) * 0.5
+    offset_y = (float(canvas_height) - drawn_h) * 0.5
+    return scale, offset_x, offset_y, drawn_w, drawn_h
+
+
+def map_canvas_point_to_video_coords(
+    *,
+    canvas_x: float,
+    canvas_y: float,
+    canvas_width: float,
+    canvas_height: float,
+    video_width: int,
+    video_height: int,
+) -> tuple[int, int]:
+    """Map rendered canvas CSS coordinates to exact intrinsic `(X, Y)` video pixels (`[REQ-015-09]`)."""
+    scale, offset_x, offset_y, _drawn_w, _drawn_h = compute_contain_viewport(
+        canvas_width=canvas_width,
+        canvas_height=canvas_height,
+        video_width=video_width,
+        video_height=video_height,
+    )
+    raw_vx = (float(canvas_x) - offset_x) / scale
+    raw_vy = (float(canvas_y) - offset_y) / scale
+    vx = max(0, min(int(video_width), int(round(raw_vx))))
+    vy = max(0, min(int(video_height), int(round(raw_vy))))
+    return vx, vy
+
+
+def map_video_coords_to_canvas_point(
+    *,
+    video_x: float,
+    video_y: float,
+    canvas_width: float,
+    canvas_height: float,
+    video_width: int,
+    video_height: int,
+) -> tuple[float, float]:
+    """Map intrinsic `(X, Y)` video pixels to rendered `object-fit: contain` canvas coordinates."""
+    scale, offset_x, offset_y, _drawn_w, _drawn_h = compute_contain_viewport(
+        canvas_width=canvas_width,
+        canvas_height=canvas_height,
+        video_width=video_width,
+        video_height=video_height,
+    )
+    return (offset_x + float(video_x) * scale, offset_y + float(video_y) * scale)
+
+
+map_canvas_point_to_video_xy = map_canvas_point_to_video_coords
+
+
+def compute_contain_viewport(
+    canvas_width: float,
+    canvas_height: float,
+    video_width: int,
+    video_height: int,
+) -> tuple[float, float, float, float, float]:
+    """Return `(scale, offset_x, offset_y, drawn_w, drawn_h)` for `object-fit: contain`."""
+    cw = max(1.0, float(canvas_width))
+    ch = max(1.0, float(canvas_height))
+    vw = max(1, int(video_width))
+    vh = max(1, int(video_height))
+    scale = min(cw / float(vw), ch / float(vh))
+    drawn_w = float(vw) * scale
+    drawn_h = float(vh) * scale
+    offset_x = (cw - drawn_w) * 0.5
+    offset_y = (ch - drawn_h) * 0.5
+    return scale, offset_x, offset_y, drawn_w, drawn_h
+
+
+def map_canvas_point_to_video_coords(
+    *,
+    canvas_x: float,
+    canvas_y: float,
+    canvas_width: float,
+    canvas_height: float,
+    video_width: int,
+    video_height: int,
+) -> tuple[int, int]:
+    """Map a rendered CSS/canvas pointer `(x, y)` to intrinsic video pixel `(X, Y)` (`[REQ-015-09]`)."""
+    vw = max(1, int(video_width))
+    vh = max(1, int(video_height))
+    scale, offset_x, offset_y, _drawn_w, _drawn_h = compute_contain_viewport(
+        canvas_width, canvas_height, vw, vh
+    )
+    raw_vx = (float(canvas_x) - offset_x) / max(_EPS, scale)
+    raw_vy = (float(canvas_y) - offset_y) / max(_EPS, scale)
+    vx = max(0, min(vw, int(round(raw_vx))))
+    vy = max(0, min(vh, int(round(raw_vy))))
+    return (vx, vy)
+
+
+def map_video_point_to_canvas_coords(
+    *,
+    video_x: float,
+    video_y: float,
+    canvas_width: float,
+    canvas_height: float,
+    video_width: int,
+    video_height: int,
+) -> tuple[float, float]:
+    """Map intrinsic video pixel `(X, Y)` to rendered CSS/canvas coordinates under `object-fit: contain`."""
+    scale, offset_x, offset_y, _drawn_w, _drawn_h = compute_contain_viewport(
+        canvas_width, canvas_height, video_width, video_height
+    )
+    return (offset_x + float(video_x) * scale, offset_y + float(video_y) * scale)
+
+
+def compute_contain_viewport(
+    canvas_width: float,
+    canvas_height: float,
+    video_width: int,
+    video_height: int,
+) -> tuple[float, float, float, float, float]:
+    """Compute `(scale, offset_x, offset_y, drawn_w, drawn_h)` for `object-fit: contain` media (`[REQ-015-09]`)."""
+    cw = float(canvas_width)
+    ch = float(canvas_height)
+    vw = int(video_width)
+    vh = int(video_height)
+    if cw <= 0.0 or ch <= 0.0 or vw <= 0 or vh <= 0:
+        raise ValueError(
+            f"Canvas ({cw}x{ch}) and video ({vw}x{vh}) dimensions must be positive."
+        )
+    scale = min(cw / float(vw), ch / float(vh))
+    drawn_w = float(vw) * scale
+    drawn_h = float(vh) * scale
+    offset_x = (cw - drawn_w) * 0.5
+    offset_y = (ch - drawn_h) * 0.5
+    return scale, offset_x, offset_y, drawn_w, drawn_h
+
+
+def map_canvas_point_to_video_coords(
+    canvas_x: float,
+    canvas_y: float,
+    *,
+    canvas_width: float,
+    canvas_height: float,
+    video_width: int,
+    video_height: int,
+) -> tuple[int, int]:
+    """Map CSS/canvas pointer `(x, y)` to clamped intrinsic video pixel `(X, Y)` (`[REQ-015-09]`)."""
+    scale, offset_x, offset_y, _dw, _dh = compute_contain_viewport(
+        canvas_width, canvas_height, video_width, video_height
+    )
+    raw_vx = (float(canvas_x) - offset_x) / scale
+    raw_vy = (float(canvas_y) - offset_y) / scale
+    vx = max(0, min(int(video_width), int(round(raw_vx))))
+    vy = max(0, min(int(video_height), int(round(raw_vy))))
+    return vx, vy
+
+
+def map_video_coords_to_canvas_point(
+    video_x: float,
+    video_y: float,
+    *,
+    canvas_width: float,
+    canvas_height: float,
+    video_width: int,
+    video_height: int,
+) -> tuple[float, float]:
+    """Map intrinsic video pixel `(X, Y)` to `object-fit: contain` canvas coordinates."""
+    scale, offset_x, offset_y, _dw, _dh = compute_contain_viewport(
+        canvas_width, canvas_height, video_width, video_height
+    )
+    return (
+        offset_x + float(video_x) * scale,
+        offset_y + float(video_y) * scale,
+    )
+
+
+map_canvas_point_to_video_xy = map_canvas_point_to_video_coords
+map_video_point_to_canvas_coords = map_video_coords_to_canvas_point
+map_video_xy_to_canvas_point = map_video_coords_to_canvas_point
+
+
 @dataclass(frozen=True)
 class CrossingEvent:
     """Verified line-crossing event ready for `AnalyticsRepository.record_crossing_event`."""
@@ -182,6 +371,37 @@ class VirtualLineCounter:
         for cid in self._counts_by_class:
             self._counts_by_class[cid]["IN"] = 0
             self._counts_by_class[cid]["OUT"] = 0
+
+    def update_lines(self, lines: Sequence[CountingLineSpec]) -> None:
+        """Replace active line geometries while preserving run crossing counts (`[REQ-015-09]`)."""
+        if not lines:
+            raise ValueError("VirtualLineCounter requires at least one CountingLineSpec.")
+        new_lines: dict[int, CountingLineSpec] = {}
+        for idx, spec in enumerate(lines, start=1):
+            lid = spec.line_id if spec.line_id is not None else idx
+            if spec.in_direction not in {"positive", "negative"}:
+                raise ValueError(
+                    f"Line {spec.name!r} has invalid in_direction={spec.in_direction!r}"
+                )
+            anchor_mode = str(getattr(spec, "anchor_mode", "centroid")).strip().lower()
+            if anchor_mode not in VALID_ANCHOR_MODES:
+                anchor_mode = "centroid"
+            hysteresis_px = max(0.0, float(getattr(spec, "hysteresis_px", 0.0)))
+            confirm_frames = max(1, int(getattr(spec, "confirm_frames", 1)))
+            new_lines[lid] = CountingLineSpec(
+                line_id=lid,
+                name=spec.name,
+                frame_width=int(spec.frame_width),
+                frame_height=int(spec.frame_height),
+                coordinates=spec.coordinates,
+                in_direction=spec.in_direction,
+                anchor_mode=anchor_mode,
+                hysteresis_px=hysteresis_px,
+                confirm_frames=confirm_frames,
+            )
+        self._lines = new_lines
+        self._last_side.clear()
+        self._pending_cross.clear()
 
     def scaled_endpoints(
         self,
