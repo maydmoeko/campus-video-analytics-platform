@@ -158,8 +158,8 @@ class TestSpec008MonitorUXAndPerf:
         _login(v_client, "mon_viewer", "MonViewerPass!08")
 
         ov_html = v_client.get("/").get_data(as_text=True)
-        assert 'data-view-mode="overview"' in ov_html
-        assert "Campus Overview" in ov_html
+        assert 'data-view-mode="live"' in ov_html
+        assert "Live Monitor" in ov_html
         assert 'href="/events"' in ov_html or 'href="/monitor/events"' in ov_html
         assert "All Events" in ov_html
         assert "cva-bar-track" in ov_html
@@ -170,7 +170,7 @@ class TestSpec008MonitorUXAndPerf:
         for live_url in ("/monitor/live", "/live"):
             lv_html = v_client.get(live_url).get_data(as_text=True)
             assert 'data-view-mode="live"' in lv_html
-            assert "Live Gate" in lv_html
+            assert "Live Monitor" in lv_html
             assert 'id="toggleStreamPauseBtn"' in lv_html
             assert 'id="toggleFullscreenBtn"' in lv_html
             assert 'id="hudActiveTracks"' in lv_html

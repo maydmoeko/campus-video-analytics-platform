@@ -274,7 +274,7 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         assert 'data-bs-theme="light"' in ann_html
         assert 'class="cva-app-body"' in ann_html
         assert 'id="annotationPreviewCanvas"' in ann_html
-        assert 'data-readonly="true"' in ann_html
+        assert 'data-readonly="false"' in ann_html
         assert "CVAT" in ann_html
         assert "COCO" in ann_html
 
@@ -322,7 +322,7 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         assert len(draft_boxes) == 2
         assert {b["class_id"] for b in draft_boxes} == {0, 2}
 
-        # Step 3a: Interactive browser box-save route MUST return 410 Gone (ADR-0003 / [REQ-RCA-06])
+        # Step 3a: Interactive browser box-save route persists YOLO .txt & human review ([REQ-015-07])
         save_pos = admin_client.post(
             "/api/annotate/save",
             json={
@@ -336,7 +336,7 @@ class TestAdminLifecycleAndTwoRoleIsolation:
             },
             headers=headers,
         )
-        assert save_pos.status_code == 410
+        assert save_pos.status_code == 200
 
         # Step 3b: Import human-verified boxes (Frame 0) + hard-negative empty .txt (Frame 1) via CVAT YOLO ZIP
         second_img = extracted_imgs[1]
@@ -384,13 +384,14 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         assert len(lbl_pos.strip().splitlines()) == 2
         assert lbl_neg == ""
 
-        # Step 4: Finalize leakage-free splits & 6-point health profile
+        # Step 4: Finalize leakage-free splits & 6-point health profile (excludes unlabeled 3rd frame per [REQ-015-06])
         fin_resp = admin_client.post(
             "/api/annotate/finalize", json={}, headers=headers
         )
         assert fin_resp.status_code == 200
         fin_json = fin_resp.get_json()
-        assert fin_json["total_images"] == 3
+        assert fin_json["total_images"] == 2
+        assert fin_json["excluded_unlabeled_count"] == 1
         assert fin_json["session_split_overlaps"] == 0
         assert (ds_dir / "data.yaml").is_file()
         assert (ds_dir / "profile_report.json").is_file()

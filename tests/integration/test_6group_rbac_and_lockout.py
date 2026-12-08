@@ -316,18 +316,18 @@ class TestSixGroupSidebarAndRBAC:
         a_csrf = _login(a_client, "admin6", "SyntheticAdminPass!06")
         headers = {"X-CSRF-Token": a_csrf}
 
-        # 1. Interactive box-save route is retired (410 Gone) & studio page has read-only preview + CVAT workflow
+        # 1. Interactive box-save route ([REQ-015-07]) works alongside CVAT workflow in full profile
         ann_html = a_client.get("/annotate").get_data(as_text=True)
         assert "CVAT" in ann_html
-        assert 'data-readonly="true"' in ann_html
-        assert 'id="saveAnnotationBtn"' not in ann_html
+        assert 'data-readonly="false"' in ann_html
+        assert 'id="saveAnnotationBtn"' in ann_html
 
-        retire_resp = a_client.post(
+        missing_save_resp = a_client.post(
             "/api/annotate/save",
             json={"image_name": "frame.jpg", "boxes": []},
             headers=headers,
         )
-        assert retire_resp.status_code == 410
+        assert missing_save_resp.status_code == 400
 
         # 2. Register VideoSession + Clip via /api/data/sessions
         sess_resp = a_client.post(

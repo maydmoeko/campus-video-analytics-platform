@@ -344,14 +344,14 @@ class TestVaultUploadAndIconMinimalistUI:
         )
         uploaded_rel = up_resp.get_json()["repo_path"]
 
-        # Handoff to /annotate?clip=...
+        # Handoff to /annotate?clip=... (SPEC-015 [REQ-015-03]: Source Clip only, Upload/Webcam/Phone removed)
         ann_html = a_client.get(f"/annotate?clip={uploaded_rel}").get_data(as_text=True)
         assert uploaded_rel in ann_html
         assert "cva-icon-svg" in ann_html
-        assert 'data-source-mode="upload"' in ann_html
-        assert 'data-source-mode="webcam"' in ann_html
-        assert 'data-source-mode="phone"' in ann_html
-        assert 'data-source-mode="rtsp"' in ann_html
+        assert "Source Clip" in ann_html
+        assert 'data-source-mode="upload"' not in ann_html
+        assert 'data-source-mode="webcam"' not in ann_html
+        assert 'data-source-mode="phone"' not in ann_html
         assert "cva-page-subtitle" not in ann_html
 
         # Handoff to /?clip=...
