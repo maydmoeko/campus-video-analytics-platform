@@ -44,11 +44,13 @@ from video_analytics.common.config import (
 from video_analytics.common.paths import ProjectPaths
 from video_analytics.dataset.curation import (
     assign_leakage_free_splits,
+    extract_session_group,
     infer_condition_tag,
     profile_dataset,
     render_profile_markdown,
 )
 from video_analytics.dataset.cvat_bridge import import_cvat_yolo_zip
+from video_analytics.dataset.vault import format_vault_display_label
 from video_analytics.detection.yolo_detector import DetectorProtocol, YOLODetector
 
 VALID_ANNOTATION_CONDITIONS: tuple[str, ...] = (
@@ -205,6 +207,183 @@ class AnnotationStudioService:
                 f"Unsupported video extension {resolved.suffix!r}; expected {VALID_VIDEO_FILE_EXTS}."
             )
         return resolved, rel_posix
+
+    def probe_clip_info(self, video_rel_path: str) -> dict[str, Any]:
+        """Lightweight OpenCV header probe returning real clip FPS, resolution, and duration (`[REQ-015-04]`)."""
+        video_file, rel_posix = self._resolve_repo_video(video_rel_path)
+        cap = cv2.VideoCapture(str(video_file))
+        if not cap.isOpened():
+            cap.release()
+            raise ConfigValidationError(f"OpenCV could not open video clip: {rel_posix}")
+        try:
+            detected_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            fps = round(detected_fps if 0.0 < detected_fps <= 240.0 else 25.0, 2)
+            width = max(1, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280))
+            height = max(1, int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720))
+            frame_count = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+        finally:
+            cap.release()
+        duration_s = round(frame_count / fps, 2) if fps > 0 else 0.0
+        meta_frames = self.load_metadata().get("frames", {})
+        extracted_for_clip = sum(
+            1
+            for item in meta_frames.values()
+            if str(item.get("source_video") or "") == rel_posix
+        )
+        return {
+            "video_path": rel_posix,
+            "name": video_file.name,
+            "folder": Path(rel_posix).parent.as_posix(),
+            "fps": fps,
+            "native_fps": fps,
+            "width": width,
+            "height": height,
+            "frame_count": frame_count,
+            "duration_s": duration_s,
+            "extracted_frames": extracted_for_clip,
+            "extracted_frames_count": extracted_for_clip,
+        }
+
+    def extract_clips_batch(
+        self,
+        video_rel_paths: Sequence[str],
+        *,
+        native_fps: float | None = None,
+        sample_fps: float = 2.0,
+        camera_prefix: str = "gateA",
+        condition: str = "day",
+        jpeg_quality: int = 95,
+        max_extracted_per_clip: int = 250,
+    ) -> dict[str, Any]:
+        """Sample frames across one or more `Source Clip` paths (`[REQ-015-04]`)."""
+        cleaned = [str(p or "").strip() for p in video_rel_paths if str(p or "").strip()]
+        if not cleaned:
+            raise ConfigValidationError("Select at least one Source Clip to extract frames.")
+        deduped: list[str] = []
+        for p in cleaned:
+            if p not in deduped:
+                deduped.append(p)
+
+        clip_results: list[dict[str, Any]] = []
+        all_extracted: list[str] = []
+        for rel_p in deduped:
+            res = self.extract_clip_batch(
+                rel_p,
+                native_fps=native_fps,
+                sample_fps=sample_fps,
+                camera_prefix=camera_prefix,
+                condition=condition,
+                jpeg_quality=jpeg_quality,
+                max_extracted=max_extracted_per_clip,
+            )
+            clip_results.append(res)
+            all_extracted.extend(res["extracted_images"])
+
+        first = clip_results[0]
+        return {
+            "video_path": first["video_path"],
+            "video_paths": [r["video_path"] for r in clip_results],
+            "clip_count": len(clip_results),
+            "clips_processed": len(clip_results),
+            "native_fps": first["native_fps"],
+            "sample_fps": round(float(sample_fps), 2),
+            "stride": first["stride"],
+            "condition": first["condition"],
+            "extracted_count": len(all_extracted),
+            "extracted_images": all_extracted,
+            "clips": clip_results,
+            "clip_results": clip_results,
+        }
+
+    extract_multiple_clips = extract_clips_batch
+
+    def build_source_clip_catalog(
+        self,
+        clip_rel_paths: Sequence[str],
+        *,
+        db_clips_by_path: dict[str, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build grouped, human-readable `Source Clip` metadata with probed FPS & extracted frame counts (`[REQ-015-04]`)."""
+        meta_frames = self.load_metadata().get("frames", {})
+        extracted_counts: dict[str, int] = {}
+        for f_name, f_meta in meta_frames.items():
+            if not (self.images_dir / str(f_name)).is_file():
+                continue
+            src_v = str((f_meta or {}).get("source_video") or "").replace("\\", "/")
+            if src_v:
+                extracted_counts[src_v] = extracted_counts.get(src_v, 0) + 1
+
+        catalog: list[dict[str, Any]] = []
+        db_lookup = db_clips_by_path or {}
+        for raw_rel in clip_rel_paths:
+            rel_posix = str(raw_rel or "").strip().replace("\\", "/")
+            if not rel_posix:
+                continue
+            p = Path(rel_posix)
+            folder = p.parent.as_posix()
+            folder_badge = p.parent.name or folder
+            db_row = db_lookup.get(rel_posix)
+            fps: float | None = None
+            width: int | None = None
+            height: int | None = None
+            duration_s: float | None = None
+            frame_count: int | None = None
+            if db_row:
+                fps = float(db_row.get("fps") or 0.0) or None
+                width = int(db_row.get("width") or 0) or None
+                height = int(db_row.get("height") or 0) or None
+                duration_s = (
+                    float(db_row["duration_s"])
+                    if db_row.get("duration_s") is not None
+                    else None
+                )
+                frame_count = (
+                    int(db_row["frame_count"])
+                    if db_row.get("frame_count") is not None
+                    else None
+                )
+            else:
+                try:
+                    probed = self.probe_clip_info(rel_posix)
+                    fps = probed["native_fps"]
+                    width = probed["width"]
+                    height = probed["height"]
+                    duration_s = probed["duration_s"]
+                    frame_count = probed["frame_count"]
+                except Exception:
+                    pass
+
+            ext_cnt = extracted_counts.get(rel_posix, 0)
+            disp = format_vault_display_label(p.name, "video")
+            meta_parts: list[str] = []
+            if fps:
+                meta_parts.append(f"{fps:g} fps")
+            if duration_s is not None and duration_s > 0:
+                meta_parts.append(f"{duration_s:.1f}s")
+            if width and height:
+                meta_parts.append(f"{width}×{height}")
+            if ext_cnt > 0:
+                meta_parts.append(f"{ext_cnt} frames")
+            option_label = (
+                f"{disp} ({' · '.join(meta_parts)})" if meta_parts else disp
+            )
+            catalog.append(
+                {
+                    "repo_path": rel_posix,
+                    "name": p.name,
+                    "display_label": disp,
+                    "option_label": option_label,
+                    "folder": folder,
+                    "group_label": folder_badge,
+                    "fps": fps,
+                    "width": width,
+                    "height": height,
+                    "duration_s": duration_s,
+                    "frame_count": frame_count,
+                    "extracted_frames_count": ext_cnt,
+                }
+            )
+        return catalog
 
     def extract_clip_batch(
         self,
@@ -609,7 +788,7 @@ class AnnotationStudioService:
                     fname,
                     boxes=fboxes,
                     condition=str(raw_cond),
-                    is_hard_negative=False,
+                    is_hard_negative=(len(fboxes) == 0),
                     label_source="auto",
                     reviewed=False,
                 )
@@ -679,13 +858,16 @@ class AnnotationStudioService:
             encoding="utf-8",
         )
 
+        eff_hard_neg = bool(hard_neg or len(yolo_lines) == 0)
+        parsed_saved_boxes = self._parse_yolo_boxes("\n".join(yolo_lines))
+
         meta = self.load_metadata()
         frames_meta = meta.setdefault("frames", {})
         prev = frames_meta.get(img_path.name) or {}
         frames_meta[img_path.name] = {
             **prev,
             "condition": norm_cond,
-            "is_hard_negative": hard_neg,
+            "is_hard_negative": eff_hard_neg,
             "annotated": True,
             "label_source": norm_source,
             "reviewed": bool(reviewed),
@@ -698,10 +880,12 @@ class AnnotationStudioService:
             "status": "saved",
             "image_name": img_path.name,
             "condition": norm_cond,
-            "is_hard_negative": hard_neg,
+            "is_hard_negative": eff_hard_neg,
+            "has_label_file": True,
             "label_source": norm_source,
             "reviewed": bool(reviewed),
             "box_count": len(yolo_lines),
+            "boxes": parsed_saved_boxes,
         }
 
     def mark_frames_reviewed(
@@ -749,18 +933,48 @@ class AnnotationStudioService:
             "images": updated,
         }
 
-    def finalize_splits_and_profile(self) -> dict[str, Any]:
-        """Rebuild leakage-free `train/val/test` splits, `data.yaml`, and 6-point health report."""
+    def finalize_splits_and_profile(
+        self,
+        *,
+        exclude_unlabeled: bool = True,
+    ) -> dict[str, Any]:
+        """Rebuild leakage-free `train/val/test` splits, `data.yaml`, and 6-point health report (`[REQ-015-06]`)."""
         self._ensure_dirs()
-        rel_images: list[str] = []
+        discovered_rel: list[str] = []
+        labeled_rel: list[str] = []
+        unlabeled_names: list[str] = []
+
+        label_files = (
+            {e.name for e in os.scandir(self.labels_dir) if e.is_file()}
+            if self.labels_dir.is_dir()
+            else set()
+        )
         for entry in sorted(os.scandir(self.images_dir), key=lambda e: e.name):
             if not entry.is_file() or Path(entry.name).suffix.lower() not in _IMAGE_EXTS:
                 continue
             img_p = Path(os.path.abspath(entry.path))
-            if img_p.is_relative_to(self.repo_root):
-                rel_images.append(img_p.relative_to(self.repo_root).as_posix())
+            rel_posix = (
+                img_p.relative_to(self.repo_root).as_posix()
+                if img_p.is_relative_to(self.repo_root)
+                else img_p.resolve().relative_to(self.repo_root).as_posix()
+            )
+            discovered_rel.append(rel_posix)
+            if f"{Path(entry.name).stem}.txt" in label_files:
+                labeled_rel.append(rel_posix)
             else:
-                rel_images.append(img_p.resolve().relative_to(self.repo_root).as_posix())
+                unlabeled_names.append(entry.name)
+
+        if exclude_unlabeled:
+            if discovered_rel and not labeled_rel:
+                raise ConfigValidationError(
+                    "No labeled frames found to build splits. Run Auto-Label (COCO), "
+                    "Save frame annotations, or import YOLO .zip labels first."
+                )
+            rel_images = labeled_rel
+            excluded_unlabeled = len(unlabeled_names)
+        else:
+            rel_images = discovered_rel
+            excluded_unlabeled = 0
 
         splits = assign_leakage_free_splits(rel_images)
         for sp_name in ("train", "val", "test"):
@@ -803,6 +1017,26 @@ class AnnotationStudioService:
         )
         report["hard_negative_frames"] = hard_neg_count
 
+        clip_groups = sorted(
+            {
+                extract_session_group(p)
+                for p in rel_images
+                if extract_session_group(p) != "web"
+            }
+        )
+        clip_group_count = len(clip_groups)
+        split_warning: str | None = None
+        if 0 < clip_group_count < 3:
+            split_warning = (
+                f"Only {clip_group_count} distinct clip group(s) are labeled "
+                f"(train={report['splits']['train']}, val={report['splits']['val']}, test={report['splits']['test']}). "
+                "Sample and label frames from at least 3 distinct Source Clips so train, val, and test "
+                "splits are all populated without session leakage."
+            )
+        report["clip_group_count"] = clip_group_count
+        report["excluded_unlabeled_count"] = excluded_unlabeled
+        report["split_warning"] = split_warning
+
         (self.dataset_dir / "profile_report.json").write_text(
             json.dumps(report, indent=2),
             encoding="utf-8",
@@ -815,6 +1049,12 @@ class AnnotationStudioService:
         return {
             "status": "finalized",
             "total_images": report["total_images"],
+            "discovered_images": len(discovered_rel),
+            "excluded_unlabeled_count": excluded_unlabeled,
+            "unlabeled_images": unlabeled_names[:50],
+            "clip_group_count": clip_group_count,
+            "split_warning": split_warning,
+            "split_guidance": split_warning,
             "total_boxes": report["total_boxes"],
             "splits": report["splits"],
             "hard_negative_frames": hard_neg_count,

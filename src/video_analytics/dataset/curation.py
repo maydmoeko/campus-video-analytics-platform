@@ -415,6 +415,60 @@ def compute_dhash64(image_path: Path) -> int | None:
     return int.from_bytes(packed.tobytes(), byteorder="big", signed=False)
 
 
+def _load_gray_patch_thumb(image_path: Path) -> np.ndarray | None:
+    """Load a `128x72` (`W=128, H=72`) float32 grayscale thumbnail for local foreground traffic checks."""
+    if not image_path.is_file():
+        return None
+    gray = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
+    if gray is None or gray.size == 0:
+        return None
+    resized = cv2.resize(gray, (128, 72), interpolation=cv2.INTER_AREA)
+    return resized.astype(np.float32)
+
+
+def filter_stationary_cctv_distinct_traffic_pairs(
+    candidate_pairs: Sequence[dict[str, Any]],
+    *,
+    repo_root: Path,
+    time_block_map: Mapping[str, str] | None = None,
+    min_patch_mad: float = 7.5,
+    min_top16_diff: float = 24.0,
+) -> list[dict[str, Any]]:
+    """Filter global `9x8` `dHash` candidates so stationary-CCTV frames from distinct clips with local traffic pass (`[REQ-015-06]`)."""
+    if not candidate_pairs:
+        return []
+    root = Path(repo_root).resolve()
+    thumb_cache: dict[str, np.ndarray | None] = {}
+    confirmed: list[dict[str, Any]] = []
+
+    def _get_thumb(rel_p: str) -> np.ndarray | None:
+        if rel_p not in thumb_cache:
+            thumb_cache[rel_p] = _load_gray_patch_thumb((root / rel_p).resolve())
+        return thumb_cache[rel_p]
+
+    for pair in candidate_pairs:
+        img_a = str(pair.get("image_a") or "").replace("\\", "/")
+        img_b = str(pair.get("image_b") or "").replace("\\", "/")
+        grp_a = extract_session_group(img_a, time_block_map=time_block_map)
+        grp_b = extract_session_group(img_b, time_block_map=time_block_map)
+        if grp_a != grp_b:
+            ta = _get_thumb(img_a)
+            tb = _get_thumb(img_b)
+            if ta is not None and tb is not None:
+                raw_diff = np.abs(ta - tb)
+                zm_diff = np.abs((ta - float(ta.mean())) - (tb - float(tb.mean())))
+                eff_diff = np.minimum(raw_diff, zm_diff)
+                # 72x128 -> 12x16 grid of 6x8 pixel patches (192 local regions)
+                patches = eff_diff.reshape(12, 6, 16, 8)
+                max_patch_mad = float(patches.mean(axis=(1, 3)).max())
+                flat = eff_diff.ravel()
+                top16_diff = float(np.partition(flat, -16)[-16:].mean())
+                if max_patch_mad >= min_patch_mad or top16_diff >= min_top16_diff:
+                    continue
+        confirmed.append(pair)
+    return confirmed
+
+
 def find_cross_split_dhash_duplicates(
     hashes_by_split: dict[str, list[tuple[str, int]]],
     *,
@@ -504,6 +558,7 @@ def profile_dataset(
 
     total_images = 0
     total_boxes = 0
+    frames_meta = _load_frames_provenance(ds_root)
 
     existing_labels: set[str] = (
         {entry.name for entry in os.scandir(labels_dir) if entry.is_file()}
@@ -557,16 +612,26 @@ def profile_dataset(
                 grp = extract_session_group(rel_img)
                 if grp != "web":
                     group_splits_seen[grp].add(sp_name)
+                img_fname = Path(rel_img).name
+                meta_cond = str((frames_meta.get(img_fname) or {}).get("condition") or "").strip()
+                stem_cond = infer_condition_tag(stem)
+                resolved_cond = meta_cond or (
+                    stem_cond if stem_cond != "unspecified" else infer_condition_tag(grp)
+                )
                 sess_entry = session_stats.get(grp)
                 if sess_entry is None:
                     sess_entry = {
                         "session_key": grp,
-                        "condition": infer_condition_tag(grp),
+                        "_cond_tokens": [],
                         "splits": set(),
                         "images": 0,
                         "boxes": 0,
                     }
                     session_stats[grp] = sess_entry
+                if resolved_cond and resolved_cond != "unspecified":
+                    for tok in resolved_cond.split("+"):
+                        if tok and tok not in sess_entry["_cond_tokens"]:
+                            sess_entry["_cond_tokens"].append(tok)
                 sess_entry["splits"].add(sp_name)
                 sess_entry["images"] += 1
 
@@ -692,7 +757,10 @@ def profile_dataset(
         if len(sps) > 1
     ]
     cross_split_dups = (
-        find_cross_split_dhash_duplicates(hashes_by_split, max_hamming=max_hamming)
+        filter_stationary_cctv_distinct_traffic_pairs(
+            find_cross_split_dhash_duplicates(hashes_by_split, max_hamming=max_hamming),
+            repo_root=root,
+        )
         if compute_image_hashes
         else []
     )
@@ -700,7 +768,7 @@ def profile_dataset(
     per_session_list = [
         {
             "session_key": item["session_key"],
-            "condition": item["condition"],
+            "condition": "+".join(item["_cond_tokens"]) if item["_cond_tokens"] else "unspecified",
             "splits": sorted(item["splits"]),
             "images": item["images"],
             "boxes": item["boxes"],
@@ -949,6 +1017,12 @@ def validate_split_anti_leakage(
         if hashes_by_split
         else []
     )
+    if dup_pairs and repo_root is not None:
+        dup_pairs = filter_stationary_cctv_distinct_traffic_pairs(
+            dup_pairs,
+            repo_root=Path(repo_root).resolve(),
+            time_block_map=time_block_map,
+        )
     if dup_pairs:
         raise ValueError(
             f"Cross-split dHash near-duplicate leakage detected ({len(dup_pairs)} pairs <= {max_hamming} bits)"

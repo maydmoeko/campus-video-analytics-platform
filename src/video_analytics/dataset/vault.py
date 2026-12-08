@@ -672,6 +672,46 @@ class DataVaultService:
         }
 
 
+_VIDEO_HEADER_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_VIDEO_HEADER_LOCK = threading.Lock()
+
+
+def probe_video_header(video_path: Path) -> dict[str, Any]:
+    """Fast cached OpenCV header probe returning `(width, height, fps, frame_count, duration_s)` without full-file hashing."""
+    p = Path(video_path).resolve()
+    st = p.stat()
+    key = (str(p), int(st.st_mtime_ns), int(st.st_size))
+    with _VIDEO_HEADER_LOCK:
+        cached = _VIDEO_HEADER_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+
+    cap = cv2.VideoCapture(str(p))
+    try:
+        if not cap.isOpened():
+            raise ConfigValidationError(f"OpenCV could not open video clip: {p.name}")
+        width = max(1, int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280))
+        height = max(1, int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720))
+        raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        frame_count = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+    finally:
+        cap.release()
+
+    fps = round(raw_fps if 0.0 < raw_fps <= 240.0 else 25.0, 2)
+    meta = {
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "frame_count": frame_count,
+        "duration_s": round(frame_count / fps, 3) if fps > 0 else 0.0,
+    }
+    with _VIDEO_HEADER_LOCK:
+        if len(_VIDEO_HEADER_CACHE) > 512:
+            _VIDEO_HEADER_CACHE.clear()
+        _VIDEO_HEADER_CACHE[key] = meta
+    return dict(meta)
+
+
 def probe_video_clip(video_path: Path) -> dict[str, Any]:
     """Validate an on-disk video stream with OpenCV and compute SHA-256 + FPS metadata."""
     p = Path(video_path).resolve()
