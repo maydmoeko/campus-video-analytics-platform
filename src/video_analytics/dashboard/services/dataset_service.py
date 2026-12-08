@@ -7,22 +7,22 @@ import json
 from pathlib import Path
 from typing import Any
 
-from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES
-from video_analytics.common.logging import get_logger
+from video_analytics.common.config import ConfigValidationError
 from video_analytics.dashboard.services.context import ServiceContext
+from video_analytics.dashboard.services.dataset_explorer_service import (
+    DatasetExplorerMixin,
+)
 from video_analytics.dashboard.services.routing_service import ModelRoutingService
 from video_analytics.dataset.curation import (
-    MENUS_REFERENCE,
-    THREE_CAUTIONS,
+    extract_session_group,
     freeze_dataset_version,
 )
-from video_analytics.storage.models import DatasetSplit
+from video_analytics.dataset.explorer import build_dataset_studio_context
+from video_analytics.storage.models import DatasetSplit, VideoSession, utcnow
 from video_analytics.storage.repositories import AnalyticsRepository
 
-logger = get_logger("dashboard.services.dataset")
 
-
-class DatasetStudioService:
+class DatasetStudioService(DatasetExplorerMixin):
     """Typed service for Data Vault, dataset versions, SQL `GROUP BY` splits, and lock-free freezing."""
 
     def __init__(self, ctx: ServiceContext, routing: ModelRoutingService) -> None:
@@ -31,168 +31,7 @@ class DatasetStudioService:
 
     def load_dataset_studio_context(self) -> dict[str, Any]:
         """Return cached 6-Point Dataset Health Profile + 8-Menu & Three Cautions metadata."""
-        paths = self.ctx.paths
-        ds_dir = paths.active_dataset_dir
-        report_path = ds_dir / "profile_report.json"
-        has_cached_report = False
-        profile: dict[str, Any] | None = None
-
-        if report_path.is_file():
-            try:
-                profile = json.loads(report_path.read_text(encoding="utf-8"))
-                has_cached_report = True
-            except Exception as exc:
-                logger.warning("Failed to parse cached profile_report.json: %s", exc)
-
-        if profile is None:
-            splits_counts: dict[str, int] = {"train": 0, "val": 0, "test": 0}
-            for sp_name in ("train", "val", "test"):
-                sp_file = paths.split_path(sp_name)
-                if sp_file.is_file():
-                    splits_counts[sp_name] = sum(
-                        1
-                        for ln in sp_file.read_text(encoding="utf-8").splitlines()
-                        if ln.strip()
-                    )
-            zero_classes = {cname: 0 for cname in EXPECTED_CAMPUS_CLASSES.values()}
-            profile = {
-                "generated_at_utc": None,
-                "total_images": sum(splits_counts.values()),
-                "total_boxes": 0,
-                "splits": splits_counts,
-                "class_distribution": {
-                    "counts": dict(zero_classes),
-                    "shares_pct": {cname: 0.0 for cname in EXPECTED_CAMPUS_CLASSES.values()},
-                    "by_split": {sp: dict(zero_classes) for sp in ("train", "val", "test")},
-                    "max_count": 0,
-                    "min_count": 0,
-                    "imbalance_ratio": 0.0,
-                    "rare_classes": ["bicycle", "motorcycle"],
-                },
-                "empty_label_images": {
-                    "total": 0,
-                    "pct": 0.0,
-                    "by_split": {"train": 0, "val": 0, "test": 0},
-                },
-                "box_size_distribution": {
-                    "small": 0,
-                    "medium": 0,
-                    "large": 0,
-                    "by_class": {
-                        cname: {"small": 0, "medium": 0, "large": 0}
-                        for cname in EXPECTED_CAMPUS_CLASSES.values()
-                    },
-                },
-                "per_session_counts": [],
-                "near_duplicates": {
-                    "max_hamming": 4,
-                    "session_split_overlaps": [],
-                    "cross_split_pairs": [],
-                },
-                "annotation_issues": {
-                    "total": 0,
-                    "counts_by_type": {},
-                    "items": [],
-                },
-            }
-
-        version_registry: list[dict[str, str]] = []
-        readme_path = paths.data_dir / "README.md"
-        if readme_path.is_file():
-            in_reg = False
-            for ln in readme_path.read_text(encoding="utf-8").splitlines():
-                stripped = ln.strip()
-                if stripped.startswith("## Frozen Dataset Version Registry"):
-                    in_reg = True
-                    continue
-                if in_reg:
-                    if stripped.startswith("## "):
-                        break
-                    if (
-                        stripped.startswith("|")
-                        and "Project Name" not in stripped
-                        and ":---" not in stripped
-                    ):
-                        cells = [c.strip().strip("`") for c in stripped.strip("|").split("|")]
-                        if len(cells) >= 6:
-                            version_registry.append(
-                                {
-                                    "project_name": cells[0],
-                                    "version": cells[1],
-                                    "preprocess": cells[2],
-                                    "images": cells[3],
-                                    "boxes": cells[4],
-                                    "exported_utc": cells[5],
-                                }
-                            )
-
-        weather_summary: dict[str, int] = {
-            "train_real": 0,
-            "train_syn_night": 0,
-            "train_syn_fog": 0,
-            "train_syn_rain": 0,
-            "train_syn_total": 0,
-            "val_total": 0,
-            "test_total": 0,
-            "val_test_synthetic": 0,
-        }
-        for sp_name in ("train", "val", "test"):
-            sp_file = paths.split_path(sp_name)
-            if not sp_file.is_file():
-                continue
-            for raw_ln in sp_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-                ln = raw_ln.strip().lower()
-                if not ln:
-                    continue
-                is_syn = "_syn_night" in ln or "_syn_fog" in ln or "_syn_rain" in ln
-                if sp_name == "train":
-                    if "_syn_night" in ln:
-                        weather_summary["train_syn_night"] += 1
-                        weather_summary["train_syn_total"] += 1
-                    elif "_syn_fog" in ln:
-                        weather_summary["train_syn_fog"] += 1
-                        weather_summary["train_syn_total"] += 1
-                    elif "_syn_rain" in ln:
-                        weather_summary["train_syn_rain"] += 1
-                        weather_summary["train_syn_total"] += 1
-                    else:
-                        weather_summary["train_real"] += 1
-                elif sp_name == "val":
-                    weather_summary["val_total"] += 1
-                    if is_syn:
-                        weather_summary["val_test_synthetic"] += 1
-                else:
-                    weather_summary["test_total"] += 1
-                    if is_syn:
-                        weather_summary["val_test_synthetic"] += 1
-
-        freeze_info: dict[str, Any] | None = None
-        frz_path = ds_dir / "freeze_manifest.json"
-        if frz_path.is_file():
-            try:
-                raw_frz = json.loads(frz_path.read_text(encoding="utf-8"))
-                freeze_info = {
-                    "manifest_sha256": raw_frz.get("manifest_sha256"),
-                    "manifest_hash_version": raw_frz.get("manifest_hash_version", 1),
-                    "quality_tier": raw_frz.get("quality_tier"),
-                    "thesis_eval_ready": raw_frz.get("thesis_eval_ready"),
-                    "provenance": raw_frz.get("provenance"),
-                    "snapshot_dir": raw_frz.get("snapshot_dir"),
-                }
-            except (OSError, ValueError, TypeError):
-                freeze_info = None
-
-        return {
-            "dataset_path": paths.active_dataset_rel,
-            "has_cached_report": has_cached_report,
-            "splits": profile.get("splits", {"train": 0, "val": 0, "test": 0}),
-            "profile": profile,
-            "weather_summary": weather_summary,
-            "freeze_info": freeze_info,
-            "menus_reference": list(MENUS_REFERENCE),
-            "three_cautions": list(THREE_CAUTIONS),
-            "version_registry": version_registry,
-        }
+        return build_dataset_studio_context(self.ctx.paths)
 
     def list_vault_assets(
         self,
@@ -277,13 +116,168 @@ class DatasetStudioService:
                 ),
                 notes=str(payload.get("notes") or "") or None,
             )
-            return {
+            created = {
                 "dataset_id": int(ds.dataset_id),
                 "name": ds.name,
                 "version": ds.version,
                 "status": ds.status,
                 "data_yaml_path": ds.data_yaml_path,
             }
+        self.sync_splits_to_draft_datasets(
+            dataset_id=created["dataset_id"], only_if_nonempty=True
+        )
+        return created
+
+    def sync_splits_to_draft_datasets(
+        self,
+        *,
+        dataset_id: int | None = None,
+        only_if_nonempty: bool = False,
+    ) -> dict[str, int]:
+        """Synchronize `splits/{train,val,test}.txt` onto mutable `draft` Dataset rows (`[REQ-015-06]`)."""
+        paths = self.ctx.paths
+        active_ds_dir = paths.active_dataset_dir.resolve()
+        lbl_dir = paths.dataset_labels_dir
+        lbl_rel_base = paths.dataset_labels_rel
+        img_rel_base = paths.dataset_images_rel
+
+        meta_frames: dict[str, dict[str, Any]] = {}
+        meta_path = active_ds_dir / "annotations_meta.json"
+        if meta_path.is_file():
+            try:
+                raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(raw_meta, dict) and isinstance(raw_meta.get("frames"), dict):
+                    meta_frames = raw_meta["frames"]
+            except Exception:
+                meta_frames = {}
+
+        split_rows: list[tuple[str, str, str, str | None, str | None, str, str]] = []
+        counts = {"train": 0, "val": 0, "test": 0}
+        for sp_name in ("train", "val", "test"):
+            sp_file = paths.split_path(sp_name)
+            if not sp_file.is_file():
+                continue
+            seen_sp: set[str] = set()
+            for raw_ln in sp_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                clean_ln = raw_ln.strip().replace("\\", "/").lstrip("/")
+                if not clean_ln:
+                    continue
+                img_name = Path(clean_ln).name
+                rel_img = (
+                    clean_ln
+                    if clean_ln.startswith((f"{paths.data_rel}/", "data/"))
+                    else f"{img_rel_base}/{img_name}"
+                )
+                if rel_img in seen_sp:
+                    continue
+                seen_sp.add(rel_img)
+                counts[sp_name] += 1
+                stem = Path(img_name).stem
+                lbl_abs = lbl_dir / f"{stem}.txt"
+                rel_lbl = f"{lbl_rel_base}/{stem}.txt"
+                lbl_sha = (
+                    hashlib.sha256(lbl_abs.read_bytes()).hexdigest()
+                    if lbl_abs.is_file()
+                    else None
+                )
+                fmeta = meta_frames.get(img_name) or {}
+                cond_tag = str(fmeta.get("condition") or "").strip() or None
+                src_video = str(fmeta.get("source_video") or "").strip().replace("\\", "/").lstrip("/")
+                sess_key = extract_session_group(stem) or "campus6_session"
+                split_rows.append(
+                    (sp_name, rel_img, rel_lbl, cond_tag, lbl_sha, sess_key, src_video)
+                )
+
+        if only_if_nonempty and not split_rows:
+            return counts
+
+        default_src_dir = paths.primary_raw_videos_rel.lstrip("/") or "data/raw/video_records"
+        if default_src_dir.startswith("/") or ":" in default_src_dir:
+            default_src_dir = "data/raw/video_records"
+
+        with self.ctx.db_scope() as session:
+            repo = AnalyticsRepository(session)
+            candidates = (
+                [repo.get_active_dataset(int(dataset_id))]
+                if dataset_id is not None
+                else list(repo.list_active_datasets())
+            )
+            matching_drafts = []
+            for ds in candidates:
+                if ds is None or ds.status != "draft":
+                    continue
+                try:
+                    ds_dir = (self.ctx.repo_root / ds.data_yaml_path).resolve().parent
+                except Exception:
+                    continue
+                if ds_dir == active_ds_dir:
+                    matching_drafts.append(ds)
+
+            if not matching_drafts:
+                return counts
+
+            active_sessions = list(repo.list_active_video_sessions())
+            sess_by_code: dict[str, VideoSession] = {
+                vs.session_code: vs for vs in active_sessions
+            }
+            clip_lookup: dict[str, tuple[int, int]] = {}
+            if active_sessions:
+                for cl in repo.list_clips_by_session_ids([int(v.session_id) for v in active_sessions]):
+                    clip_lookup[str(cl.file_path).replace("\\", "/")] = (
+                        int(cl.session_id),
+                        int(cl.clip_id),
+                    )
+
+            default_cam = repo.get_first_active_camera()
+            cam_id = int(default_cam.camera_id) if default_cam is not None else None
+            resolved_ids: list[tuple[int, int | None]] = []
+
+            for sp_n, _ri, _rl, cond_t, _sha, sess_key, src_vid in split_rows:
+                if sess_key == "web" and sp_n == "train":
+                    resolved_ids.append((None, None))
+                    continue
+                if src_vid and src_vid in clip_lookup:
+                    resolved_ids.append(clip_lookup[src_vid])
+                    continue
+                vs_obj = sess_by_code.get(sess_key)
+                if vs_obj is None:
+                    src_dir = default_src_dir
+                    if src_vid and "/" in src_vid and not src_vid.startswith("/") and ":" not in src_vid:
+                        cand_dir = Path(src_vid).parent.as_posix()
+                        if cand_dir and cand_dir != ".":
+                            src_dir = cand_dir
+                    vs_obj = VideoSession(
+                        camera_id=cam_id,
+                        session_code=sess_key,
+                        source_dir=src_dir,
+                        start_time=utcnow(),
+                        condition_tag=cond_t,
+                    )
+                    session.add(vs_obj)
+                    session.flush()
+                    sess_by_code[sess_key] = vs_obj
+                resolved_ids.append((int(vs_obj.session_id), None))
+
+            for ds in matching_drafts:
+                entities = [
+                    DatasetSplit(
+                        dataset_id=int(ds.dataset_id),
+                        session_id=sid,
+                        clip_id=cid,
+                        annotation_task_id=None,
+                        split_type=sp_name,
+                        image_path=rel_img,
+                        label_path=rel_lbl,
+                        condition_tag=cond_tag,
+                        label_sha256=lbl_sha,
+                    )
+                    for (sp_name, rel_img, rel_lbl, cond_tag, lbl_sha, _sk, _sv), (sid, cid) in zip(
+                        split_rows, resolved_ids
+                    )
+                ]
+                repo.replace_dataset_splits(int(ds.dataset_id), entities)
+
+        return counts
 
     def assign_dataset_splits(
         self, dataset_id: int, payload: dict[str, Any]
@@ -293,7 +287,6 @@ class DatasetStudioService:
         if not isinstance(assignments, list) or not assignments:
             raise ValueError("'assignments' must be a non-empty list of session splits.")
 
-        # Step 1: Read-only DB validation
         with self.ctx.db_scope() as session:
             repo = AnalyticsRepository(session)
             ds = repo.get_active_dataset(int(dataset_id))
@@ -343,7 +336,6 @@ class DatasetStudioService:
                 else {}
             )
 
-        # Step 2: Disk scan & SHA-256 label hashing OUTSIDE open DB write lock
         paths = self.ctx.paths
         ds_dir = (self.ctx.repo_root / data_yaml_path).resolve().parent
         repo_resolved = self.ctx.repo_root.resolve()
@@ -353,12 +345,8 @@ class DatasetStudioService:
         splits_dir = paths.dataset_splits_dir if is_active_ds else (ds_dir / "splits")
         splits_dir.mkdir(parents=True, exist_ok=True)
         ds_rel_base = ds_dir.relative_to(repo_resolved).as_posix()
-        lbl_rel_base = (
-            paths.dataset_labels_rel if is_active_ds else f"{ds_rel_base}/labels"
-        )
-        img_rel_base = (
-            paths.dataset_images_rel if is_active_ds else f"{ds_rel_base}/images"
-        )
+        lbl_rel_base = paths.dataset_labels_rel if is_active_ds else f"{ds_rel_base}/labels"
+        img_rel_base = paths.dataset_images_rel if is_active_ds else f"{ds_rel_base}/images"
         all_disk_imgs = (
             sorted(
                 p.resolve().relative_to(repo_resolved).as_posix()
@@ -392,20 +380,14 @@ class DatasetStudioService:
                 return
             seen_img_paths.add(rel_img)
             split_paths[sp_n].append(rel_img)
-            pending_rows.append(
-                (sp_n, sid_val, clip_id_val, task_id_val, cond_tag_val, rel_img)
-            )
+            pending_rows.append((sp_n, sid_val, clip_id_val, task_id_val, cond_tag_val, rel_img))
 
         sess_meta: dict[int, tuple[str, int | None, int | None, str | None]] = {}
         for item in assignments:
             sid = int(item["session_id"]) if item.get("session_id") is not None else None
             split_name = str(item.get("split") or item.get("split_type") or "").strip().lower()
             clip_id = int(item["clip_id"]) if item.get("clip_id") is not None else None
-            task_id = (
-                int(item["annotation_task_id"])
-                if item.get("annotation_task_id") is not None
-                else None
-            )
+            task_id = int(item["annotation_task_id"]) if item.get("annotation_task_id") is not None else None
             cond_tag = str(item["condition_tag"]).strip() if item.get("condition_tag") else None
             if sid is not None:
                 if cond_tag is None:
@@ -416,12 +398,7 @@ class DatasetStudioService:
             if isinstance(explicit_imgs, list) and explicit_imgs:
                 for p_rel in explicit_imgs:
                     _queue_split_image(
-                        split_name,
-                        _normalize_item_img(str(p_rel)),
-                        sid,
-                        clip_id,
-                        task_id,
-                        cond_tag,
+                        split_name, _normalize_item_img(str(p_rel)), sid, clip_id, task_id, cond_tag
                     )
             summary[split_name] += max(0, int(item.get("image_count", 0)))
 
@@ -453,11 +430,7 @@ class DatasetStudioService:
             stem = Path(rel_img).stem
             lbl_abs = lbl_dir / f"{stem}.txt"
             rel_lbl = f"{lbl_rel_base}/{stem}.txt"
-            lbl_sha = (
-                hashlib.sha256(lbl_abs.read_bytes()).hexdigest()
-                if lbl_abs.is_file()
-                else None
-            )
+            lbl_sha = hashlib.sha256(lbl_abs.read_bytes()).hexdigest() if lbl_abs.is_file() else None
             staged_entities.append(
                 DatasetSplit(
                     dataset_id=int(dataset_id),
@@ -477,15 +450,10 @@ class DatasetStudioService:
                 summary[sp_name] = max(summary[sp_name], len(entries))
             sp_file = paths.split_path(sp_name) if is_active_ds else (splits_dir / f"{sp_name}.txt")
             sp_file.parent.mkdir(parents=True, exist_ok=True)
-            sp_file.write_text(
-                "\n".join(entries) + ("\n" if entries else ""), encoding="utf-8"
-            )
+            sp_file.write_text("\n".join(entries) + ("\n" if entries else ""), encoding="utf-8")
 
-        # Step 3: Minimal bulk write transaction
         with self.ctx.db_scope() as session:
-            AnalyticsRepository(session).replace_dataset_splits(
-                int(dataset_id), staged_entities
-            )
+            AnalyticsRepository(session).replace_dataset_splits(int(dataset_id), staged_entities)
 
         return {"dataset_id": int(dataset_id), "split_counts": summary}
 
@@ -515,7 +483,6 @@ class DatasetStudioService:
                     if vs and vs.time_block:
                         time_block_map[Path(clip.file_path).stem] = vs.time_block
 
-        # CPU/Disk-intensive perceptual dHash & SHA-256 check runs with ZERO DB lock held
         manifest = freeze_dataset_version(
             ds_dir,
             repo_root=self.ctx.repo_root,

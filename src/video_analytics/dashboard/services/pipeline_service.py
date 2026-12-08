@@ -1,4 +1,4 @@
-"""Live pipeline stream worker, MJPEG generator, stats, and counting-line service."""
+"""Live pipeline stream worker, MJPEG generator, stats, and settings service."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from typing import Any
 
 import cv2
 import numpy as np
-from sqlalchemy.orm import Session
 
 from video_analytics.capture.timestamps import parse_recorded_timestamp
 from video_analytics.capture.video_source import (
@@ -18,19 +17,22 @@ from video_analytics.capture.video_source import (
     OpenCVVideoSource,
     parse_capture_target,
 )
-from video_analytics.common.config import ConfigValidationError, CountingLineSpec
+from video_analytics.common.config import ConfigValidationError
 from video_analytics.common.hardware import detect_host_hardware
 from video_analytics.common.logging import get_logger
-from video_analytics.counting.virtual_line import VirtualLineCounter
+from video_analytics.dashboard.errors import sanitize_error_message
 from video_analytics.dashboard.services.context import ServiceContext
+from video_analytics.dashboard.services.pipeline_lines_sources import (
+    PipelineLinesAndSourcesMixin,
+    redact_stream_uri,
+)
 from video_analytics.dashboard.services.training_service import TrainingService
-from video_analytics.pipeline.orchestrator import counting_line_row_to_spec
 from video_analytics.storage.repositories import AnalyticsRepository
 
 logger = get_logger("dashboard.services.pipeline")
 
 
-class PipelineControlService:
+class PipelineControlService(PipelineLinesAndSourcesMixin):
     """Typed service managing live capture, MJPEG feed, stats, and gate counting lines."""
 
     def __init__(self, ctx: ServiceContext, training: TrainingService) -> None:
@@ -71,8 +73,8 @@ class PipelineControlService:
         )
         cv2.putText(
             canvas,
-            "Start a recorded clip, webcam, or RTSP feed from the Operator panel",
-            (315, 392),
+            "Select a recorded clip or RTSP camera stream above to start monitoring",
+            (285, 392),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.62,
             (175, 185, 200),
@@ -137,29 +139,45 @@ class PipelineControlService:
                 repo.get_hourly_counts(camera_id=target_cam) if include_hourly else []
             )
             recent_db = (
-                repo.list_recent_events(limit=15, camera_id=target_cam)
+                repo.list_recent_events(limit=60, camera_id=target_cam)
                 if include_recent
                 else []
             )
 
-        total_in = sum(v["IN"] for v in db_counts.values())
-        total_out = sum(v["OUT"] for v in db_counts.values())
-        active_inside = max(0, total_in - total_out)
+        db_total_in = sum(v["IN"] for v in db_counts.values())
+        db_total_out = sum(v["OUT"] for v in db_counts.values())
+        db_active_inside = max(0, db_total_in - db_total_out)
+
+        use_live_run = snap.status == "running" and snap.run_id is not None
+        eff_in = snap.total_in if use_live_run else db_total_in
+        eff_out = snap.total_out if use_live_run else db_total_out
+        eff_inside = snap.active_inside if use_live_run else db_active_inside
+        eff_by_class = snap.counts_by_class if use_live_run else db_counts
 
         return {
             "run_id": snap.run_id,
             "camera_id": target_cam,
             "camera_name": snap.camera_name,
             "status": snap.status,
-            "source_uri": snap.source_uri,
+            "source_uri": redact_stream_uri(snap.source_uri),
+            "last_error": snap.last_error,
             "frame_index": snap.frame_index,
             "fps": round(snap.fps, 2),
             "inference_ms": round(snap.inference_ms, 2),
             "active_tracks_count": snap.active_tracks_count,
-            "total_in": total_in,
-            "total_out": total_out,
-            "active_inside": active_inside,
-            "counts_by_class": db_counts,
+            "active_tracks": list(snap.active_tracks),
+            "total_in": eff_in,
+            "total_out": eff_out,
+            "active_inside": eff_inside,
+            "counts_by_class": eff_by_class,
+            "run_total_in": snap.total_in,
+            "run_total_out": snap.total_out,
+            "run_active_inside": snap.active_inside,
+            "run_counts_by_class": snap.counts_by_class,
+            "camera_total_in": db_total_in,
+            "camera_total_out": db_total_out,
+            "camera_active_inside": db_active_inside,
+            "camera_counts_by_class": db_counts,
             "hourly_counts": [
                 {
                     "hour_utc": item["hour_utc"].isoformat(),
@@ -176,6 +194,7 @@ class PipelineControlService:
                     "line_name": ev["line_name"],
                     "class_name": ev["class_name"],
                     "direction": ev["direction"],
+                    "pipeline_run_id": ev.get("pipeline_run_id"),
                     "tracker_track_id": ev["tracker_track_id"],
                     "confidence_score": ev["confidence_score"],
                 }
@@ -190,16 +209,37 @@ class PipelineControlService:
         *,
         video_source: str,
         max_frames: int | None = None,
+        camera_id: int | None = None,
     ) -> dict[str, Any]:
-        """Launch background `OpenCVVideoSource -> PipelineOrchestrator` thread."""
+        """Launch background `OpenCVVideoSource -> PipelineOrchestrator` thread (`Clip` and `RTSP` only)."""
+        raw_clean = str(video_source or "").strip()
+        low_clean = raw_clean.lower()
+        if (
+            raw_clean.isdigit()
+            or low_clean.startswith("webcam:")
+            or low_clean.startswith(("http://", "https://"))
+        ):
+            raise ConfigValidationError(
+                "Live Monitor supports recorded Clip and RTSP camera sources only "
+                "(Webcam and Phone stream modes are disabled)."
+            )
+
         target = parse_capture_target(
-            video_source,
+            raw_clean,
             repo_root=self.ctx.repo_root,
             allow_loopback_http=self.ctx.allow_loopback_http,
         )
+        if target.kind not in {"file", "rtsp"}:
+            raise ConfigValidationError(
+                f"Unsupported Live Monitor source kind {target.kind!r}; expected 'file' or 'rtsp'."
+            )
 
         self.stop_video_stream()
+        self.apply_source_counting_lines(
+            source_uri=target.source_uri, camera_id=camera_id
+        )
         rec_utc = parse_recorded_timestamp(target.source_uri)
+        safe_uri = redact_stream_uri(target.source_uri)
 
         def _worker() -> None:
             try:
@@ -232,14 +272,16 @@ class PipelineControlService:
                         },
                     )
             except Exception as exc:
-                logger.error("Background video stream failed: %s", exc)
+                clean_err = sanitize_error_message(str(exc))
+                logger.error("Background video stream failed: %s", clean_err)
+                self.ctx.orchestrator.record_failure(clean_err, source_uri=safe_uri)
 
         t = threading.Thread(target=_worker, name="cva-stream-worker", daemon=True)
         self._stream_thread = t
         t.start()
         return {
             "status": "started",
-            "source_uri": target.source_uri,
+            "source_uri": safe_uri,
             "source_kind": target.kind,
         }
 
@@ -250,69 +292,6 @@ class PipelineControlService:
         if t is not None and t.is_alive():
             t.join(timeout=2.0)
         return {"status": "stopped"}
-
-    def _apply_counting_line_updates(
-        self,
-        session: Session,
-        *,
-        line_coords: Any = None,
-        in_dir: Any = None,
-    ) -> list[CountingLineSpec]:
-        if line_coords is None and in_dir is None:
-            return []
-        repo = AnalyticsRepository(session)
-        lines = repo.list_active_counting_lines(self.ctx.orchestrator.camera_id)
-        if not lines:
-            return []
-        primary = lines[0]
-        if line_coords is not None:
-            if not isinstance(line_coords, list) or len(line_coords) != 2:
-                raise ConfigValidationError(
-                    "line_coordinates must contain exactly 2 points."
-                )
-            primary.coordinates = [
-                {"x": int(line_coords[0]["x"]), "y": int(line_coords[0]["y"])},
-                {"x": int(line_coords[1]["x"]), "y": int(line_coords[1]["y"])},
-            ]
-        if in_dir is not None:
-            if in_dir not in {"positive", "negative"}:
-                raise ConfigValidationError(
-                    "in_direction must be 'positive' or 'negative'."
-                )
-            primary.in_direction = str(in_dir)
-        session.flush()
-        return [counting_line_row_to_spec(r) for r in lines]
-
-    def update_counting_lines(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Operator/Admin endpoint updating active virtual gate line coords and IN direction."""
-        line_coords = payload.get("line_coordinates")
-        in_dir = payload.get("in_direction")
-        if (
-            line_coords is None
-            and in_dir is None
-            and isinstance(payload.get("lines"), list)
-            and payload["lines"]
-        ):
-            first_line = payload["lines"][0]
-            if isinstance(first_line, dict):
-                line_coords = first_line.get("coordinates") or first_line.get(
-                    "line_coordinates"
-                )
-                in_dir = first_line.get("in_direction")
-        if line_coords is None and in_dir is None:
-            raise ConfigValidationError("Provide line_coordinates or in_direction.")
-        with self.ctx.db_scope() as session:
-            updated_specs = self._apply_counting_line_updates(
-                session, line_coords=line_coords, in_dir=in_dir
-            )
-        if updated_specs:
-            self.ctx.orchestrator.counter = VirtualLineCounter(
-                updated_specs,
-                min_track_frames=getattr(
-                    self.ctx.orchestrator.counter, "min_track_frames", 2
-                ),
-            )
-        return {"status": "updated", "lines": len(updated_specs)}
 
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Validate and persist detector thresholds (`FP32` `half=False`) and optional line coords."""
@@ -343,7 +322,6 @@ class PipelineControlService:
                     "half": False,
                 },
             )
-
             updated_specs = self._apply_counting_line_updates(
                 session, line_coords=line_coords, in_dir=in_dir
             )
@@ -357,12 +335,7 @@ class PipelineControlService:
                 half=False,
             )
         if updated_specs:
-            self.ctx.orchestrator.counter = VirtualLineCounter(
-                updated_specs,
-                min_track_frames=getattr(
-                    self.ctx.orchestrator.counter, "min_track_frames", 2
-                ),
-            )
+            self.ctx.orchestrator.update_counting_lines(updated_specs)
 
         return {
             "status": "updated",
@@ -393,7 +366,7 @@ class PipelineControlService:
                     "run_id": int(r.run_id),
                     "camera_id": int(r.camera_id),
                     "camera_name": cam_name or f"cam#{r.camera_id}",
-                    "source_uri": r.source_uri,
+                    "source_uri": redact_stream_uri(r.source_uri or ""),
                     "status": r.status,
                     "frames_processed": frames_processed,
                     "avg_fps": avg_fps,

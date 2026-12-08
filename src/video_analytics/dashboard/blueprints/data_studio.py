@@ -63,20 +63,48 @@ def vault_view() -> str:
 @data_studio_bp.get("/data/annotation")
 @roles_required("Admin")
 def annotate_studio_view() -> str:
-    """Admin-only CVAT Task Manager, Pre-Label Bridge & Read-Only QA Frame Preview."""
+    """Admin-only Frames & Auto-Label Studio (`Source Clip` extraction, COCO auto-label, interactive box save & splits)."""
     container = get_container()
     selected_clip = (request.args.get("clip") or "").strip()
+    available_clips = container.sessions.list_available_clips()
+    sessions = container.sessions.list_video_sessions_and_clips()
+    db_clips_by_path = {
+        str(c.get("file_path") or "").replace("\\", "/"): c
+        for s in sessions
+        for c in s.get("clips", [])
+        if c.get("file_path")
+    }
+    clip_catalog = container.annotator.build_source_clip_catalog(
+        available_clips,
+        db_clips_by_path=db_clips_by_path,
+    )
+    routing_ctx = container.routing.get_model_routing_context()
+    weights_dir = container.ctx.paths.weights_dir
+    cached_scales = [
+        sc
+        for sc in ("yolov8s", "yolov8m", "yolov8n")
+        if (weights_dir / f"{sc}.pt").is_file()
+    ]
+    cfg_scale = str(routing_ctx.get("pre_annotation_model") or "yolov8s")
+    preferred_auto_scale = (
+        cfg_scale
+        if cfg_scale in cached_scales
+        else (cached_scales[0] if cached_scales else cfg_scale)
+    )
     return render_template(
         "data_studio/annotate.html",
         active_nav="annotate",
-        available_clips=container.sessions.list_available_clips(),
+        available_clips=available_clips,
+        clip_catalog=clip_catalog,
         selected_clip=selected_clip,
         frames=container.annotator.list_frames(),
         tasks=container.cvat.list_annotation_tasks(),
-        sessions=container.sessions.list_video_sessions_and_clips(),
+        sessions=sessions,
         datasets=container.datasets.list_datasets(),
         cvat_cfg=container.lifecycle_config.annotation_cvat,
-        routing_ctx=container.routing.get_model_routing_context(),
+        routing_ctx=routing_ctx,
+        cached_scales=cached_scales,
+        preferred_auto_scale=preferred_auto_scale,
         conditions=VALID_ANNOTATION_CONDITIONS,
         campus_classes=EXPECTED_CAMPUS_CLASSES,
     )
@@ -132,16 +160,31 @@ def api_annotate_get_image(image_name: str) -> Response:
     return send_file(img_path)
 
 
+@data_studio_bp.get("/api/annotate/clip-info")
+@roles_required("Admin")
+def api_annotate_clip_info() -> tuple[Response, int]:
+    """Probe a `Source Clip` header for real FPS, resolution, duration, and extracted frame count (`[REQ-015-04]`)."""
+    container = get_container()
+    video_path = (
+        request.args.get("video_path") or request.args.get("path") or ""
+    ).strip()
+    try:
+        info = container.annotator.probe_clip_info(video_path)
+    except (ConfigValidationError, FileNotFoundError, ValueError) as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 400
+    return jsonify(info), 200
+
+
 @data_studio_bp.post("/api/annotate/extract")
 @roles_required("Admin")
 def api_annotate_extract() -> tuple[Response, int]:
-    """Sample frames from a recorded CCTV `.mp4` clip at camera `FPS` stride."""
+    """Sample frames from one or more `Source Clip` `.mp4` files using real probed clip FPS (`[REQ-015-04]`)."""
     container = get_container()
     payload = read_json_object()
     native_fps = parse_float(
         payload,
         "native_fps",
-        default=container.lifecycle_config.fps_profile.native_fps,
+        default=None,
         allow_none=True,
     )
     sample_fps = parse_float(
@@ -150,18 +193,27 @@ def api_annotate_extract() -> tuple[Response, int]:
         default=container.lifecycle_config.fps_profile.sample_fps,
     )
     assert sample_fps is not None
+    eff_native = float(native_fps) if native_fps is not None else None
+    cam_prefix = str(payload.get("camera_prefix") or "gateA")
+    cond = str(payload.get("condition") or "day")
+    raw_video_paths = payload.get("video_paths")
     try:
-        res = container.annotator.extract_clip_batch(
-            str(payload.get("video_path") or ""),
-            native_fps=(
-                float(native_fps)
-                if native_fps is not None
-                else container.lifecycle_config.fps_profile.native_fps
-            ),
-            sample_fps=float(sample_fps),
-            camera_prefix=str(payload.get("camera_prefix") or "gateA"),
-            condition=str(payload.get("condition") or "day"),
-        )
+        if isinstance(raw_video_paths, list) and raw_video_paths:
+            res = container.annotator.extract_clips_batch(
+                [str(p) for p in raw_video_paths],
+                native_fps=eff_native,
+                sample_fps=float(sample_fps),
+                camera_prefix=cam_prefix,
+                condition=cond,
+            )
+        else:
+            res = container.annotator.extract_clip_batch(
+                str(payload.get("video_path") or ""),
+                native_fps=eff_native,
+                sample_fps=float(sample_fps),
+                camera_prefix=cam_prefix,
+                condition=cond,
+            )
     except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
         return jsonify({"error": sanitize_error_message(str(exc))}), 400
     container.vault.invalidate_cache()
@@ -171,7 +223,7 @@ def api_annotate_extract() -> tuple[Response, int]:
 @data_studio_bp.post("/api/annotate/auto-label")
 @roles_required("Admin")
 def api_annotate_auto_label() -> tuple[Response, int]:
-    """Run COCO pretrained YOLOv8 (`n`/`s`/`m`) auto-labeling in FP32."""
+    """Run COCO pretrained YOLOv8 (`n`/`s`/`m`) auto-labeling in FP32 (`[REQ-015-05]`)."""
     container = get_container()
     payload = read_json_object()
     images = payload.get("images")
@@ -191,7 +243,14 @@ def api_annotate_auto_label() -> tuple[Response, int]:
             conf_threshold=float(conf_thr),
             persist=bool(persist),
         )
-    except (ConfigValidationError, FileNotFoundError, ValueError) as exc:
+    except (
+        ConfigValidationError,
+        FileNotFoundError,
+        ModuleNotFoundError,
+        RuntimeError,
+        OSError,
+        ValueError,
+    ) as exc:
         return jsonify({"error": sanitize_error_message(str(exc))}), 400
     if persist:
         container.vault.invalidate_cache()
@@ -227,20 +286,40 @@ def api_annotate_import_yolo_zip() -> tuple[Response, int]:
 @data_studio_bp.post("/api/annotate/save")
 @roles_required("Admin")
 def api_annotate_save() -> tuple[Response, int]:
-    """Interactive browser box-drawing save is retired per ADR-0003 (`410 Gone`)."""
-    return (
-        jsonify(
-            {
-                "error": (
-                    "Interactive in-app box-drawing editor retired per ADR-0003. "
-                    "Export task bundle to local CVAT and upload reviewed YOLO .zip via "
-                    "/api/annotation-tasks/<task_id>/import-cvat."
-                ),
-                "cvat_required": True,
-            }
-        ),
-        410,
+    """Persist human-reviewed normalized YOLO `.txt` boxes or Empty (`0`-box) frame annotation (`[REQ-015-07]`)."""
+    container = get_container()
+    payload = read_json_object()
+    image_name = str(payload.get("image_name") or "").strip()
+    boxes = payload.get("boxes")
+    if not image_name:
+        return jsonify({"error": "'image_name' is required."}), 400
+    if not isinstance(boxes, list):
+        return jsonify({"error": "'boxes' must be a list of bounding boxes."}), 400
+    is_hard_neg = parse_bool(payload, "is_hard_negative", default=(len(boxes) == 0))
+    condition = (
+        str(payload["condition"]).strip()
+        if payload.get("condition") is not None
+        else None
     )
+    try:
+        res = container.annotator.save_frame_annotations(
+            image_name,
+            boxes=boxes,
+            condition=condition,
+            is_hard_negative=bool(is_hard_neg),
+            label_source="human",
+            reviewed=True,
+        )
+    except (
+        ConfigValidationError,
+        FileNotFoundError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 400
+    container.vault.invalidate_cache()
+    return jsonify(res), 200
 
 
 @data_studio_bp.post("/api/annotate/review")
@@ -268,10 +347,17 @@ def api_annotate_review() -> tuple[Response, int]:
 @data_studio_bp.post("/api/annotate/finalize")
 @roles_required("Admin")
 def api_annotate_finalize() -> tuple[Response, int]:
-    """Rebuild leakage-free `train/val/test` splits and 6-point health report."""
+    """Rebuild leakage-free `train/val/test` splits, exclude unlabeled drafts, and sync DB `dataset_splits` (`[REQ-015-06]`)."""
     container = get_container()
+    raw_payload = request.get_json(silent=True)
+    payload = raw_payload if isinstance(raw_payload, dict) else {}
+    exclude_unlabeled = parse_bool(payload, "exclude_unlabeled", default=True)
+    assert exclude_unlabeled is not None
     try:
-        res = container.annotator.finalize_splits_and_profile()
+        res = container.annotator.finalize_splits_and_profile(
+            exclude_unlabeled=bool(exclude_unlabeled)
+        )
+        container.datasets.sync_splits_to_draft_datasets()
     except (ConfigValidationError, ValueError) as exc:
         return jsonify({"error": sanitize_error_message(str(exc))}), 400
     container.vault.invalidate_cache()
@@ -532,3 +618,56 @@ def api_import_annotation_task_cvat(task_id: int) -> tuple[Response, int]:
     except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
         return jsonify({"error": sanitize_error_message(str(exc))}), 400
     return jsonify(res), 200
+
+
+@data_studio_bp.get("/api/dataset/explorer/tree")
+@roles_required("Admin")
+def api_dataset_explorer_tree() -> Response:
+    """Return Dataset Studio file-explorer folder hierarchy across all 6 project data/model roots (`[REQ-015-08]`)."""
+    container = get_container()
+    return jsonify(container.datasets.build_dataset_explorer_tree())
+
+
+@data_studio_bp.get("/api/dataset/explorer/inspect")
+@roles_required("Admin")
+def api_dataset_explorer_inspect() -> tuple[Response, int]:
+    """Inspect a strictly confined folder, virtual split, image+boxes, video, weight, or manifest (`[REQ-015-08]`)."""
+    container = get_container()
+    node_path = (
+        request.args.get("path") or request.args.get("rel_path") or ""
+    ).strip()
+    virtual_split = (request.args.get("virtual_split") or "").strip()
+    page = query_int("page", 1, minimum=1)
+    per_page = query_int("per_page", 60, minimum=1, maximum=200)
+    q = (request.args.get("q") or "").strip()
+    try:
+        info = container.datasets.inspect_dataset_explorer_node(
+            node_path,
+            virtual_split=virtual_split,
+            page=page,
+            per_page=per_page,
+            q=q,
+        )
+    except ConfigValidationError as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 400
+    except FileNotFoundError as exc:
+        raise ResourceNotFoundError(str(exc)) from exc
+    return jsonify(info), 200
+
+
+@data_studio_bp.get("/api/dataset/explorer/media")
+@roles_required("Admin")
+def api_dataset_explorer_media() -> tuple[Response, int] | Response:
+    """Stream a strictly confined image or video preview inside Dataset Explorer (`[REQ-015-08]`)."""
+    container = get_container()
+    rel_path = (request.args.get("path") or request.args.get("rel_path") or "").strip()
+    try:
+        media_path = container.datasets.resolve_explorer_media_file(rel_path)
+    except ConfigValidationError as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 400
+    except FileNotFoundError as exc:
+        raise ResourceNotFoundError(str(exc)) from exc
+    resp = send_file(media_path, conditional=True)
+    if media_path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".svg"}:
+        resp.headers["Cache-Control"] = "private, max-age=300"
+    return resp

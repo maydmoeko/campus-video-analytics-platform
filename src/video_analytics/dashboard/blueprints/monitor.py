@@ -4,51 +4,55 @@ from __future__ import annotations
 
 from flask import Blueprint, Response, jsonify, render_template, request
 
-from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES
-from video_analytics.dashboard.auth import login_required
+from video_analytics.common.config import ConfigValidationError, EXPECTED_CAMPUS_CLASSES
+from video_analytics.dashboard.auth import login_required, roles_required
+from video_analytics.dashboard.errors import ResourceNotFoundError, sanitize_error_message
 from video_analytics.dashboard.extensions import get_container
-from video_analytics.dashboard.schemas import query_int, query_opt_int
+from video_analytics.dashboard.schemas import query_int, query_opt_int, read_json_object
 
 monitor_bp = Blueprint("monitor", __name__)
+
+
+def _render_unified_live_monitor(*, active_nav: str) -> str:
+    container = get_container()
+    stats = container.pipeline.build_stats_payload(include_hourly=False)
+    clips = container.sessions.list_available_clips()
+    monitor_sources = container.pipeline.list_monitor_sources()
+    selected_clip = (request.args.get("clip") or "").strip()
+    active_source_uri = (
+        selected_clip
+        or str(stats.get("source_uri") or "").strip()
+        or (monitor_sources[0]["source_uri"] if monitor_sources else "")
+    )
+    initial_line = container.pipeline.get_counting_line_for_source(
+        source_uri=active_source_uri or None
+    )
+    return render_template(
+        "monitor/live.html",
+        active_nav=active_nav,
+        view_mode="live",
+        stats=stats,
+        available_clips=clips,
+        monitor_sources=monitor_sources,
+        selected_clip=selected_clip,
+        initial_line=initial_line,
+        campus_classes=EXPECTED_CAMPUS_CLASSES,
+    )
 
 
 @monitor_bp.get("/")
 @login_required
 def live_dashboard() -> str:
-    """Executive Campus Overview view (KPIs, live preview, 6-class proportions, recent crossings)."""
-    container = get_container()
-    stats = container.pipeline.build_stats_payload(include_hourly=False)
-    clips = container.sessions.list_available_clips()
-    selected_clip = (request.args.get("clip") or "").strip()
-    return render_template(
-        "monitor/live.html",
-        active_nav="live",
-        view_mode="overview",
-        stats=stats,
-        available_clips=clips,
-        selected_clip=selected_clip,
-        campus_classes=EXPECTED_CAMPUS_CLASSES,
-    )
+    """Unified Live Monitor view (`[REQ-015-01]`, `[REQ-015-02]`)."""
+    return _render_unified_live_monitor(active_nav="live")
 
 
 @monitor_bp.get("/monitor/live")
 @monitor_bp.get("/live")
 @login_required
 def monitor_live_view() -> str:
-    """Focused Live Gate theater view with telemetry HUD & stream controls."""
-    container = get_container()
-    stats = container.pipeline.build_stats_payload(include_hourly=False)
-    clips = container.sessions.list_available_clips()
-    selected_clip = (request.args.get("clip") or "").strip()
-    return render_template(
-        "monitor/live.html",
-        active_nav="monitor_live",
-        view_mode="live",
-        stats=stats,
-        available_clips=clips,
-        selected_clip=selected_clip,
-        campus_classes=EXPECTED_CAMPUS_CLASSES,
-    )
+    """Unified Live Monitor view (`/live` and `/monitor/live` routes)."""
+    return _render_unified_live_monitor(active_nav="monitor_live")
 
 
 @monitor_bp.get("/monitor/events")
@@ -181,3 +185,43 @@ def api_export_csv() -> Response:
             "Cache-Control": "no-store",
         },
     )
+
+
+@monitor_bp.get("/api/monitor/sources")
+@login_required
+def api_monitor_sources() -> Response:
+    """List all configured RTSP cameras (masked of credentials) and raw recorded clips (`[REQ-015-02]`)."""
+    container = get_container()
+    return jsonify({"sources": container.pipeline.list_monitor_sources()})
+
+
+@monitor_bp.get("/api/monitor/source-preview")
+@login_required
+def api_monitor_source_preview() -> tuple[Response, int] | Response:
+    """Serve fast preview JPEG for a selected camera or recorded clip (`[REQ-015-02]`)."""
+    container = get_container()
+    src = (request.args.get("source") or request.args.get("path") or "").strip()
+    try:
+        jpeg = container.pipeline.get_source_preview_jpeg(src)
+    except FileNotFoundError as exc:
+        raise ResourceNotFoundError(str(exc)) from exc
+    except (ConfigValidationError, ValueError) as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 400
+    return Response(
+        jpeg,
+        mimetype="image/jpeg",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@monitor_bp.post("/api/monitor/cameras")
+@roles_required("Admin", "Operator")
+def api_register_monitor_camera() -> tuple[Response, int]:
+    """Register an RTSP or Clip camera with a default gate counting line (`[REQ-015-02]`)."""
+    container = get_container()
+    payload = read_json_object()
+    try:
+        res = container.pipeline.register_monitor_camera(payload)
+    except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 400
+    return jsonify(res), 201

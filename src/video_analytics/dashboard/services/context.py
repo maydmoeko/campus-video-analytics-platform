@@ -40,7 +40,7 @@ class ServiceContext:
     pre_annotator_override: DetectorProtocol | None = None
     capture_source_factory: Callable[[str], Iterable[FramePacket]] | None = None
     training_lock: threading.Lock = field(default_factory=threading.Lock)
-    state_lock: threading.Lock = field(default_factory=threading.Lock)
+    state_lock: threading.RLock = field(default_factory=threading.RLock)
 
     @contextmanager
     def db_scope(self) -> Iterator[Session]:
