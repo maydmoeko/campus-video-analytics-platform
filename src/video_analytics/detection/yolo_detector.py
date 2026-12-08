@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -11,6 +12,7 @@ import numpy as np
 
 from video_analytics.common.config import (
     EXPECTED_CAMPUS_CLASSES,
+    VALID_YOLO_SCALES,
     ConfigValidationError,
     ModelConfig,
     load_model_config,
@@ -43,8 +45,37 @@ class DetectorProtocol(Protocol):
         """Run object detection on a single BGR frame."""
 
 
+def _resolve_fp32_predict_kwargs() -> dict[str, Any]:
+    """Return FP32 inference kwargs compatible across `ultralytics>=8.1,<9.0`.
+
+    Ultralytics >=8.4 replaced `half` with `quantize` in `DEFAULT_CFG_DICT` and logs a
+    deprecation warning when `half` is passed; earlier 8.x releases only recognize `half`.
+    """
+    try:
+        import ultralytics.cfg as ultra_cfg
+    except Exception:
+        return {"quantize": 32}
+
+    default_cfg = getattr(ultra_cfg, "DEFAULT_CFG_DICT", None)
+    if not isinstance(default_cfg, Mapping):
+        return {"quantize": 32}
+
+    if "quantize" in default_cfg:
+        aliases = getattr(ultra_cfg, "QUANTIZE_ALIASES", None)
+        if isinstance(aliases, Mapping):
+            if "32" in aliases:
+                return {"quantize": aliases["32"]}
+            if "fp32" in aliases:
+                return {"quantize": aliases["fp32"]}
+            return {"quantize": default_cfg.get("quantize")}
+        return {"quantize": 32}
+    if "half" in default_cfg:
+        return {"half": False}
+    return {}
+
+
 class YOLODetector:
-    """Singleton Ultralytics YOLOv8 wrapper enforcing FP32 (`half=False`) on Pascal GTX 1080."""
+    """Singleton Ultralytics YOLOv8 wrapper enforcing FP32 (`quantize=32` / `half=False`) on Pascal GTX 1080."""
 
     def __init__(
         self,
@@ -60,6 +91,7 @@ class YOLODetector:
         self._repo_root = repo_root or get_repo_root()
         self._model = None
         self._num_model_classes: int | None = None
+        self._fp32_predict_kwargs: dict[str, Any] | None = None
 
     @staticmethod
     def resolve_campus_class_id(
@@ -85,8 +117,28 @@ class YOLODetector:
             ) from exc
 
         weights_file = self._repo_root / self.config.weights_path
-        target_weights = str(weights_file) if weights_file.is_file() else f"{self.config.scale}.pt"
-        self._model = YOLO(target_weights)
+        is_official_scale = (
+            self.config.scale in VALID_YOLO_SCALES
+            and weights_file.name == f"{self.config.scale}.pt"
+        )
+        if weights_file.is_file():
+            target_weights = str(weights_file)
+        elif is_official_scale:
+            weights_file.parent.mkdir(parents=True, exist_ok=True)
+            target_weights = str(weights_file)
+        else:
+            raise FileNotFoundError(
+                f"Detector weights file not found at {self.config.weights_path!r}. "
+                "Place the .pt checkpoint under models/weights/ or select a cached model."
+            )
+
+        try:
+            self._model = YOLO(target_weights)
+        except Exception as exc:
+            raise FileNotFoundError(
+                f"Unable to load YOLOv8 weights {self.config.weights_path!r} ({exc}). "
+                "Verify the .pt file exists under models/weights/."
+            ) from exc
         names = getattr(self._model, "names", None) or {}
         self._num_model_classes = len(names) if names else 80
 
@@ -112,14 +164,16 @@ class YOLODetector:
             if raw_dev.lower() == "auto"
             else raw_dev
         )
+        if self._fp32_predict_kwargs is None:
+            self._fp32_predict_kwargs = _resolve_fp32_predict_kwargs()
         results = self._model.predict(
             source=frame,
             imgsz=self.config.imgsz,
             conf=eff_conf,
             iou=self.config.iou_threshold,
             device=eff_device,
-            half=False,
             verbose=False,
+            **self._fp32_predict_kwargs,
         )
         if not results:
             return []
