@@ -11,8 +11,7 @@
   3. **CVAT Contract & Anti-Bias Rule:** File-based **`Ultralytics YOLO Detection 1.0`** and **`MOT 1.1`** ZIP bundles as the canonical interface (plus optional CPU-only Docker CVAT & `cvat-sdk`), strictly **skipping COCO/SAHI pre-labeling on `test` tasks**.
   4. **6-Group Sidebar & 3-Role RBAC Matrix:**
      - `Admin` -> All 6 groups (`Monitor`, `Data`, `Models`, `Pipeline`, `Experiments`, `Admin`)
-     - `Operator` -> `Monitor` + `Pipeline` + **read-only** `Experiments` (`403` on `Data`, `Models`, `Admin`, and mutations)
-     - `Viewer` -> Strictly **`Monitor` only** (`403` on `Data`, `Models`, `Pipeline`, `Experiments`, `Admin`)
+     - Non-Admin accounts -> **No dashboard access** (`403` on authenticated dashboard routes)
   5. **Distant/Blurry Strategy & `E4` Scope:** Benchmark `imgsz=640 vs 960` (`rect=True`) and optional PyTorch vs ONNX/TensorRT **FP32** in `E1`, reserve SAHI offline (`640x640` tiles) for `Data -> Annotation` pre-labeling only, upgrade `ByteTrackerWrapper` (8-state Kalman + `scipy`/Hungarian + class gate + Stage-2 `conf=0.10`), and scope `E4` strictly to direct RTSP/file stream SLA (`p50`/`p95`/`p99` + sustained hold) decoupled from Raspberry Pi 3 edge work (`ADR-0001`).
 
 ---
@@ -54,10 +53,9 @@ Seven verified defects blocked reproducible M.C.Sc. thesis evaluation (`E1–E4`
 - **`[REQ-MLC-03]`:** Implement CPU CVAT `Ultralytics YOLO Detection 1.0` / `MOT 1.1` ZIP handoff, zero-prelabel `test` guard, 4 inbound validation gates, and Hungarian QA + IAA (`F1`, 7-class Cohen's kappa).
 - **`[REQ-MLC-04]`:** Wrap `scripts/train.py` in isolated DB-backed `subprocess.Popen` jobs writing to `models/training/job_<id>/`, streaming `results.csv`, and recovering orphaned runs on startup.
 - **`[REQ-MLC-05]`:** Execute GTX 1080 `E1–E4` evaluations (`AP_small/med/large`, confusion matrix, `MOT 1.1`, manual count validation, `p50/p95/p99` hold) and export CSV + LaTeX (`booktabs`) tables.
-- **`[REQ-MLC-06]`:** Refactor UI into 6-group sidebar (`Monitor`, `Data`, `Models`, `Pipeline`, `Experiments`, `Admin`) with consistent 3-role RBAC (`Admin`, `Operator`, `Viewer`) across templates, views, and APIs.
+- **`[REQ-MLC-06]`:** Refactor UI into 6-group sidebar (`Monitor`, `Data`, `Models`, `Pipeline`, `Experiments`, `Admin`) with Admin-only authorization across templates, views, and APIs.
 
 ---
 
 ### 4–10. Extended Design Contracts (Schema `0003`, 6-Group Routes, Math, Security, Rollout)
 Canonical implementation blueprint, migration DDL invariants, route-by-role permissions, Hungarian QA/IAA mathematics, and Red -> Green verification test cases mirror the approved Specification & Implementation Plan (`feat/ml-lifecycle-cvat-6group`).
-

@@ -1389,7 +1389,7 @@
     });
   }
 
-  function bindOperatorForms() {
+  function bindPipelineForms() {
     const streamForm = document.getElementById("startStreamForm");
     const streamMsg = document.getElementById("streamActionFeedback");
     const srcInput = document.getElementById("videoSourceInput");
@@ -2908,7 +2908,7 @@
     startLivePolling();
     initEventsExplorer();
     initReportsCharts();
-    bindOperatorForms();
+    bindPipelineForms();
     initDatasetExplorer();
   });
 })();

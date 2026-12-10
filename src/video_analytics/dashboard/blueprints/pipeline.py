@@ -14,9 +14,9 @@ pipeline_bp = Blueprint("pipeline", __name__)
 
 
 @pipeline_bp.get("/pipeline/runs")
-@roles_required("Admin", "Operator")
+@roles_required("Admin")
 def pipeline_runs_view() -> str:
-    """Operator/Admin Pipeline Runs & Stream Control view."""
+    """Admin Pipeline Runs & Stream Control view."""
     container = get_container()
     return render_template(
         "pipeline/pipeline.html",
@@ -29,9 +29,9 @@ def pipeline_runs_view() -> str:
 
 
 @pipeline_bp.get("/pipeline/lines")
-@roles_required("Admin", "Operator")
+@roles_required("Admin")
 def pipeline_lines_view() -> str:
-    """Operator/Admin Virtual Counting Lines Calibration view."""
+    """Admin Virtual Counting Lines Calibration view."""
     container = get_container()
     return render_template(
         "pipeline/pipeline.html",
@@ -44,9 +44,9 @@ def pipeline_lines_view() -> str:
 
 
 @pipeline_bp.get("/pipeline/sources")
-@roles_required("Admin", "Operator")
+@roles_required("Admin")
 def pipeline_sources_view() -> str:
-    """Operator/Admin Camera & Stream Sources view."""
+    """Admin Camera & Stream Sources view."""
     container = get_container()
     return render_template(
         "pipeline/pipeline.html",
@@ -59,17 +59,17 @@ def pipeline_sources_view() -> str:
 
 
 @pipeline_bp.get("/api/pipeline/runs")
-@roles_required("Admin", "Operator")
+@roles_required("Admin")
 def api_list_pipeline_runs() -> Response:
-    """List recent live/offline `PipelineRun` records (`Operator` / `Admin`)."""
+    """List recent live/offline `PipelineRun` records (Admin only)."""
     container = get_container()
     return jsonify({"runs": container.pipeline.list_pipeline_runs()})
 
 
 @pipeline_bp.post("/api/pipeline/start")
-@roles_required("Admin", "Operator")
+@roles_required("Admin")
 def api_pipeline_start() -> tuple[Response, int]:
-    """Start background video processing (`Operator` or `Admin`)."""
+    """Start background video processing (Admin only)."""
     container = get_container()
     data = read_json_object()
     video_src = str(data.get("video_source") or "").strip()
@@ -88,9 +88,9 @@ def api_pipeline_start() -> tuple[Response, int]:
 
 
 @pipeline_bp.post("/api/pipeline/stop")
-@roles_required("Admin", "Operator")
+@roles_required("Admin")
 def api_pipeline_stop() -> Response:
-    """Request clean stop of the active background video worker (`Operator` or `Admin`)."""
+    """Request clean stop of the active background video worker (Admin only)."""
     container = get_container()
     return jsonify(container.pipeline.stop_video_stream())
 
@@ -116,9 +116,9 @@ def api_get_pipeline_lines() -> tuple[Response, int]:
 
 
 @pipeline_bp.route("/api/pipeline/lines", methods=["POST", "PUT"])
-@roles_required("Admin", "Operator")
+@roles_required("Admin")
 def api_update_pipeline_lines() -> tuple[Response, int]:
-    """Update virtual gate counting line coordinates & IN direction (`Operator` / `Admin`)."""
+    """Update virtual gate counting line coordinates & IN direction (Admin only)."""
     container = get_container()
     payload = read_json_object()
     try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from flask import Blueprint, Response, g, jsonify, render_template, request, send_file
+import yaml
 
 from video_analytics.common.config import ConfigValidationError, EXPECTED_CAMPUS_CLASSES
 from video_analytics.dashboard.auth import roles_required
@@ -19,6 +20,10 @@ from video_analytics.dashboard.schemas import (
     read_json_object,
 )
 from video_analytics.dataset.annotator import VALID_ANNOTATION_CONDITIONS
+from video_analytics.dataset.count_events import (
+    list_count_event_summaries,
+    validate_and_import_count_events,
+)
 
 data_studio_bp = Blueprint("data_studio", __name__)
 
@@ -196,6 +201,8 @@ def api_annotate_extract() -> tuple[Response, int]:
     eff_native = float(native_fps) if native_fps is not None else None
     cam_prefix = str(payload.get("camera_prefix") or "gateA")
     cond = str(payload.get("condition") or "day")
+    lighting_bucket = str(payload.get("lighting_bucket") or cond)
+    time_of_day_subtag = str(payload.get("time_of_day_subtag") or "")
     raw_video_paths = payload.get("video_paths")
     try:
         if isinstance(raw_video_paths, list) and raw_video_paths:
@@ -205,6 +212,8 @@ def api_annotate_extract() -> tuple[Response, int]:
                 sample_fps=float(sample_fps),
                 camera_prefix=cam_prefix,
                 condition=cond,
+                lighting_bucket=lighting_bucket,
+                time_of_day_subtag=time_of_day_subtag,
             )
         else:
             res = container.annotator.extract_clip_batch(
@@ -213,6 +222,8 @@ def api_annotate_extract() -> tuple[Response, int]:
                 sample_fps=float(sample_fps),
                 camera_prefix=cam_prefix,
                 condition=cond,
+                lighting_bucket=lighting_bucket,
+                time_of_day_subtag=time_of_day_subtag,
             )
     except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
         return jsonify({"error": sanitize_error_message(str(exc))}), 400
@@ -323,7 +334,7 @@ def api_annotate_save() -> tuple[Response, int]:
 
 
 @data_studio_bp.post("/api/annotate/review")
-@roles_required("Admin", "Operator")
+@roles_required("Admin")
 def api_annotate_review() -> tuple[Response, int]:
     """Mark one or more labeled frames as human-reviewed (`[REQ-014-03]`)."""
     container = get_container()
@@ -332,16 +343,74 @@ def api_annotate_review() -> tuple[Response, int]:
     if not isinstance(images, list) or not images:
         return jsonify({"error": "'images' must be a non-empty list of filenames."}), 400
     reviewed = parse_bool(payload, "reviewed", default=True)
+    bulk_accept = parse_bool(payload, "bulk_accept", default=False)
     assert reviewed is not None
+    assert bulk_accept is not None
     try:
         res = container.annotator.mark_frames_reviewed(
             [str(x) for x in images],
             reviewed=bool(reviewed),
+            provenance="bulk_accepted" if bulk_accept else "human",
         )
     except (ConfigValidationError, FileNotFoundError, ValueError, TypeError) as exc:
         return jsonify({"error": sanitize_error_message(str(exc))}), 400
     container.vault.invalidate_cache()
     return jsonify(res), 200
+
+
+@data_studio_bp.get("/api/annotate/count-events")
+@roles_required("Admin")
+def api_annotate_count_events() -> Response:
+    """Return an audit summary of locally imported manual crossing-event CSVs."""
+    container = get_container()
+    try:
+        summaries = list_count_event_summaries(container.annotator.dataset_dir / "counts")
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 409
+    return jsonify({"events": summaries}), 200
+
+
+@data_studio_bp.post("/api/annotate/count-events/import")
+@roles_required("Admin")
+def api_annotate_count_events_import() -> tuple[Response, int]:
+    """Validate and atomically import one local-only clip-level event CSV."""
+    container = get_container()
+    upload = request.files.get("file")
+    clip_id = str(request.form.get("clip_id") or "").strip()
+    if upload is None or not upload.filename or not upload.filename.lower().endswith(".csv"):
+        return jsonify({"error": "Provide a .csv count-event file."}), 400
+    frames_meta = container.annotator.load_metadata().get("frames", {})
+    clip_frames = [
+        frame
+        for frame in frames_meta.values()
+        if str(frame.get("clip_id") or "") == clip_id
+    ]
+    durations = [
+        float(frame["clip_duration_s"])
+        for frame in clip_frames
+        if frame.get("clip_duration_s") is not None
+    ]
+    if not clip_frames or not durations:
+        return jsonify({"error": "clip_id must identify a sampled clip with duration metadata."}), 400
+    config_path = container.ctx.repo_root / "configs" / "counting_lines.yaml"
+    try:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        line_ids = {
+            int(line["line_id"])
+            for camera in (config.get("cameras") or {}).values()
+            for line in camera.get("lines", [])
+        }
+        result = validate_and_import_count_events(
+            upload.read(1_048_577),
+            counts_dir=container.annotator.dataset_dir / "counts",
+            clip_id=clip_id,
+            clip_duration_s=max(durations),
+            line_ids=sorted(line_ids),
+            class_names=list(EXPECTED_CAMPUS_CLASSES.values()),
+        )
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 400
+    return jsonify(result), 200
 
 
 @data_studio_bp.post("/api/annotate/finalize")
@@ -352,10 +421,11 @@ def api_annotate_finalize() -> tuple[Response, int]:
     raw_payload = request.get_json(silent=True)
     payload = raw_payload if isinstance(raw_payload, dict) else {}
     exclude_unlabeled = parse_bool(payload, "exclude_unlabeled", default=True)
-    assert exclude_unlabeled is not None
+    seed = parse_int(payload, "seed", default=42)
+    assert exclude_unlabeled is not None and seed is not None
     try:
         res = container.annotator.finalize_splits_and_profile(
-            exclude_unlabeled=bool(exclude_unlabeled)
+            exclude_unlabeled=bool(exclude_unlabeled), seed=int(seed)
         )
         container.datasets.sync_splits_to_draft_datasets()
     except (ConfigValidationError, ValueError) as exc:

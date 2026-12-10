@@ -29,10 +29,8 @@
           <div class="row g-2 mb-3">
             <div class="col-6">
               <label for="newRoleSelect" class="form-label small fw-semibold mb-1">Role</label>
-              <select id="newRoleSelect" class="form-select form-select-sm">
-                {% for r in roles %}
-                  <option value="{{ r }}">{{ r }}</option>
-                {% endfor %}
+              <select id="newRoleSelect" class="form-select form-select-sm" disabled>
+                <option value="Admin" selected>Admin</option>
               </select>
             </div>
             <div class="col-6">
@@ -81,4 +79,3 @@
   </div>
 </div>
 {% endblock %}
-

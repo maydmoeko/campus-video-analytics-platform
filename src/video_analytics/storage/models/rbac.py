@@ -26,7 +26,7 @@ from video_analytics.storage.models.base import (
 
 
 class Role(Base, TimestampMixin):
-    """RBAC role ('Admin' | 'Operator' | 'Viewer')."""
+    """The sole dashboard role: Admin."""
 
     __tablename__ = "roles"
 
@@ -39,7 +39,7 @@ class Role(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint("role_name", name="uq_roles_role_name"),
         CheckConstraint(
-            "role_name IN ('Admin', 'Operator', 'Viewer')",
+            "role_name = 'Admin'",
             name="ck_roles_role_name",
         ),
     )

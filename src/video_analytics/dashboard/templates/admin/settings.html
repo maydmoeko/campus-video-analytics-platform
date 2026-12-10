@@ -40,20 +40,20 @@
               <label for="confInput" class="form-label small fw-semibold mb-1" title="Confidence Threshold">Conf</label>
               <input id="confInput" type="number" step="0.01" min="0.05" max="0.95"
                      value="{{ cfg.detector.conf_threshold }}" class="form-control form-control-sm"
-                     {% if not (current_user and current_user.can_operate) %}disabled{% endif %}>
+                     {% if not (current_user and current_user.is_admin) %}disabled{% endif %}>
             </div>
             <div class="col-6">
               <label for="iouInput" class="form-label small fw-semibold mb-1" title="NMS IoU Threshold">IoU</label>
               <input id="iouInput" type="number" step="0.01" min="0.05" max="0.95"
                      value="{{ cfg.detector.iou_threshold }}" class="form-control form-control-sm"
-                     {% if not (current_user and current_user.can_operate) %}disabled{% endif %}>
+                     {% if not (current_user and current_user.is_admin) %}disabled{% endif %}>
             </div>
           </div>
 
           <div class="mb-2">
             <label for="inDirSelect" class="form-label small fw-semibold mb-1">IN Direction ({{ line0.name }})</label>
             <select id="inDirSelect" class="form-select form-select-sm"
-                    {% if not (current_user and current_user.can_operate) %}disabled{% endif %}>
+                    {% if not (current_user and current_user.is_admin) %}disabled{% endif %}>
               <option value="negative" {% if line0.in_direction == 'negative' %}selected{% endif %}>negative (upward across gate)</option>
               <option value="positive" {% if line0.in_direction == 'positive' %}selected{% endif %}>positive (downward across gate)</option>
             </select>
@@ -63,26 +63,26 @@
             <div class="col-3">
               <label for="x1Input" class="form-label small mb-1">A.x</label>
               <input id="x1Input" type="number" value="{{ line0.coordinates[0].x }}" class="form-control form-control-sm"
-                     {% if not (current_user and current_user.can_operate) %}disabled{% endif %}>
+                     {% if not (current_user and current_user.is_admin) %}disabled{% endif %}>
             </div>
             <div class="col-3">
               <label for="y1Input" class="form-label small mb-1">A.y</label>
               <input id="y1Input" type="number" value="{{ line0.coordinates[0].y }}" class="form-control form-control-sm"
-                     {% if not (current_user and current_user.can_operate) %}disabled{% endif %}>
+                     {% if not (current_user and current_user.is_admin) %}disabled{% endif %}>
             </div>
             <div class="col-3">
               <label for="x2Input" class="form-label small mb-1">B.x</label>
               <input id="x2Input" type="number" value="{{ line0.coordinates[1].x }}" class="form-control form-control-sm"
-                     {% if not (current_user and current_user.can_operate) %}disabled{% endif %}>
+                     {% if not (current_user and current_user.is_admin) %}disabled{% endif %}>
             </div>
             <div class="col-3">
               <label for="y2Input" class="form-label small mb-1">B.y</label>
               <input id="y2Input" type="number" value="{{ line0.coordinates[1].y }}" class="form-control form-control-sm"
-                     {% if not (current_user and current_user.can_operate) %}disabled{% endif %}>
+                     {% if not (current_user and current_user.is_admin) %}disabled{% endif %}>
             </div>
           </div>
 
-          {% if current_user and current_user.can_operate %}
+          {% if current_user and current_user.is_admin %}
             <button type="submit" class="cva-btn-charcoal" title="Save Detector &amp; Counting Line">
               {{ icon('save', 14) }} <span>Save</span>
             </button>

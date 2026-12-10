@@ -52,7 +52,7 @@
 
 - **`[REQ-CVA-15]` (Bright-White Minimalist Sidebar UI/UX, Content-Only Scroll Shell & Interactive `/dataset` Studio View):**
   - **Given** the Flask Web Dashboard (`src/video_analytics/dashboard/`),
-  - **When** an authenticated user (`Viewer`, `Operator`, or `Admin`) opens `/`, `/dataset`, `/reports`, `/training`, `/settings`, or `/login`,
+  - **When** an authenticated Admin opens `/`, `/dataset`, `/reports`, `/training`, `/settings`, or `/login`,
   - **Then** pages default to **Bright-White Light Mode (`data-bs-theme="light"`)** with a viewport-locked app shell (`body.cva-app-body` `height: 100dvh; overflow: hidden`) so the top breadcrumb bar (`.cva-topbar`) and left sidebar (`#cvaSidebar`) never scroll with the page and **only the elevated `#ffffff` content area (`#cvaWorkspace`, `overflow-y: auto`) scrolls**, complete with `/` quick-filter search, soft pastel KPI/chart accents (sky blue, mint emerald, warm peach, lavender), working `#themeToggleBtn` Light/Dark switch, and `GET /dataset` + `GET /api/dataset/profile` (`200 OK`, `401`/`302` when unauthenticated).
 
 ---
@@ -128,4 +128,3 @@
 
 - **Human Approval:**
   - [ ] Approved by `HTA` on `2026-11-12`
-

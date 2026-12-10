@@ -33,7 +33,7 @@ class AdminOpsService:
                     "user_id": int(u.user_id),
                     "username": u.username,
                     "email": u.email,
-                    "role_name": role_map.get(int(u.role_id), "Viewer"),
+                    "role_name": role_map.get(int(u.role_id), "Admin"),
                     "is_active": bool(u.is_active),
                     "failed_login_attempts": int(u.failed_login_attempts or 0),
                     "locked_until": u.locked_until.isoformat() if u.locked_until else None,
@@ -50,7 +50,10 @@ class AdminOpsService:
         username = str(payload.get("username") or "").strip()
         email = str(payload.get("email") or "").strip()
         password = str(payload.get("password") or "")
-        role_name = str(payload.get("role_name") or "Viewer").strip()
+        requested_role = str(payload.get("role_name") or "Admin").strip()
+        if requested_role != "Admin":
+            raise ValueError("Admin is the only supported user role.")
+        role_name = "Admin"
         with self.ctx.db_scope() as session:
             user = ensure_user(
                 session,

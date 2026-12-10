@@ -1,4 +1,4 @@
-# Reference: Database Schema & Entity-Relationship Diagram (`Alembic 0005`)
+# Reference: Database Schema & Entity-Relationship Diagram (`Alembic 0006`)
 
 Canonical 4-Domain, 21-Table relational schema (`PostgreSQL 13+` primary, `SQLite` WAL compatible) defined in `src/video_analytics/storage/models/{base,rbac,operations,datasets,experiments}.py` and [docs/schema_full_erd.sql](../schema_full_erd.sql).
 
@@ -362,7 +362,7 @@ erDiagram
 
 ---
 
-## 2. Derived View & Index Inventory (`Alembic 0001`–`0005`)
+## 2. Derived View & Index Inventory (`Alembic 0001`–`0006`)
 
 - **View `v_count_validations`:** Projects `count_validations.*` plus clamped `accuracy_pct` (`[0.0, 100.0]`, `NULL` when `manual_ground_truth_count <= 0`). Automatically created on both PostgreSQL (Alembic `0002`) and SQLite (`ensure_sqlite_schema_and_views()`).
 - **Partial Unique Indexes:**

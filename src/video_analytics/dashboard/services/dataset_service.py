@@ -16,6 +16,7 @@ from video_analytics.dashboard.services.routing_service import ModelRoutingServi
 from video_analytics.dataset.curation import (
     extract_session_group,
     freeze_dataset_version,
+    verify_dataset_manifest,
 )
 from video_analytics.dataset.explorer import build_dataset_studio_context
 from video_analytics.storage.models import DatasetSplit, VideoSession, utcnow
@@ -31,7 +32,22 @@ class DatasetStudioService(DatasetExplorerMixin):
 
     def load_dataset_studio_context(self) -> dict[str, Any]:
         """Return cached 6-Point Dataset Health Profile + 8-Menu & Three Cautions metadata."""
-        return build_dataset_studio_context(self.ctx.paths)
+        context = build_dataset_studio_context(self.ctx.paths)
+        freeze_info = context.get("freeze_info")
+        if freeze_info:
+            try:
+                verified = verify_dataset_manifest(
+                    self.ctx.paths.active_dataset_dir,
+                    repo_root=self.ctx.repo_root,
+                )
+                freeze_info["verified"] = True
+                freeze_info["metadata_sha256"] = verified["metadata_sha256"]
+                freeze_info["thesis_eval_ready"] = verified["thesis_eval_ready"]
+            except (OSError, ValueError, TypeError) as exc:
+                freeze_info["verified"] = False
+                freeze_info["thesis_eval_ready"] = False
+                freeze_info["verification_error"] = str(exc)
+        return context
 
     def list_vault_assets(
         self,
@@ -62,8 +78,9 @@ class DatasetStudioService(DatasetExplorerMixin):
             rows = repo.list_active_datasets()
             splits_map = repo.count_dataset_splits_by_dataset()
 
-        return [
-            {
+        results = []
+        for d in rows:
+            item = {
                 "dataset_id": int(d.dataset_id),
                 "name": d.name,
                 "version": d.version,
@@ -77,8 +94,26 @@ class DatasetStudioService(DatasetExplorerMixin):
                 "frozen_at": d.frozen_at.isoformat() if d.frozen_at else None,
                 "created_at": d.created_at.isoformat() if d.created_at else None,
             }
-            for d in rows
-        ]
+            if d.status == "frozen":
+                try:
+                    ds_dir = (self.ctx.repo_root / d.data_yaml_path).resolve().parent
+                    verified = verify_dataset_manifest(
+                        ds_dir,
+                        expected_sha256=d.manifest_sha256,
+                        repo_root=self.ctx.repo_root,
+                    )
+                    item["manifest_verified"] = True
+                    item["thesis_eval_ready"] = verified["thesis_eval_ready"]
+                    item["metadata_sha256"] = verified["metadata_sha256"]
+                except (OSError, ValueError, TypeError) as exc:
+                    item["manifest_verified"] = False
+                    item["thesis_eval_ready"] = False
+                    item["verification_error"] = str(exc)
+            else:
+                item["manifest_verified"] = False
+                item["thesis_eval_ready"] = False
+            results.append(item)
+        return results
 
     def create_dataset_version(
         self, payload: dict[str, Any], *, created_by: int | None = None
@@ -181,9 +216,11 @@ class DatasetStudioService(DatasetExplorerMixin):
                     else None
                 )
                 fmeta = meta_frames.get(img_name) or {}
-                cond_tag = str(fmeta.get("condition") or "").strip() or None
+                cond_tag = str(
+                    fmeta.get("lighting_bucket") or fmeta.get("condition") or ""
+                ).strip() or None
                 src_video = str(fmeta.get("source_video") or "").strip().replace("\\", "/").lstrip("/")
-                sess_key = extract_session_group(stem) or "campus6_session"
+                sess_key = str(fmeta.get("split_group") or extract_session_group(stem) or "campus6_session")
                 split_rows.append(
                     (sp_name, rel_img, rel_lbl, cond_tag, lbl_sha, sess_key, src_video)
                 )
@@ -236,7 +273,10 @@ class DatasetStudioService(DatasetExplorerMixin):
                 if sess_key == "web" and sp_n == "train":
                     resolved_ids.append((None, None))
                     continue
-                if src_vid and src_vid in clip_lookup:
+                # Segment-based splits need distinct DB session keys even when
+                # several segments came from the same source video. Preserve the
+                # original clip relation only for non-segment grouped legacy rows.
+                if src_vid and src_vid in clip_lookup and "#" not in sess_key:
                     resolved_ids.append(clip_lookup[src_vid])
                     continue
                 vs_obj = sess_by_code.get(sess_key)
@@ -251,6 +291,7 @@ class DatasetStudioService(DatasetExplorerMixin):
                         session_code=sess_key,
                         source_dir=src_dir,
                         start_time=utcnow(),
+                        time_block=sess_key if "#" in sess_key else None,
                         condition_tag=cond_t,
                     )
                     session.add(vs_obj)
@@ -471,23 +512,10 @@ class DatasetStudioService(DatasetExplorerMixin):
                 raise ValueError(f"dataset_id={dataset_id} not found")
             ds_dir = (self.ctx.repo_root / ds.data_yaml_path).resolve().parent
 
-            time_block_map: dict[str, str] = {}
-            sess_ids = repo.list_dataset_session_ids(int(dataset_id))
-            if sess_ids:
-                vs_map = {
-                    int(vs.session_id): vs
-                    for vs in repo.list_video_sessions_by_ids(sess_ids)
-                }
-                for clip in repo.list_clips_by_session_ids(sess_ids):
-                    vs = vs_map.get(int(clip.session_id))
-                    if vs and vs.time_block:
-                        time_block_map[Path(clip.file_path).stem] = vs.time_block
-
         manifest = freeze_dataset_version(
             ds_dir,
             repo_root=self.ctx.repo_root,
             max_hamming=max_hamming,
-            time_block_map=time_block_map or None,
             require_thesis_grade=bool(opts.get("require_thesis_grade", False)),
             snapshot_on_freeze=bool(opts.get("snapshot_on_freeze", False)),
         )
@@ -503,6 +531,8 @@ class DatasetStudioService(DatasetExplorerMixin):
                 "status": frozen_ds.status,
                 "manifest_sha256": frozen_ds.manifest_sha256,
                 "manifest_hash_version": manifest["manifest_hash_version"],
+                "metadata_sha256": manifest["metadata_sha256"],
+                "manifest_verified": True,
                 "quality_tier": manifest["quality_tier"],
                 "thesis_eval_ready": manifest["thesis_eval_ready"],
                 "provenance": manifest["provenance"],

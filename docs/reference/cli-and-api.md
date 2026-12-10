@@ -21,7 +21,7 @@ Legacy `scripts/*.py` files (`seed_db.py`, `run_pipeline.py`, `prepare_dataset.p
 
 ## 2. Flask Operational CLI (`flask --app video_analytics.dashboard.app <cmd>`)
 
-- `flask create-user --username <name> --email <email> --role Admin|Operator|Viewer`
+- `flask create-user --username <name> --email <email> --role Admin`
 - `flask db-init [--create-tables]`
 - `flask seed`
 - `flask health`
@@ -32,16 +32,20 @@ Legacy `scripts/*.py` files (`seed_db.py`, `run_pipeline.py`, `prepare_dataset.p
 
 All state-mutating `POST`/`PUT` routes require a valid `X-CSRF-Token` header or `csrf_token` form field.
 
-| Blueprint | Routes | Minimum Role | Purpose |
+| Blueprint | Routes | Required Role | Purpose |
 | :--- | :--- | :---: | :--- |
 | `auth` | `GET/POST /login`, `POST /logout` | Public / Auth | Session sign-in (`HTTP 429` throttle on abuse) & sign-out. |
 | `monitor` | `GET /healthz` | Public | Lightweight `SELECT 1` readiness probe (`200` `{"status":"ok","db":"ok"}` / `503`). |
-| `monitor` | `GET /`, `/monitor/live`, `/monitor/events`, `/reports`, `/video_feed` | `Viewer` | Overview, MJPEG stream, filtered crossing events, and Chart.js reports. |
-| `monitor` | `GET /api/stats`, `/api/events`, `/api/reports/summary`, `/api/reports/export.csv` | `Viewer` | Real-time telemetry JSON, 3NF paginated events, and formula-safe CSV export. |
-| `pipeline` | `GET /pipeline/{runs,lines,sources}`, `/api/pipeline/runs` | `Operator` | Stream control UI, line calibration, and run history. |
-| `pipeline` | `POST /api/pipeline/{start,stop}`, `POST/PUT /api/pipeline/lines` | `Operator` | Start/stop background stream worker and update virtual gate lines. |
-| `experiments` | `GET /experiments`, `/api/experiments`, `/api/experiments/export.{csv,tex}` | `Operator` | Read-only `E1`–`E4` benchmark comparison + RFC 4180 CSV & Booktabs LaTeX export. |
+| `monitor` | `GET /`, `/monitor/live`, `/monitor/events`, `/reports`, `/video_feed` | `Admin` | Overview, MJPEG stream, filtered crossing events, and Chart.js reports. |
+| `monitor` | `GET /api/stats`, `/api/events`, `/api/reports/summary`, `/api/reports/export.csv` | `Admin` | Real-time telemetry JSON, 3NF paginated events, and formula-safe CSV export. |
+| `pipeline` | `GET /pipeline/{runs,lines,sources}`, `/api/pipeline/runs` | `Admin` | Stream control UI, line calibration, and run history. |
+| `pipeline` | `POST /api/pipeline/{start,stop}`, `POST/PUT /api/pipeline/lines` | `Admin` | Start/stop background stream worker and update virtual gate lines. |
+| `experiments` | `GET /experiments`, `/api/experiments`, `/api/experiments/export.{csv,tex}` | `Admin` | Read-only `E1`–`E4` benchmark comparison + RFC 4180 CSV & Booktabs LaTeX export. |
 | `data_studio` | `GET /data/sessions`, `/vault`, `/annotate`, `/dataset` + `/api/data/*`, `/api/vault/*`, `/api/datasets*`, `/api/annotation-tasks*` | `Admin` | Session scan, Data Vault media/upload, CPU CVAT ZIP export/import, and dataset freeze. |
 | `models_ml` | `GET /models/{training,evaluation,registry}` + `/api/training/jobs*`, `/api/models/*`, `/api/evaluate/run` | `Admin` | Subprocess GPU training, curves/log tail, cancellation, 4-Gate runner, and live promotion. |
 | `admin` | `GET /admin/{users,health}`, `/settings` + `/api/admin/*`, `/api/settings` | `Admin` | RBAC user provisioning, lockout unlock, detector thresholds, and system health. |
-| `admin` | `GET /api/system/hardware` | `Viewer` | Detected host GPU/CPU/RAM and precision profile. |
+| `admin` | `GET /api/system/hardware` | `Admin` | Detected host GPU/CPU/RAM and precision profile. |
+
+Only the `Admin` role is provisioned or authorized. `0006` disables existing
+non-Admin accounts and removes their role rows; re-enable an account only after
+an Admin explicitly provisions it with the Admin role.

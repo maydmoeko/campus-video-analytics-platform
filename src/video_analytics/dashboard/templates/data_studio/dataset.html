@@ -261,6 +261,7 @@
             <th>Status</th>
             <th>Splits (T / V / E)</th>
             <th>Manifest SHA-256</th>
+            <th>Verification</th>
             <th class="text-end">Action</th>
           </tr>
         </thead>
@@ -276,6 +277,16 @@
             </td>
             <td>{{ d.split_counts.train }} / {{ d.split_counts.val }} / {{ d.split_counts.test }}</td>
             <td class="cva-muted small"><code>{{ d.manifest_sha256[:12] if d.manifest_sha256 else "—" }}</code></td>
+            <td>
+              {% if d.status == 'frozen' and d.manifest_verified %}
+              <span class="cva-soft-badge cva-icon-mint">Verified</span>
+              {% elif d.status == 'frozen' %}
+              <span class="cva-soft-badge cva-icon-peach" title="{{ d.verification_error or 'Manifest verification failed' }}">Unverified</span>
+              {% else %}
+              <span class="cva-muted small">Draft</span>
+              {% endif %}
+              {% if d.thesis_eval_ready %}<span class="cva-soft-badge cva-icon-sky">Thesis ready</span>{% endif %}
+            </td>
             <td class="text-end">
               {% if d.status != 'frozen' %}
               <button type="button" class="cva-btn-charcoal py-0 px-2 js-freeze-dataset" data-dataset-id="{{ d.dataset_id }}">
@@ -288,7 +299,7 @@
           </tr>
           {% else %}
           <tr>
-            <td colspan="6" class="text-center cva-muted py-3">No DB dataset versions yet — create a draft above before freezing.</td>
+            <td colspan="7" class="text-center cva-muted py-3">No DB dataset versions yet — create a draft above before freezing.</td>
           </tr>
           {% endfor %}
         </tbody>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 import shutil
 import zipfile
@@ -73,6 +74,21 @@ def _seed_three_split_dataset(ws: Path) -> Path:
             f"data/datasets/campus6/images/{stem}.jpg\n",
             encoding="utf-8",
         )
+    (ds_dir / "annotations_meta.json").write_text(
+        json.dumps(
+            {
+                "frames": {
+                    f"{stem}.jpg": {"label_source": "human", "reviewed": True}
+                    for stem in (
+                        "gateA_20261206_c01_f000001",
+                        "gateA_20261206_c02_f000001",
+                        "gateA_20261206_c03_f000001",
+                    )
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     return ds_dir
 
 

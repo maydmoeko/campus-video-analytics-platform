@@ -237,7 +237,7 @@
         </ul>
         {% endif %}
 
-        {% if current_user and current_user.can_operate %}
+        {% if current_user and current_user.is_admin %}
         <div class="cva-nav-group-label">Pipeline</div>
         <ul class="cva-nav-list">
           <li data-nav-item data-nav-keywords="pipeline runs stream start stop">
@@ -313,13 +313,6 @@
         </div>
         <div class="cva-muted text-truncate" style="font-size: 0.71rem;">
           {{ host_hw.cpu_cores_logical }}T · {{ host_hw.ram_installed_gb|round(0)|int }} GB RAM{% if host_hw.vram_gb %} · {{ host_hw.vram_gb }}G VRAM{% elif host_hw.display_gpu_name %} · {{ host_hw.display_vram_gb|round(0)|int if host_hw.display_vram_gb else '' }}G iGPU{% endif %}
-        </div>
-      </div>
-      {% elif current_user and current_user.can_operate %}
-      <div class="cva-sidebar-hw-card py-2 px-3">
-        <div class="d-flex align-items-center justify-content-between">
-          <span class="small fw-semibold">Pipeline Ops</span>
-          <span class="cva-soft-badge cva-icon-lavender">Operator</span>
         </div>
       </div>
       {% else %}

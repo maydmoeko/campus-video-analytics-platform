@@ -1,0 +1,20 @@
+schema_version: 1
+registry_version: campus-cameras-v1
+description: >-
+  Versioned camera geography used for reproducible solar-elevation metadata.
+  Replace provisional site coordinates with a surveyed camera point before
+  treating lighting buckets as verified.
+cameras:
+  gate_a_cam_01:
+    location_name: UCSY Main Entrance Gate A
+    timezone: Asia/Yangon
+    latitude: 17.00214
+    longitude: 96.09269
+    coordinates_verified: false
+    coordinate_precision: campus_centroid
+    coordinate_source: https://mapcarta.com/W447046964
+    coordinate_note: >-
+      OpenStreetMap university-way centroid, not a surveyed Gate A camera
+      location. Candidate solar elevations only until replaced and verified.
+    default_for_roots:
+      - data/datasets/video_records

@@ -31,7 +31,7 @@ make install-ml
 ## 3. Initialize Database & Seed Defaults
 
 ```bash
-# Create PostgreSQL database (if absent), apply Alembic 0001..0005, and seed roles/classes/lines
+# Create PostgreSQL database (if absent), apply Alembic 0001..0006, and seed Admin role/classes/lines
 make db-setup
 
 # Or step-by-step via the unified CLI:

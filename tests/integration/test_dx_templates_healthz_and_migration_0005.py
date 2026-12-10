@@ -301,7 +301,7 @@ class TestDxTemplatesHealthzAndMigration0005:
             ensure_sqlite_schema_and_views,
         )
 
-        assert EXPECTED_ALEMBIC_HEAD == "0005"
+        assert EXPECTED_ALEMBIC_HEAD == "0006"
 
         # 1. Test ensure_sqlite_schema_and_views & missing-view savepoint safety
         from video_analytics.storage.repositories import AnalyticsRepository

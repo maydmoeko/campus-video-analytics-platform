@@ -26,7 +26,7 @@ def register_cli_commands(app: Flask) -> None:
     @click.option(
         "--role",
         "role_name",
-        type=click.Choice(["Admin", "Operator", "Viewer"]),
+        type=click.Choice(["Admin"]),
         default="Admin",
         show_default=True,
     )

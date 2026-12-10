@@ -25,6 +25,10 @@ data/tracking_gt/*
 !data/tracking_gt/.gitkeep
 data/datasets/**/annotations_meta.json
 data/datasets/**/profile_report.json
+data/datasets/**/counts/
+data/reports/lighting_inventory.csv
+data/datasets/**/freeze_manifest.json
+data/datasets/**/.snapshots/
 *.mp4
 *.mov
 *.avi
@@ -35,4 +39,3 @@ data/datasets/**/profile_report.json
 note.txt
 LOCAL_RUN_NOTE.md
 .DS_Store
-

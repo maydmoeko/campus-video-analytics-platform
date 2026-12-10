@@ -1,6 +1,6 @@
 -- =====================================================================
 -- campus-video-analytics-platform : Full 4-Domain 21-Table ERD Schema
--- (PostgreSQL 13+, synced with Alembic migrations 0001..0005 & storage/models/)
+-- (PostgreSQL 13+, synced with Alembic migrations 0001..0006 & storage/models/)
 -- =====================================================================
 
 CREATE OR REPLACE FUNCTION set_modified_at() RETURNS trigger AS $$
@@ -19,13 +19,11 @@ CREATE TABLE roles (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     modified_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_roles_role_name UNIQUE (role_name),
-    CONSTRAINT ck_roles_role_name CHECK (role_name IN ('Admin', 'Operator', 'Viewer'))
+    CONSTRAINT ck_roles_role_name CHECK (role_name = 'Admin')
 );
 
 INSERT INTO roles (role_name, description) VALUES
-    ('Admin', 'Full access to pipeline, models, cameras, and user administration'),
-    ('Operator', 'Operate live streams, counting lines, and analytics exports'),
-    ('Viewer', 'Read-only access to live counters and historical traffic reports');
+    ('Admin', 'Full access to pipeline, models, cameras, and user administration');
 
 CREATE TABLE users (
     user_id                SERIAL PRIMARY KEY,

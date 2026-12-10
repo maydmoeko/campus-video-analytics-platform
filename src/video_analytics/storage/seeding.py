@@ -30,8 +30,6 @@ from video_analytics.storage.session import (
 
 DEFAULT_ROLES: tuple[tuple[str, str], ...] = (
     ("Admin", "Full access to pipeline, models, cameras, and user administration"),
-    ("Operator", "Operate live streams, counting lines, and analytics exports"),
-    ("Viewer", "Read-only access to live counters and historical traffic reports"),
 )
 
 
@@ -47,7 +45,7 @@ class SeedResult:
     tracker_name: str
     line_ids: tuple[int, ...]
     line_names: tuple[str, ...]
-    role_names: tuple[str, ...] = ("Admin", "Operator", "Viewer")
+    role_names: tuple[str, ...] = ("Admin",)
 
 
 def _default_repo_root() -> Path:

@@ -1,9 +1,6 @@
 """Domain 0 RBAC authentication, password hashing, and CSRF guards (`[REQ-CVA-10]`, `[REQ-010-04]`).
 
-Roles (`storage.models.Role`):
-  * `Admin`: Full pipeline, settings, user management, and YOLOv8 training access.
-  * `Operator`: Start/stop video streams, update thresholds & virtual counting lines, export CSV.
-  * `Viewer`: Read-only live MJPEG stream, real-time counters, historical Chart.js reports, CSV export.
+Only the `Admin` role exists. Every authenticated dashboard route requires Admin.
 """
 
 from __future__ import annotations
@@ -59,11 +56,6 @@ class AuthenticatedUser:
     def is_admin(self) -> bool:
         return self.role_name == "Admin"
 
-    @property
-    def can_operate(self) -> bool:
-        return self.role_name in {"Admin", "Operator"}
-
-
 def ensure_user(
     db_session: Session,
     *,
@@ -77,6 +69,8 @@ def ensure_user(
     clean_email = email.strip()
     if not clean_user or not clean_email or not password_plaintext:
         raise ValueError("username, email, and password_plaintext must be non-empty.")
+    if role_name != "Admin":
+        raise ValueError("Admin is the only supported user role.")
 
     pw_hash = generate_password_hash(password_plaintext)
     return AnalyticsRepository(db_session).upsert_user(
@@ -128,24 +122,6 @@ def bootstrap_users_from_env(
         )
         created_or_updated += 1
 
-    extra_specs = (
-        ("Operator", "DASHBOARD_OPERATOR_USER", "operator", "DASHBOARD_OPERATOR_PASSWORD"),
-        ("Viewer", "DASHBOARD_VIEWER_USER", "viewer", "DASHBOARD_VIEWER_PASSWORD"),
-    )
-    for role_name, user_env, default_uname, pw_env in extra_specs:
-        raw_pw = _env_or_dotenv(pw_env)
-        if not raw_pw or raw_pw.upper().startswith("CHANGE_ME"):
-            continue
-        decrypted_pw = decrypt_if_encrypted(raw_pw, env_file=env_file)
-        uname = _env_or_dotenv(user_env, default_uname) or default_uname
-        ensure_user(
-            db_session,
-            username=uname,
-            email=f"{uname}@ucsy.edu.mm",
-            password_plaintext=decrypted_pw,
-            role_name=role_name,
-        )
-        created_or_updated += 1
     return created_or_updated
 
 
@@ -294,6 +270,9 @@ def authenticate_login_attempt(
         db_session.flush()
         return None, retry_after
 
+    if str(role_name) != "Admin":
+        return None, throttle.record_ip_failure(client_ip, now, lockout_seconds)
+
     user_obj.last_login_at = now
     user_obj.failed_login_attempts = 0
     user_obj.locked_until = None
@@ -394,6 +373,13 @@ def login_required(view_func: Callable[..., Any]) -> Callable[..., Any]:
             if _wants_json_or_stream_error():
                 return jsonify({"error": "Authentication required."}), 401
             return redirect(url_for("auth.login", next=request.path))
+        if not user.is_admin:
+            flask_session.clear()
+            if _wants_json_or_stream_error():
+                return jsonify({"error": "Admin role required."}), 403
+            return render_template(
+                "errors/403.html", error_message="Admin role required."
+            ), 403
         if request.method in {"POST", "PUT", "PATCH", "DELETE"} and not verify_csrf():
             return jsonify({"error": "Invalid or missing CSRF token."}), 403
         return view_func(*args, **kwargs)
@@ -406,13 +392,15 @@ def roles_required(
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Enforce Domain 0 RBAC (`403 Forbidden` when user role is not in `allowed_roles`)."""
     allowed = frozenset(allowed_roles)
+    if allowed != frozenset({"Admin"}):
+        raise ValueError("Admin is the only supported dashboard role.")
 
     def _decorator(view_func: Callable[..., Any]) -> Callable[..., Any]:
         @login_required
         @functools.wraps(view_func)
         def _wrapped(*args: Any, **kwargs: Any) -> Response | Any:
             user: AuthenticatedUser = g.current_user
-            if user.role_name not in allowed:
+            if not user.is_admin:
                 from video_analytics.dashboard.errors import wants_json_response
 
                 if wants_json_response():

@@ -23,8 +23,8 @@ from video_analytics.common.security import decrypt_secret, is_encrypted_secret
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _SAFE_DB_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DEFAULT_DB_URL = "sqlite:///data/campus_monitoring_system.db"
-_ALEMBIC_REVISION_CHAIN: tuple[str, ...] = ("0001", "0002", "0003", "0004", "0005")
-EXPECTED_ALEMBIC_HEAD = "0005"
+_ALEMBIC_REVISION_CHAIN: tuple[str, ...] = ("0001", "0002", "0003", "0004", "0005", "0006")
+EXPECTED_ALEMBIC_HEAD = "0006"
 
 
 class DatabaseMigrationRequiredError(RuntimeError):

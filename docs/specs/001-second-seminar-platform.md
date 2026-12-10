@@ -24,7 +24,7 @@
   1. **Phase 1 (Dataset Frame Extraction & Split CLI):** Extract frames from `data/raw/video_records/<session>/*.mp4` at a configurable sampling FPS (`2`–`5` FPS) into `data/interim/frames/<session>/` with provenance filenames (`gateA_<YYYYMMDD>_<clip>_f<frame:06d>.jpg`), generate leakage-free `splits/{train,val,test}.txt` using relative paths, and keep all binary files (`*.mp4`, `*.jpg`, `*.pt`) on the filesystem (`DATA_DIR` / project root) rather than in the database.
   2. **Phase 2 (Model Training & `E1`–`E3` Evaluation Scripts):** Implement `scripts/train.py` and `scripts/evaluate.py` to run `YOLOv8n`, `YOLOv8s`, and `YOLOv8m` in `FP32` (`half=False` on GTX 1080) and record Precision, Recall, F1, `mAP@0.5`, `mAP@0.5:0.95`, `MOTA`, `IDF1`, `ID Switch Rate`, `Counting Accuracy`, and `FPS`.
   3. **Phase 3 (Core Detection, ByteTrack & Virtual Line Counting Pipeline + 4-Domain 3NF Storage):** Implement `common/`, `capture/`, `detection/`, `tracking/`, `counting/` (centroid side-change rule, each track ID counted at most once per direction `IN`/`OUT`), `storage/` (4-domain normalized SQLAlchemy models + Alembic migration compatibility from `[schema_full_erd.sql](../schema_full_erd.sql)`), and `pipeline/orchestrator.py`.
-  4. **Phase 4 (Flask Web Dashboard with MJPEG Stream, Live Counters, Chart.js Reports & RBAC):** Implement `dashboard/` using **Flask** (background worker thread + MJPEG `/video_feed` + REST endpoints + `HTML5/Bootstrap 5/Jinja2/Chart.js`), supporting 3 RBAC roles (`Admin`, `Operator`, `Viewer`), Dark-Mode SOC UI, bounding boxes + track IDs + virtual counting line overlay, real-time counter cards, historical Chart.js reports + CSV export, and background training/configuration controls.
+  4. **Phase 4 (Flask Web Dashboard with MJPEG Stream, Live Counters, Chart.js Reports & authorization):** Implement `dashboard/` using **Flask** (background worker thread + MJPEG `/video_feed` + REST endpoints + `HTML5/Bootstrap 5/Jinja2/Chart.js`), with Admin-only access, Dark-Mode SOC UI, bounding boxes + track IDs + virtual counting line overlay, real-time counter cards, historical Chart.js reports + CSV export, and background training/configuration controls.
 - **Non-Goals (Deferred to Third Seminar):**
   - Live hardware deployment on the physical Raspberry Pi 3 edge relay over campus LAN (`Experiment E4` live RTSP vs. relayed comparison is scheduled for the Third Seminar / Final Defense, though `capture/` keeps the stream URL interface ready).
   - Heavy React/Vue SPA rewrite (use server-rendered `Flask + HTML5 + Bootstrap 5 + Jinja2 + Vanilla JS + Chart.js` for rapid Second Seminar delivery).
@@ -59,8 +59,8 @@
   - **Then** it executes `decode -> detect -> track -> count -> store`, measures end-to-end `FPS` and `inference_ms`, draws bounding boxes, track IDs, and the virtual counting line onto the frame, and updates the live state snapshot without reloading model weights per frame.
 
 - **`[REQ-CVA-10]` (Flask Web Dashboard, MJPEG Streaming & RBAC Authorization):**
-  - **Given** the Flask web dashboard application (`src/video_analytics/dashboard/app.py`) with seeded roles (`Admin`, `Operator`, `Viewer`),
-  - **When** an unauthenticated user requests dashboard pages or `/api/stats`, they are redirected/rejected (`302`/`401`); when a `Viewer` attempts a `POST` to `/api/settings` or `/api/train`, they receive `403 Forbidden`; and when an authenticated user accesses `/`, `/api/stats`, `/video_feed`, or `/api/reports/export.csv`,
+  - **Given** the Flask web dashboard application (`src/video_analytics/dashboard/app.py`) with the sole `Admin` role,
+  - **When** an unauthenticated user requests dashboard pages or `/api/stats`, they are redirected/rejected (`302`/`401`); a non-Admin account receives `403 Forbidden` on all authenticated dashboard routes; and when an Admin accesses `/`, `/api/stats`, `/video_feed`, or `/api/reports/export.csv`,
   - **Then** the Flask app serves the Dark-Mode UI, live JSON counters (`IN`/`OUT` by class, active inside campus count, `FPS`), `multipart/x-mixed-replace` MJPEG frames from the background pipeline worker, and downloadable CSV traffic reports.
 
 ---
@@ -72,7 +72,7 @@
   - `Feature / business logic` (`VirtualLineCounter`, `PipelineOrchestrator`, `prepare_dataset.py`)
   - `Database schema / ORM models` (`storage/models.py`, `storage/repository.py`, 4-domain schema)
   - `API contract & Web routes` (`dashboard/app.py` Flask routes: `/video_feed`, `/api/stats`, `/api/train`, `/api/settings`)
-  - `Authentication / authorization / input validation` (RBAC login & role decorators for `Admin`, `Operator`, `Viewer`)
+  - `Authentication / authorization / input validation` (Admin-only login & authorization guards)
 
 ---
 
@@ -103,7 +103,7 @@ flowchart TB
     end
 
     subgraph Layer2["2. Flask Web & API Layer (dashboard/)"]
-        AUTH["Session Auth & RBAC Guard\n(Domain 0: Admin | Operator | Viewer)"]
+        AUTH["Session Auth & Authorization Guard\n(Domain 0: Admin only)"]
         STREAM["GET /video_feed\n(Flask Response multipart/x-mixed-replace MJPEG)"]
         API["REST Endpoints\n(/api/stats, /api/events, /api/train, /api/settings)"]
     end
@@ -127,7 +127,7 @@ flowchart TB
 ```
 
 - **4-Domain Relational Architecture (`[schema_full_erd.sql](../schema_full_erd.sql)`):**
-  - **Domain 0 (`roles`, `users`):** Manages RBAC (`Admin`, `Operator`, `Viewer`) and user foreign keys (`datasets.created_by`, `evaluation_runs.executed_by`).
+  - **Domain 0 (`roles`, `users`):** Manages the sole `Admin` role and user foreign keys (`datasets.created_by`, `evaluation_runs.executed_by`).
   - **Domain 1 (`edge_devices`, `cameras`, `object_classes`, `model_versions`, `counting_lines`, `tracks`, `detection_events`):** Core operational pipeline tables in 3NF.
   - **Domain 2 (`datasets`, `annotators`, `annotations`, `dataset_splits`):** Ground-truth annotations and split manifests with relative file paths.
   - **Domain 3 (`hardware_configs`, `evaluation_runs`, `evaluation_metrics_by_class`, `count_validations`):** Thesis benchmark and counting accuracy records (`E1`–`E4`).
@@ -171,7 +171,7 @@ flowchart TB
   1. **Phase 1:** `common/` (`config.py`, `logging.py`) + `scripts/prepare_dataset.py` (frame extraction CLI with relative paths) + unit tests (`[REQ-CVA-05]`, `[REQ-CVA-06]`).
   2. **Phase 2:** `counting/`, `detection/`, `tracking/`, `capture/` + unit tests (`[REQ-CVA-07]`).
   3. **Phase 3:** `storage/` (`models.py` covering all 4 domains, `repository.py`, `session.py`), `pipeline/orchestrator.py`, `scripts/{seed_db.py,train.py,evaluate.py,run_pipeline.py}` + integration tests (`[REQ-CVA-08]`, `[REQ-CVA-09]`).
-  4. **Phase 4:** `dashboard/` (`app.py`, `routes/`, `templates/`, `static/`) with Flask RBAC (`Admin`, `Operator`, `Viewer`), MJPEG `/video_feed`, `/api/stats`, and CSV export + integration tests (`[REQ-CVA-10]`).
+  4. **Phase 4:** `dashboard/` (`app.py`, `routes/`, `templates/`, `static/`) with Admin-only Flask authorization, MJPEG `/video_feed`, `/api/stats`, and CSV export + integration tests (`[REQ-CVA-10]`).
 - **Rollback Procedure:** Each phase is self-contained and verified by `python -m unittest`; any phase can be reverted cleanly via `git revert` without affecting raw dataset files in `data/raw/`.
 
 ---
@@ -180,7 +180,7 @@ flowchart TB
 
 - **Resolved Decisions (`HTA`):**
   1. **Web Framework:** Confirmed **Flask** (with background worker thread + MJPEG `/video_feed` + REST endpoints + `Jinja2/Bootstrap 5/Chart.js`).
-  2. **Database & Storage:** Confirmed **4-Domain Normalized Schema** (`Domain 0` `roles`/`users` with `'Admin' | 'Operator' | 'Viewer'`, `Domain 1` Core Operational, `Domain 2` Dataset & Annotation with `created_by`, `Domain 3` Evaluation & Benchmark with `executed_by`), **PostgreSQL + Alembic** primary / **SQLite** local & test compatibility, and **relative file paths** on disk (zero binary BLOBs in DB).
+  2. **Database & Storage:** Confirmed **4-Domain Normalized Schema** (`Domain 0` `roles`/`users` with only `Admin`, `Domain 1` Core Operational, `Domain 2` Dataset & Annotation with `created_by`, `Domain 3` Evaluation & Benchmark with `executed_by`), **PostgreSQL + Alembic** primary / **SQLite** local & test compatibility, and **relative file paths** on disk (zero binary BLOBs in DB).
 
 - **Human Approval:**
   - [ ] Approved by `HTA` on `2026-11-10`

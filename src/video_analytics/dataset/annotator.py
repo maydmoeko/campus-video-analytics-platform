@@ -43,11 +43,11 @@ from video_analytics.common.config import (
 )
 from video_analytics.common.paths import ProjectPaths
 from video_analytics.dataset.curation import (
-    assign_leakage_free_splits,
-    extract_session_group,
+    build_segment_split_plan,
     infer_condition_tag,
     profile_dataset,
     render_profile_markdown,
+    validate_split_anti_leakage,
 )
 from video_analytics.dataset.cvat_bridge import import_cvat_yolo_zip
 from video_analytics.dataset.vault import format_vault_display_label
@@ -252,6 +252,8 @@ class AnnotationStudioService:
         sample_fps: float = 2.0,
         camera_prefix: str = "gateA",
         condition: str = "day",
+        lighting_bucket: str | None = None,
+        time_of_day_subtag: str | None = None,
         jpeg_quality: int = 95,
         max_extracted_per_clip: int = 250,
     ) -> dict[str, Any]:
@@ -273,6 +275,8 @@ class AnnotationStudioService:
                 sample_fps=sample_fps,
                 camera_prefix=camera_prefix,
                 condition=condition,
+                lighting_bucket=lighting_bucket,
+                time_of_day_subtag=time_of_day_subtag,
                 jpeg_quality=jpeg_quality,
                 max_extracted=max_extracted_per_clip,
             )
@@ -291,6 +295,9 @@ class AnnotationStudioService:
             "condition": first["condition"],
             "extracted_count": len(all_extracted),
             "extracted_images": all_extracted,
+            "timestamp_warning_count": sum(
+                int(result.get("timestamp_warning_count") or 0) for result in clip_results
+            ),
             "clips": clip_results,
             "clip_results": clip_results,
         }
@@ -393,6 +400,8 @@ class AnnotationStudioService:
         sample_fps: float = 2.0,
         camera_prefix: str = "gateA",
         condition: str = "day",
+        lighting_bucket: str | None = None,
+        time_of_day_subtag: str | None = None,
         jpeg_quality: int = 95,
         max_extracted: int = 250,
         clip_id: int | None = None,
@@ -400,6 +409,16 @@ class AnnotationStudioService:
         """Sample frames from a CCTV `.mp4` clip at `stride = max(1, round(native_fps / sample_fps))`."""
         video_file, rel_posix = self._resolve_repo_video(video_rel_path)
         norm_cond = _normalize_condition(condition)
+        # Legacy condition tags such as ``night`` remain valid environmental
+        # metadata, while the lighting taxonomy uses only the two primary
+        # buckets. Map legacy dark-condition tags to the new bucket here.
+        default_lighting = "low_light" if norm_cond in {"night", "low_light", "twilight"} else "day"
+        norm_lighting = str(lighting_bucket or default_lighting).strip().lower()
+        if norm_lighting not in {"day", "low_light"}:
+            raise ConfigValidationError("lighting_bucket must be 'day' or 'low_light'.")
+        norm_subtag = str(time_of_day_subtag or "").strip().lower() or None
+        if norm_subtag not in {None, "afternoon"}:
+            raise ConfigValidationError("time_of_day_subtag must be empty or 'afternoon'.")
         if sample_fps <= 0.0:
             raise ConfigValidationError(f"sample_fps must be > 0, got {sample_fps}")
 
@@ -409,6 +428,7 @@ class AnnotationStudioService:
             video_file,
             clip_id=clip_id,
         )
+        stable_clip_id = "clip_" + hashlib.sha256(rel_posix.encode("utf-8")).hexdigest()[:16]
 
         cap = cv2.VideoCapture(str(video_file))
         if not cap.isOpened():
@@ -423,6 +443,10 @@ class AnnotationStudioService:
                 else (detected_fps if 0.0 < detected_fps <= 240.0 else 25.0)
             )
             stride = max(1, int(round(eff_native_fps / float(sample_fps))))
+            frame_count = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+            clip_duration_s = (
+                frame_count / eff_native_fps if frame_count > 0 and eff_native_fps > 0 else None
+            )
 
             self._ensure_dirs()
             meta = self.load_metadata()
@@ -441,6 +465,15 @@ class AnnotationStudioService:
                     if not ok or frame is None:
                         break
                     h, w = frame.shape[:2]
+                    pos_msec = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
+                    calculated_t_sec = frame_idx / eff_native_fps
+                    if pos_msec >= 0.0 and pos_msec > 0.0:
+                        t_sec = pos_msec / 1000.0
+                        timestamp_source = "cap_pos_msec"
+                    else:
+                        t_sec = calculated_t_sec
+                        timestamp_source = "frame_index_over_native_fps"
+                    timestamp_delta_s = abs(t_sec - calculated_t_sec)
                     fname = f"{safe_cam}_{date_tok}_{clip_tok}_{norm_cond}_f{frame_idx:06d}.jpg"
                     dst_img = self.images_dir / fname
                     cv2.imwrite(
@@ -453,7 +486,10 @@ class AnnotationStudioService:
 
                     existing = frames_meta.get(fname) or {}
                     frames_meta[fname] = {
+                        **existing,
                         "condition": existing.get("condition", norm_cond),
+                        "lighting_bucket": norm_lighting,
+                        "time_of_day_subtag": norm_subtag,
                         "is_hard_negative": bool(existing.get("is_hard_negative", False)),
                         "annotated": bool(existing.get("annotated", False)),
                         "box_count": int(existing.get("box_count", 0)),
@@ -461,12 +497,23 @@ class AnnotationStudioService:
                         "height": int(h),
                         "native_fps": round(eff_native_fps, 2),
                         "sample_fps": round(float(sample_fps), 2),
+                        "frame_index": int(frame_idx),
+                        "t_sec": round(float(t_sec), 6),
+                        "timestamp_source": timestamp_source,
+                        "timestamp_delta_s": round(timestamp_delta_s, 6),
+                        "timestamp_warning": timestamp_delta_s > 0.05,
+                        "clip_duration_s": round(clip_duration_s, 6) if clip_duration_s else None,
+                        "clip_id": stable_clip_id,
                         "source_video": rel_posix,
                         "updated_at_utc": now_iso,
                     }
                     extracted_names.append(fname)
                 frame_idx += 1
 
+            if not extracted_names:
+                raise ConfigValidationError(
+                    f"Selected clip produced no sampled frames: {rel_posix}"
+                )
             self._save_metadata(meta)
         finally:
             cap.release()
@@ -477,6 +524,14 @@ class AnnotationStudioService:
             "sample_fps": round(float(sample_fps), 2),
             "stride": stride,
             "condition": norm_cond,
+            "lighting_bucket": norm_lighting,
+            "time_of_day_subtag": norm_subtag,
+            "clip_id": stable_clip_id,
+            "clip_duration_s": round(clip_duration_s, 6) if clip_duration_s else None,
+            "timestamp_warning_count": sum(
+                bool((meta.get("frames", {}).get(name) or {}).get("timestamp_warning"))
+                for name in extracted_names
+            ),
             "extracted_count": len(extracted_names),
             "extracted_images": extracted_names,
         }
@@ -673,6 +728,15 @@ class AnnotationStudioService:
                     "width": m.get("width"),
                     "height": m.get("height"),
                     "source_video": m.get("source_video"),
+                    "clip_id": m.get("clip_id") or m.get("source_video"),
+                    "frame_index": m.get("frame_index"),
+                    "t_sec": m.get("t_sec"),
+                    "native_fps": m.get("native_fps"),
+                    "sample_fps": m.get("sample_fps"),
+                    "lighting_bucket": m.get("lighting_bucket"),
+                    "time_of_day_subtag": m.get("time_of_day_subtag"),
+                    "split": m.get("split"),
+                    "split_group": m.get("split_group"),
                 }
             )
         return items
@@ -893,10 +957,13 @@ class AnnotationStudioService:
         image_names: Sequence[str],
         *,
         reviewed: bool = True,
+        provenance: str = "human",
     ) -> dict[str, Any]:
         """Mark one or more labeled frames as human-reviewed (`[REQ-014-03]`)."""
         if not image_names:
             raise ConfigValidationError("Provide at least one frame image filename to review.")
+        if provenance not in {"human", "bulk_accepted"}:
+            raise ConfigValidationError("provenance must be 'human' or 'bulk_accepted'.")
         self._ensure_dirs()
         meta = self.load_metadata()
         frames_meta = meta.setdefault("frames", {})
@@ -918,7 +985,8 @@ class AnnotationStudioService:
                 "annotated": True,
                 "is_hard_negative": bool(prev.get("is_hard_negative", len(boxes) == 0)),
                 "box_count": len(boxes),
-                "label_source": prev_source if prev_source in {"auto", "human", "imported"} else "human",
+                "label_source": provenance,
+                "reviewed_by_action": provenance,
                 "reviewed": bool(reviewed),
                 "reviewed_at_utc": now_iso if reviewed else None,
                 "updated_at_utc": now_iso,
@@ -937,6 +1005,9 @@ class AnnotationStudioService:
         self,
         *,
         exclude_unlabeled: bool = True,
+        seed: int = 42,
+        segment_seconds: int = 60,
+        boundary_trim_seconds: int = 5,
     ) -> dict[str, Any]:
         """Rebuild leakage-free `train/val/test` splits, `data.yaml`, and 6-point health report (`[REQ-015-06]`)."""
         self._ensure_dirs()
@@ -976,7 +1047,34 @@ class AnnotationStudioService:
             rel_images = discovered_rel
             excluded_unlabeled = 0
 
-        splits = assign_leakage_free_splits(rel_images)
+        metadata = self.load_metadata()
+        frames_meta = metadata.setdefault("frames", {})
+        split_plan = build_segment_split_plan(
+            rel_images,
+            frames_meta,
+            seed=seed,
+            segment_seconds=segment_seconds,
+            boundary_trim_seconds=boundary_trim_seconds,
+        )
+        splits = split_plan["splits"]
+        time_block_map: dict[str, str] = {}
+        for image_name, frame_meta in frames_meta.items():
+            group_key = str(frame_meta.get("split_group") or "")
+            if group_key:
+                time_block_map[image_name] = group_key
+                time_block_map[Path(image_name).stem] = group_key
+        validate_split_anti_leakage(
+            splits,
+            time_block_map=time_block_map,
+            repo_root=self.repo_root,
+            max_hamming=4,
+        )
+        metadata["split_parameters"] = split_plan["split_parameters"]
+        metadata["realized_split_ratios"] = split_plan["realized_ratios"]
+        metadata["coverage_gaps"] = split_plan["coverage_gaps"]
+        metadata["clip_split_coverage"] = split_plan["clip_split_coverage"]
+        metadata["clip_coverage_warnings"] = split_plan["clip_coverage_warnings"]
+        self._save_metadata(metadata)
         for sp_name in ("train", "val", "test"):
             rows = splits[sp_name]
             self._split_file(sp_name).write_text(
@@ -1017,25 +1115,34 @@ class AnnotationStudioService:
         )
         report["hard_negative_frames"] = hard_neg_count
 
-        clip_groups = sorted(
-            {
-                extract_session_group(p)
-                for p in rel_images
-                if extract_session_group(p) != "web"
-            }
-        )
-        clip_group_count = len(clip_groups)
-        split_warning: str | None = None
-        if 0 < clip_group_count < 3:
+        clip_group_count = len(split_plan["clip_segment_counts"])
+        split_warning = None
+        if split_plan["sparse_clips"]:
             split_warning = (
-                f"Only {clip_group_count} distinct clip group(s) are labeled "
-                f"(train={report['splits']['train']}, val={report['splits']['val']}, test={report['splits']['test']}). "
-                "Sample and label frames from at least 3 distinct Source Clips so train, val, and test "
-                "splits are all populated without session leakage."
+                f"{len(split_plan['sparse_clips'])} clip(s) have fewer than 10 sampled time segments; "
+                "class and lighting coverage may be limited."
             )
         report["clip_group_count"] = clip_group_count
+        report["clip_segment_counts"] = split_plan["clip_segment_counts"]
+        report["clip_split_coverage"] = split_plan["clip_split_coverage"]
+        report["clip_coverage_warnings"] = split_plan["clip_coverage_warnings"]
+        report["sparse_clips"] = split_plan["sparse_clips"]
         report["excluded_unlabeled_count"] = excluded_unlabeled
         report["split_warning"] = split_warning
+        report["split_parameters"] = split_plan["split_parameters"]
+        report["realized_split_ratios"] = split_plan["realized_ratios"]
+        report["split_ratio_deltas"] = split_plan["ratio_deltas"]
+        report["boundary_buffer_count"] = split_plan["buffer_count"]
+        report["coverage_gaps"] = split_plan["coverage_gaps"]
+        report["timestamp_warning_count"] = sum(
+            bool(item.get("timestamp_warning")) for item in meta_frames.values()
+        )
+        report["class_coverage_warnings"] = [
+            f"{split_name} has no {class_name} instances"
+            for split_name, classes in report.get("class_distribution", {}).get("by_split", {}).items()
+            for class_name, count in classes.items()
+            if split_name in {"val", "test"} and not count
+        ]
 
         (self.dataset_dir / "profile_report.json").write_text(
             json.dumps(report, indent=2),
@@ -1053,6 +1160,9 @@ class AnnotationStudioService:
             "excluded_unlabeled_count": excluded_unlabeled,
             "unlabeled_images": unlabeled_names[:50],
             "clip_group_count": clip_group_count,
+            "clip_segment_counts": split_plan["clip_segment_counts"],
+            "clip_split_coverage": split_plan["clip_split_coverage"],
+            "clip_coverage_warnings": split_plan["clip_coverage_warnings"],
             "split_warning": split_warning,
             "split_guidance": split_warning,
             "total_boxes": report["total_boxes"],
@@ -1062,6 +1172,11 @@ class AnnotationStudioService:
                 report["near_duplicates"]["session_split_overlaps"]
             ),
             "annotation_issues": report["annotation_issues"]["total"],
+            "realized_split_ratios": split_plan["realized_ratios"],
+            "boundary_buffer_count": split_plan["buffer_count"],
+            "coverage_gaps": split_plan["coverage_gaps"],
+            "class_coverage_warnings": report["class_coverage_warnings"],
+            "split_parameters": split_plan["split_parameters"],
         }
 
     def import_direct_yolo_zip(
@@ -1143,4 +1258,3 @@ class AnnotationStudioService:
             "reviewed": bool(mark_reviewed),
             "quarantined": imp_res["quarantined"],
         }
-

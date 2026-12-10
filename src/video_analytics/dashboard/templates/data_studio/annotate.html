@@ -26,6 +26,16 @@
   </div>
 </div>
 
+<div class="cva-card mb-3">
+  <div class="cva-card-header d-flex align-items-center gap-2">
+    {{ icon('check', 15) }} <span>Manual Crossing Events</span>
+    <span class="cva-muted small">Read-only audit summary</span>
+  </div>
+  <div class="p-3">
+    <div id="countEventSummary" class="small mt-2" aria-live="polite"></div>
+  </div>
+</div>
+
 <!-- Row 1: Source Clip Frame Sampler & COCO Auto-Label Toolbars -->
 <div class="row g-3 mb-3">
   <div class="col-xl-7">
@@ -89,11 +99,25 @@
               value="{{ routing_ctx.fps_profile.sample_fps }}" class="form-control form-control-sm" required>
           </div>
           <div class="col-4 col-md-3">
-            <label for="extractConditionSelect" class="cva-field-label">Condition</label>
+            <label for="extractConditionSelect" class="cva-field-label">Frame tag</label>
             <select id="extractConditionSelect" class="form-select form-select-sm">
               {% for cond in conditions %}
               <option value="{{ cond }}">{{ cond|replace('_', ' ') }}</option>
               {% endfor %}
+            </select>
+          </div>
+          <div class="col-6 col-md-3">
+            <label for="lightingBucketSelect" class="cva-field-label">Lighting bucket</label>
+            <select id="lightingBucketSelect" class="form-select form-select-sm">
+              <option value="day">Day</option>
+              <option value="low_light">Low-light</option>
+            </select>
+          </div>
+          <div class="col-6 col-md-3">
+            <label for="timeOfDaySubtagSelect" class="cva-field-label">Time sub-tag</label>
+            <select id="timeOfDaySubtagSelect" class="form-select form-select-sm">
+              <option value="">None</option>
+              <option value="afternoon">Afternoon</option>
             </select>
           </div>
           <input id="extractPrefixInput" type="hidden" value="gateA">
@@ -214,7 +238,7 @@
             <span>Accept</span>
           </button>
           <button type="button" id="acceptAllFramesReviewBtn" class="cva-btn-ghost py-1 px-2 small"
-            title="Mark all labeled frames as human-reviewed" aria-label="Accept all labeled frames">
+            title="Bulk accept labeled frames; val/test still require individual human review" aria-label="Bulk accept all labeled frames">
             <span>Accept All</span>
           </button>
           <button type="button" id="prevFrameBtn" class="cva-btn-ghost py-1 px-2" title="Previous frame (Left Arrow)"

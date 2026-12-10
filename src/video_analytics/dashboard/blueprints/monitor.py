@@ -215,7 +215,7 @@ def api_monitor_source_preview() -> tuple[Response, int] | Response:
 
 
 @monitor_bp.post("/api/monitor/cameras")
-@roles_required("Admin", "Operator")
+@roles_required("Admin")
 def api_register_monitor_camera() -> tuple[Response, int]:
     """Register an RTSP or Clip camera with a default gate counting line (`[REQ-015-02]`)."""
     container = get_container()

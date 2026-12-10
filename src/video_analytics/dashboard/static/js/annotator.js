@@ -157,6 +157,22 @@
     const framePrevPageBtn = document.getElementById("framePrevPageBtn");
     const frameNextPageBtn = document.getElementById("frameNextPageBtn");
     const framePageReadout = document.getElementById("framePageReadout");
+    const countEventSummary = document.getElementById("countEventSummary");
+
+    async function refreshCountEventSummary() {
+      if (!countEventSummary) return;
+      const resp = await apiJson("/api/annotate/count-events", "GET");
+      if (!resp.ok) {
+        countEventSummary.textContent = resp.data.error || "Could not load event sidecar summary.";
+        return;
+      }
+      const rows = resp.data.events || [];
+      countEventSummary.textContent = rows.length
+        ? rows.map((row) => row.clip_id + ": " + row.event_count + " events · " + row.sha256.slice(0, 12)).join(" | ")
+        : "No count-event CSVs imported.";
+    }
+
+    refreshCountEventSummary();
 
     function isFrameLabeled(fr) {
       return Boolean(fr && fr.has_label_file);
@@ -686,9 +702,9 @@
         return;
       }
       const src = fr.label_source || "curated";
-      const rev = Boolean(fr.reviewed);
+      const rev = Boolean(fr.reviewed) && src === "human";
       const emptyTag = !(fr.boxes || []).length ? " · Empty" : "";
-      activeFrameProvBadge.textContent = (rev ? src + " · Reviewed" : src + " · Needs Review") + emptyTag;
+      activeFrameProvBadge.textContent = (rev ? "human · Individually reviewed" : src + " · Needs individual review") + emptyTag;
       activeFrameProvBadge.className = "cva-soft-badge " + (rev ? "cva-icon-mint" : "cva-icon-lavender");
       if (acceptFrameBtn) acceptFrameBtn.disabled = isBusy || rev;
     }
@@ -948,6 +964,8 @@
         const srcVal = (videoInput && videoInput.value.trim()) || "";
         const sampleFps = Number(sampleFpsInput ? sampleFpsInput.value : 2);
         const condition = document.getElementById("extractConditionSelect").value || "day";
+        const lightingBucket = document.getElementById("lightingBucketSelect").value || "day";
+        const timeOfDaySubtag = document.getElementById("timeOfDaySubtagSelect").value || "";
 
         if (!checkedBatch.length && !srcVal) {
           setFeedback("Select a Source Clip first before extracting frames.", true);
@@ -956,8 +974,8 @@
 
         const rawNative = nativeFpsInput && nativeFpsInput.value ? Number(nativeFpsInput.value) : null;
         const payload = checkedBatch.length
-          ? { video_paths: checkedBatch, sample_fps: sampleFps, condition: condition }
-          : { video_path: srcVal, native_fps: rawNative, sample_fps: sampleFps, condition: condition };
+          ? { video_paths: checkedBatch, sample_fps: sampleFps, condition: condition, lighting_bucket: lightingBucket, time_of_day_subtag: timeOfDaySubtag }
+          : { video_path: srcVal, native_fps: rawNative, sample_fps: sampleFps, condition: condition, lighting_bucket: lightingBucket, time_of_day_subtag: timeOfDaySubtag };
 
         setBusy(
           true,
@@ -978,8 +996,8 @@
           setBusy(false);
           setFeedback(
             clipsCnt > 1
-              ? "Extracted " + cnt + " frames across " + clipsCnt + " source clips using probed clip FPS."
-              : "Extracted " + cnt + " frames (probed " + Number(res.data.native_fps || rawNative || 0).toFixed(2) + " FPS, stride ×" + (res.data.stride || 1) + ").",
+              ? "Extracted " + cnt + " frames across " + clipsCnt + " source clips using probed clip FPS. " + Number(res.data.timestamp_warning_count || 0) + " timestamp warning(s)."
+              : "Extracted " + cnt + " frames (probed " + Number(res.data.native_fps || rawNative || 0).toFixed(2) + " FPS, stride ×" + (res.data.stride || 1) + "). " + Number(res.data.timestamp_warning_count || 0) + " timestamp warning(s).",
             false
           );
         } finally {
@@ -1062,13 +1080,14 @@
       });
     }
 
-    async function markFramesReviewed(targetImages) {
+    async function markFramesReviewed(targetImages, bulkAccept) {
       if (isBusy || !targetImages.length) return;
-      setBusy(true, "Marking " + targetImages.length + " frame(s) as human-reviewed...");
+      setBusy(true, (bulkAccept ? "Bulk accepting " : "Individually reviewing ") + targetImages.length + " frame(s)...");
       try {
         const res = await apiJson("/api/annotate/review", "POST", {
           images: targetImages,
           reviewed: true,
+          bulk_accept: Boolean(bulkAccept),
         });
         if (!res.ok) {
           setFeedback(res.data.error || "Review update failed.", true);
@@ -1076,7 +1095,12 @@
         }
         await refreshFrames();
         setBusy(false);
-        setFeedback("Marked " + res.data.reviewed_count + " frame(s) as human-reviewed.", false);
+        setFeedback(
+          bulkAccept
+            ? "Bulk accepted " + res.data.reviewed_count + " frame(s). Val/test frames still need individual review."
+            : "Individually reviewed " + res.data.reviewed_count + " frame(s).",
+          false
+        );
       } finally {
         setBusy(false);
       }
@@ -1092,13 +1116,13 @@
     if (acceptAllFramesBtn) {
       acceptAllFramesBtn.addEventListener("click", function () {
         const pending = frames
-          .filter((f) => f.has_label_file && !f.reviewed)
+          .filter((f) => f.has_label_file && !(f.reviewed && f.label_source === "human"))
           .map((f) => f.image_name);
         if (!pending.length) {
-          setFeedback("All labeled frames are already marked human-reviewed.", false);
+          setFeedback("All labeled frames have individual human review.", false);
           return;
         }
-        markFramesReviewed(pending);
+        markFramesReviewed(pending, true);
       });
     }
 
@@ -1120,6 +1144,19 @@
           }
           if (res.data.split_guidance) {
             msg += " Note: " + res.data.split_guidance;
+          }
+          if (res.data.realized_split_ratios) {
+            const ratios = res.data.realized_split_ratios;
+            msg += " Realized ratio: " + Math.round(ratios.train * 100) + "/" + Math.round(ratios.val * 100) + "/" + Math.round(ratios.test * 100) + "%.";
+          }
+          if (res.data.coverage_gaps && res.data.coverage_gaps.length) {
+            msg += " Coverage gaps: " + res.data.coverage_gaps.join(", ") + ".";
+          }
+          if (res.data.class_coverage_warnings && res.data.class_coverage_warnings.length) {
+            msg += " Class coverage warnings: " + res.data.class_coverage_warnings.length + ".";
+          }
+          if (res.data.clip_coverage_warnings && res.data.clip_coverage_warnings.length) {
+            msg += " Clip split coverage warnings: " + res.data.clip_coverage_warnings.length + ".";
           }
           setFeedback(msg, false);
         } finally {

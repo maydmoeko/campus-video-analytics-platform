@@ -21,6 +21,8 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import tempfile
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Mapping, Sequence
 
 import cv2
@@ -29,6 +31,7 @@ import yaml
 
 from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES
 from video_analytics.common.paths import ProjectPaths, resolve_dataset_roots
+from video_analytics.dataset.count_events import count_sidecar_manifest
 
 
 def _resolve_curation_layout(
@@ -75,6 +78,7 @@ _CONDITION_TOKENS = (
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _BOUND_EPS = 1e-4
 _MIN_BOX_PX_AT_640 = 4.0
+_FRAME_INDEX_RE = re.compile(r"(?:^|_)f(?P<index>\d{6})$")
 
 # 256-entry byte popcount lookup table for vectorized uint64 Hamming distance
 _POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
@@ -280,6 +284,277 @@ def assign_leakage_free_splits(
         else:
             splits["test"].extend(groups[key])
     return splits
+
+
+def build_segment_split_plan(
+    rel_image_paths: Sequence[str],
+    frame_metadata: dict[str, dict[str, Any]],
+    *,
+    seed: int = 42,
+    ratios: tuple[float, float, float] = (0.64, 0.20, 0.16),
+    segment_seconds: int = 60,
+    boundary_trim_seconds: int = 5,
+    ratio_tolerance: float = 0.02,
+) -> dict[str, Any]:
+    """Backfill timestamps and assign deterministic clip-time segments to split groups."""
+    if segment_seconds <= 0 or boundary_trim_seconds < 0:
+        raise ValueError("Segment and trim durations must be positive/non-negative.")
+    if len(ratios) != 3 or abs(sum(ratios) - 1.0) > 1e-9:
+        raise ValueError("Split ratios must contain train/val/test values that sum to 1.")
+    groups: dict[str, list[tuple[str, float, str, int]]] = defaultdict(list)
+    legacy_train: list[str] = []
+    web_train: list[str] = []
+    clip_segment_sets: dict[str, set[int]] = defaultdict(set)
+    total_images = len(set(rel_image_paths))
+
+    for rel in sorted(set(str(item).replace("\\", "/") for item in rel_image_paths)):
+        name = Path(rel).name
+        meta = frame_metadata.setdefault(name, {})
+        clip_id = str(meta.get("clip_id") or "").strip()
+        source_video = str(meta.get("source_video") or "").replace("\\", "/").strip()
+        raw_t_sec = meta.get("t_sec")
+        try:
+            t_sec = float(raw_t_sec) if raw_t_sec is not None else float("nan")
+        except (TypeError, ValueError):
+            t_sec = float("nan")
+        if not clip_id and source_video:
+            clip_id = "clip_" + hashlib.sha256(source_video.encode("utf-8")).hexdigest()[:16]
+            meta["clip_id"] = clip_id
+        if not (t_sec >= 0.0 and t_sec < float("inf")):
+            match = _FRAME_INDEX_RE.search(Path(name).stem)
+            try:
+                native_fps = float(meta.get("native_fps") or 0.0)
+            except (TypeError, ValueError):
+                native_fps = 0.0
+            if match and source_video and native_fps > 0:
+                frame_index = int(match.group("index"))
+                t_sec = frame_index / native_fps
+                meta["frame_index"] = frame_index
+                meta["t_sec"] = round(t_sec, 6)
+                meta["timestamp_source"] = "legacy_filename_frame_index_over_native_fps"
+                if not clip_id:
+                    clip_id = "clip_" + hashlib.sha256(source_video.encode("utf-8")).hexdigest()[:16]
+                    meta["clip_id"] = clip_id
+            else:
+                meta["split"] = "train"
+                meta["split_group"] = "legacy"
+                legacy_train.append(rel)
+                continue
+        if not clip_id:
+            meta["split"] = "train"
+            meta["split_group"] = "legacy"
+            legacy_train.append(rel)
+            continue
+        if extract_session_group(rel) == "web":
+            meta["split"] = "train"
+            meta["split_group"] = "web"
+            web_train.append(rel)
+            continue
+        segment_id = int(t_sec // segment_seconds)
+        split_group = f"{clip_id}#{segment_id}"
+        groups[split_group].append((rel, t_sec, clip_id, segment_id))
+        clip_segment_sets[clip_id].add(segment_id)
+        meta["frame_index"] = meta.get("frame_index")
+        meta["t_sec"] = round(t_sec, 6)
+        meta["clip_id"] = clip_id
+        meta["split_group"] = split_group
+
+    target_counts = [total_images * ratio for ratio in ratios]
+    split_names = ("train", "val", "test")
+    assigned_counts = [len(legacy_train) + len(web_train), 0, 0]
+    group_assignment: dict[str, str] = {}
+
+    def seeded_key(key: str) -> str:
+        return hashlib.sha256(f"{seed}:{key}".encode("utf-8")).hexdigest()
+
+    # Reserve one complete segment from each split per clip when the clip has
+    # enough segments. This keeps clip conditions represented across evaluation.
+    groups_by_clip: dict[str, list[str]] = defaultdict(list)
+    for group_key, rows in groups.items():
+        groups_by_clip[rows[0][2]].append(group_key)
+    for clip_id in sorted(groups_by_clip):
+        clip_groups = groups_by_clip[clip_id]
+        if len(clip_groups) < 3:
+            continue
+        reserve = sorted(clip_groups, key=lambda key: (seeded_key(key), key))[:3]
+        for split_name, group_key in zip(split_names, reserve):
+            group_assignment[group_key] = split_name
+            assigned_counts[split_names.index(split_name)] += len(groups[group_key])
+
+    ordered_groups = sorted(groups, key=lambda key: (-len(groups[key]), seeded_key(key), key))
+    for position, key in enumerate(ordered_groups):
+        if key in group_assignment:
+            continue
+        size = len(groups[key])
+        scores: list[tuple[float, str]] = []
+        for split_idx, split_name in enumerate(split_names):
+            after = assigned_counts.copy()
+            after[split_idx] += size
+            score = sum(
+                ((after[idx] - target_counts[idx]) / max(target_counts[idx], 1.0)) ** 2
+                for idx in range(3)
+            )
+            empty_splits_left = 3 - len(set(group_assignment.values()))
+            groups_left = len(ordered_groups) - position
+            if split_idx in {i for i, count in enumerate(assigned_counts) if count > 0}:
+                pass
+            elif groups_left <= empty_splits_left:
+                score -= 1000.0
+            scores.append((score, split_name))
+        chosen = min(scores, key=lambda item: (item[0], split_names.index(item[1])))[1]
+        group_assignment[key] = chosen
+        assigned_counts[split_names.index(chosen)] += size
+
+    splits: dict[str, list[str]] = {name: [] for name in split_names}
+    for name in legacy_train + web_train:
+        splits["train"].append(name)
+    frame_assignment: dict[str, dict[str, Any]] = {}
+    for group_key, rows in groups.items():
+        split_name = group_assignment[group_key]
+        for rel, _t_sec, clip_id, segment_id in rows:
+            frame_assignment[Path(rel).name] = {
+                "split": split_name,
+                "split_group": group_key,
+                "clip_id": clip_id,
+                "segment_id": segment_id,
+            }
+
+    # Retain five seconds on either side of a boundary only when adjacent segments
+    # belong to different splits; frames in that interval remain outside all lists.
+    groups_by_clip: dict[str, dict[int, list[tuple[str, float]]]] = defaultdict(lambda: defaultdict(list))
+    for group_key, rows in groups.items():
+        for rel, t_sec, clip_id, segment_id in rows:
+            groups_by_clip[clip_id][segment_id].append((rel, t_sec))
+    buffer_names: set[str] = set()
+    for clip_id, segments in groups_by_clip.items():
+        segment_ids = sorted(segments)
+        for left_id, right_id in zip(segment_ids, segment_ids[1:]):
+            left_key = f"{clip_id}#{left_id}"
+            right_key = f"{clip_id}#{right_id}"
+            if right_id != left_id + 1 or group_assignment[left_key] == group_assignment[right_key]:
+                continue
+            boundary = float(right_id * segment_seconds)
+            for rel, t_sec in segments[left_id]:
+                if boundary - boundary_trim_seconds <= t_sec < boundary:
+                    buffer_names.add(Path(rel).name)
+            for rel, t_sec in segments[right_id]:
+                if boundary <= t_sec < boundary + boundary_trim_seconds:
+                    buffer_names.add(Path(rel).name)
+
+    for rel in sorted(set(rel_image_paths)):
+        name = Path(rel).name
+        meta = frame_metadata.setdefault(name, {})
+        assignment = frame_assignment.get(name)
+        if name in buffer_names:
+            meta.update({"split": "buffer", "buffer": True})
+            continue
+        if assignment:
+            meta.update({**assignment, "buffer": False})
+            splits[assignment["split"]].append(rel)
+        elif name in {Path(item).name for item in legacy_train} | {Path(item).name for item in web_train}:
+            meta.update({"split": "train", "buffer": False})
+    for split_name in splits:
+        splits[split_name].sort()
+
+    split_counts = [len(splits[name]) for name in split_names]
+    realized = {
+        name: round(split_counts[idx] / max(sum(split_counts), 1), 6)
+        for idx, name in enumerate(split_names)
+    }
+    ratio_deltas = {
+        name: round(realized[name] - ratios[idx], 6)
+        for idx, name in enumerate(split_names)
+    }
+    if any(abs(delta) > ratio_tolerance for delta in ratio_deltas.values()):
+        raise ValueError(
+            "Could not meet 64/20/16 split target within ±2 percentage points after segment assignment and boundary trimming; "
+            f"realized={realized}, deltas={ratio_deltas}, counts={dict(zip(split_names, split_counts))}."
+        )
+
+    gaps: list[str] = []
+    lighting_seen = {
+        str(frame_metadata.get(Path(rel).name, {}).get("lighting_bucket") or "").strip().lower()
+        for rel in rel_image_paths
+        if Path(rel).name not in buffer_names
+    }
+    for bucket in ("day", "low_light"):
+        if bucket not in lighting_seen:
+            gaps.append(f"missing_lighting_bucket:{bucket}")
+    sparse_clips = [clip for clip, ids in clip_segment_sets.items() if len(ids) < 10]
+
+    retained_by_clip: dict[str, list[tuple[float, str, str]]] = defaultdict(list)
+    for split_name, paths in splits.items():
+        for rel in paths:
+            meta = frame_metadata.get(Path(rel).name) or {}
+            if meta.get("clip_id") and meta.get("t_sec") is not None:
+                retained_by_clip[str(meta["clip_id"])].append(
+                    (float(meta["t_sec"]), split_name, rel)
+                )
+    for clip_id, values in retained_by_clip.items():
+        values.sort()
+        for first, second in zip(values, values[1:]):
+            if first[1] != second[1] and second[0] - first[0] <= 10.0:
+                raise ValueError(
+                    f"Split boundary gap violation: clip {clip_id!r} has different-split frames "
+                    f"within 10 seconds ({first[2]!r}, {second[2]!r})."
+                )
+
+    segment_split_map: dict[str, set[str]] = defaultdict(set)
+    for image_name, assignment in frame_assignment.items():
+        if image_name not in buffer_names:
+            segment_split_map[assignment["split_group"]].add(assignment["split"])
+    crossings = {key: sorted(value) for key, value in segment_split_map.items() if len(value) > 1}
+    if crossings:
+        raise ValueError(f"A segment spans multiple splits: {crossings}")
+
+    clip_split_coverage = {
+        clip_id: sorted(
+            {
+                frame_assignment[Path(rel).name]["split"]
+                for segment_id in segment_ids
+                for rel, _t_sec, _clip_id, _segment_id in groups[f"{clip_id}#{segment_id}"]
+                if Path(rel).name not in buffer_names
+            }
+        )
+        for clip_id, segment_ids in sorted(clip_segment_sets.items())
+    }
+    clip_coverage_warnings = [
+        f"{clip_id} is not represented in all three splits"
+        for clip_id, represented in clip_split_coverage.items()
+        if set(represented) != set(split_names)
+    ]
+    clip_coverage_failures = [
+        clip_id
+        for clip_id, represented in clip_split_coverage.items()
+        if len(clip_segment_sets[clip_id]) >= 3 and set(represented) != set(split_names)
+    ]
+    if clip_coverage_failures:
+        raise ValueError(
+            "Each clip with at least three sampled time segments must appear in train, val, and test; "
+            f"coverage failed for {clip_coverage_failures}."
+        )
+
+    return {
+        "splits": splits,
+        "frame_metadata": frame_metadata,
+        "split_group_count": len(groups),
+        "clip_segment_counts": {clip: len(ids) for clip, ids in sorted(clip_segment_sets.items())},
+        "clip_split_coverage": clip_split_coverage,
+        "clip_coverage_warnings": clip_coverage_warnings,
+        "sparse_clips": sparse_clips,
+        "buffer_count": len(buffer_names),
+        "realized_ratios": realized,
+        "split_counts": dict(zip(split_names, split_counts)),
+        "ratio_deltas": ratio_deltas,
+        "coverage_gaps": gaps,
+        "split_parameters": {
+            "seed": int(seed),
+            "segment_seconds": int(segment_seconds),
+            "boundary_trim_seconds_per_side": int(boundary_trim_seconds),
+            "ratio_target": dict(zip(split_names, ratios)),
+            "ratio_tolerance_percentage_points": ratio_tolerance,
+        },
+    }
 
 
 def _remap_label_text(raw_text: str, id_remap: dict[int, int]) -> tuple[str, int]:
@@ -957,6 +1232,20 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _atomic_json_write(path: Path, document: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, indent=2, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_name)
+
+
 def validate_split_anti_leakage(
     splits: Mapping[str, Sequence[str]],
     *,
@@ -1137,9 +1426,10 @@ def _compute_dataset_manifest_state(
             )
             if reviewed:
                 total_reviewed += 1
+            human_reviewed = reviewed and label_source == "human"
             if sp_name in {"val", "test"}:
                 eval_total += 1
-                if reviewed:
+                if human_reviewed:
                     eval_reviewed += 1
                 else:
                     unreviewed_eval.append(img_name)
@@ -1154,6 +1444,22 @@ def _compute_dataset_manifest_state(
                 "label_sha256": lbl_sha_v2,
                 "label_source": label_source,
                 "reviewed": reviewed,
+                "human_reviewed": human_reviewed,
+                "clip_id": fmeta.get("clip_id") or fmeta.get("source_video"),
+                "source_video": fmeta.get("source_video"),
+                "frame_index": fmeta.get("frame_index"),
+                "t_sec": fmeta.get("t_sec"),
+                "native_fps": fmeta.get("native_fps"),
+                "sample_fps": fmeta.get("sample_fps"),
+                "lighting_bucket": fmeta.get("lighting_bucket"),
+                "time_of_day_subtag": fmeta.get("time_of_day_subtag"),
+                "lighting_subtag": fmeta.get("lighting_subtag"),
+                "sun_elevation_deg": fmeta.get("sun_elevation_deg"),
+                "capture_time_utc": fmeta.get("capture_time_utc"),
+                "time_source": fmeta.get("time_source"),
+                "weather": fmeta.get("weather"),
+                "split_group": fmeta.get("split_group"),
+                "condition": fmeta.get("condition"),
             }
             manifest_rows.append(row_entry)
             canonical_v2_entries.append(
@@ -1212,7 +1518,72 @@ def _compute_dataset_manifest_state(
             "eval_human_reviewed_ratio": eval_ratio,
             "train_auto_unreviewed": train_auto_unreviewed,
         },
+        "split_parameters": frames_meta.get("split_parameters", {}),
+        "realized_split_ratios": frames_meta.get("realized_split_ratios", {}),
+        "coverage_gaps": sorted(frames_meta.get("coverage_gaps", [])),
     }
+
+
+def _compute_metadata_digest_state(ds_root: Path, root: Path, state: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the companion digest without changing the established v2 manifest digest."""
+    frames = []
+    for row in state["manifest_rows"]:
+        frames.append(
+            {
+                "image_path": row["image_path"],
+                "label_path": row["label_path"],
+                "split": row["split"],
+                "clip_id": row.get("clip_id"),
+                "source_video": row.get("source_video"),
+                "frame_index": row.get("frame_index"),
+                "t_sec": row.get("t_sec"),
+                "native_fps": row.get("native_fps"),
+                "sample_fps": row.get("sample_fps"),
+                "lighting_bucket": row.get("lighting_bucket"),
+                "time_of_day_subtag": row.get("time_of_day_subtag"),
+                "lighting_subtag": row.get("lighting_subtag"),
+                "sun_elevation_deg": row.get("sun_elevation_deg"),
+                "capture_time_utc": row.get("capture_time_utc"),
+                "time_source": row.get("time_source"),
+                "weather": row.get("weather"),
+                "condition": row.get("condition"),
+                "split_group": row.get("split_group"),
+                "label_source": row.get("label_source"),
+                "reviewed": row.get("reviewed"),
+                "human_reviewed": row.get("human_reviewed"),
+            }
+        )
+    sidecars = count_sidecar_manifest(ds_root / "counts")
+    line_config = root / "configs" / "counting_lines.yaml"
+    camera_registry = root / "configs" / "camera_registry.yaml"
+    try:
+        solar_library_version = version("astral")
+    except PackageNotFoundError:
+        solar_library_version = "not-installed"
+    body = {
+        "metadata_schema_version": 2,
+        "config_version": "SPEC-016-M1",
+        "class_order": {str(k): v for k, v in EXPECTED_CAMPUS_CLASSES.items()},
+        "camera_registry_sha256": _sha256_file(camera_registry) if camera_registry.is_file() else None,
+        "lighting_policy": {
+            "version": "solar-elevation-buckets-v1",
+            "solar_library": "Astral",
+            "solar_library_version": solar_library_version,
+            "solar_method": "geometric_no_refraction",
+            "segment_seconds": 60,
+            "sample_time": "segment_midpoint",
+            "buckets": {"day_min_deg": 10, "high_sun_min_deg": 30, "civil_twilight_min_deg": -6},
+            "weather_is_separate": True,
+        },
+        "split_parameters": state["split_parameters"],
+        "realized_split_ratios": state["realized_split_ratios"],
+        "coverage_gaps": state["coverage_gaps"],
+        "line_config_sha256": _sha256_file(line_config) if line_config.is_file() else None,
+        "frames": sorted(frames, key=lambda item: item["image_path"]),
+        "count_event_sidecars": sidecars,
+    }
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return {"body": body, "sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest()}
 
 
 def _link_or_copy_readonly(src: Path, dst: Path) -> None:
@@ -1262,6 +1633,14 @@ def _create_immutable_freeze_snapshot(
         _link_or_copy_readonly(img_src, snap_dir / "images" / img_src.name)
         _link_or_copy_readonly(lbl_src, snap_dir / "labels" / lbl_src.name)
 
+    meta_source = ds_root / "annotations_meta.json"
+    if meta_source.is_file():
+        shutil.copy2(meta_source, snap_dir / "annotations_meta.json")
+    counts_source = ds_root / "counts"
+    if counts_source.is_dir():
+        for sidecar in counts_source.glob("*.csv"):
+            _link_or_copy_readonly(sidecar, snap_dir / "counts" / sidecar.name)
+
     snap_manifest = snap_dir / "freeze_manifest.json"
     if snap_manifest.exists():
         with contextlib.suppress(OSError):
@@ -1288,6 +1667,16 @@ def freeze_dataset_version(
     _, _, split_paths, _, _, _ = _resolve_curation_layout(ds_root, root)
     split_entries = _load_sorted_split_entries(split_paths, ds_root)
 
+    if time_block_map is None:
+        frames_meta = _load_frames_provenance(ds_root)
+        derived_map: dict[str, str] = {}
+        for image_name, frame_meta in frames_meta.items():
+            split_group = str(frame_meta.get("split_group") or "").strip()
+            if split_group:
+                derived_map[image_name] = split_group
+                derived_map[Path(image_name).stem] = split_group
+        time_block_map = derived_map or None
+
     validate_split_anti_leakage(
         split_entries,
         time_block_map=time_block_map,
@@ -1301,7 +1690,7 @@ def freeze_dataset_version(
         sample = ", ".join(state["unreviewed_eval"][:5])
         raise ValueError(
             f"Cannot freeze dataset: {len(state['unreviewed_eval'])} val/test evaluation frame(s) "
-            f"contain unreviewed auto-generated labels ({sample}). Accept/review val and test frames first."
+            f"lack individual human review ({sample}). Review val and test frames individually first."
         )
     if require_thesis_grade and not state["thesis_eval_ready"]:
         raise ValueError(
@@ -1310,30 +1699,66 @@ def freeze_dataset_version(
         )
 
     manifest_sha256 = state["sha_v2"]
+    metadata_state = _compute_metadata_digest_state(ds_root, root, state)
     payload: dict[str, Any] = {
         "manifest_hash_version": 2,
         "manifest_sha256": manifest_sha256,
+        "metadata_hash_version": 2,
+        "metadata_sha256": metadata_state["sha256"],
+        "metadata": metadata_state["body"],
         "dataset_dir": ds_root.relative_to(root).as_posix(),
         "total_images": len(state["manifest_rows"]),
         "splits": {k: len(v) for k, v in split_entries.items()},
         "quality_tier": state["quality_tier"],
-        "thesis_eval_ready": state["thesis_eval_ready"],
+        "thesis_eval_ready": False,
         "provenance": state["provenance"],
         "snapshot_dir": None,
         "entries": state["manifest_rows"],
     }
-    if snapshot_on_freeze:
-        payload["snapshot_dir"] = _create_immutable_freeze_snapshot(
-            ds_root=ds_root,
-            root=root,
-            data_yaml=state["data_yaml"],
-            split_paths=split_paths,
-            manifest_payload=payload,
+    manifest_file = ds_root / "freeze_manifest.json"
+    previous_manifest = manifest_file.read_bytes() if manifest_file.is_file() else None
+    try:
+        _atomic_json_write(manifest_file, payload)
+        verified = verify_dataset_manifest(
+            ds_root,
+            expected_sha256=manifest_sha256,
+            repo_root=root,
+            require_thesis_grade=bool(require_thesis_grade),
         )
-
-    (ds_root / "freeze_manifest.json").write_text(
-        json.dumps(payload, indent=2), encoding="utf-8"
-    )
+        if verified["metadata_sha256"] != metadata_state["sha256"]:
+            raise ValueError("Freeze read-back metadata_sha256 mismatch.")
+        payload["thesis_eval_ready"] = bool(verified["thesis_eval_ready"])
+        if snapshot_on_freeze:
+            payload["snapshot_dir"] = _create_immutable_freeze_snapshot(
+                ds_root=ds_root,
+                root=root,
+                data_yaml=state["data_yaml"],
+                split_paths=split_paths,
+                manifest_payload=payload,
+            )
+        _atomic_json_write(manifest_file, payload)
+        verified = verify_dataset_manifest(
+            ds_root,
+            expected_sha256=manifest_sha256,
+            repo_root=root,
+            require_thesis_grade=bool(require_thesis_grade),
+        )
+        if bool(payload["thesis_eval_ready"]) != bool(verified["thesis_eval_ready"]):
+            raise ValueError("Freeze read-back thesis_eval_ready state mismatch.")
+    except Exception:
+        if previous_manifest is None:
+            with contextlib.suppress(OSError):
+                manifest_file.unlink()
+        else:
+            fd_restore, restore_name = tempfile.mkstemp(
+                prefix=".freeze-manifest-restore-", suffix=".tmp", dir=ds_root
+            )
+            with os.fdopen(fd_restore, "wb") as handle:
+                handle.write(previous_manifest)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(restore_name, manifest_file)
+        raise
     return payload
 
 
@@ -1343,6 +1768,7 @@ def verify_dataset_manifest(
     expected_sha256: str | None = None,
     repo_root: Path | None = None,
     require_thesis_grade: bool = False,
+    allow_legacy_v1: bool = False,
 ) -> dict[str, Any]:
     """Recompute and verify a frozen dataset's `manifest_sha256` (`v1` or `v2`) before train/eval (`[REQ-014-01]`)."""
     ds_root, root = resolve_dataset_roots(dataset_dir, repo_root)
@@ -1353,53 +1779,79 @@ def verify_dataset_manifest(
     manifest_file = ds_root / "freeze_manifest.json"
     stored_ver: int | None = None
     stored_sha = ""
-    if manifest_file.is_file():
-        raw_doc = json.loads(manifest_file.read_text(encoding="utf-8"))
-        stored_ver = int(raw_doc.get("manifest_hash_version", 1))
-        stored_sha = str(raw_doc.get("manifest_sha256") or "").strip().lower()
+    if not manifest_file.is_file():
+        raise ValueError(f"Frozen dataset manifest is missing: {manifest_file}")
+    raw_doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+    stored_ver = int(raw_doc.get("manifest_hash_version", 1))
+    stored_sha = str(raw_doc.get("manifest_sha256") or "").strip().lower()
+    if stored_ver not in {1, 2}:
+        raise ValueError(f"Unsupported manifest_hash_version={stored_ver}.")
+    if stored_ver == 1 and not allow_legacy_v1:
+        raise ValueError("Legacy v1 manifest requires explicit allow_legacy_v1=True.")
+    if not re.fullmatch(r"[0-9a-f]{64}", stored_sha):
+        raise ValueError("freeze_manifest.json manifest_sha256 is missing or malformed.")
 
     target_sha = str(expected_sha256 or stored_sha).strip().lower()
     if not target_sha:
         raise ValueError(
             f"Cannot verify dataset manifest under {ds_root}: missing expected_sha256 and freeze_manifest.json."
         )
-    if expected_sha256 and stored_sha and stored_sha != target_sha:
+    if expected_sha256 and stored_sha != target_sha:
         raise ValueError(
             f"Frozen dataset manifest_sha256 mismatch between database ({target_sha}) "
             f"and freeze_manifest.json ({stored_sha})."
         )
 
-    if stored_ver is not None:
-        recomputed = state["sha_v2"] if stored_ver >= 2 else state["sha_v1"]
-        matched_ver = stored_ver
-        verified = recomputed == target_sha
-    else:
-        if target_sha == state["sha_v2"]:
-            verified = True
-            matched_ver = 2
-        elif target_sha == state["sha_v1"]:
-            verified = True
-            matched_ver = 1
-        else:
-            verified = False
-            matched_ver = 2
+    recomputed = state["sha_v2"] if stored_ver == 2 else state["sha_v1"]
+    matched_ver = stored_ver
+    verified = recomputed == target_sha
 
     if not verified:
         raise ValueError(
             f"Frozen dataset manifest_sha256 mismatch (files modified or tampered after freeze): "
             f"expected {target_sha}, recomputed {state['sha_v2']}."
         )
-    if require_thesis_grade and not state["thesis_eval_ready"]:
+    stored_metadata_sha = str(raw_doc.get("metadata_sha256") or "").strip().lower()
+    metadata_hash_version = int(raw_doc.get("metadata_hash_version", 1))
+    if metadata_hash_version not in {1, 2}:
+        raise ValueError(f"Unsupported metadata_hash_version={metadata_hash_version}.")
+    metadata_state = _compute_metadata_digest_state(ds_root, root, state)
+    if stored_metadata_sha:
+        if not re.fullmatch(r"[0-9a-f]{64}", stored_metadata_sha):
+            raise ValueError("freeze_manifest.json metadata_sha256 is malformed.")
+        if stored_metadata_sha != metadata_state["sha256"]:
+            raise ValueError(
+                "Frozen dataset metadata_sha256 mismatch (metadata or sidecars changed after freeze)."
+            )
+        body_digest = hashlib.sha256(
+            json.dumps(raw_doc.get("metadata"), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        if raw_doc.get("metadata") is None or body_digest != stored_metadata_sha:
+            raise ValueError("freeze_manifest.json metadata body does not match metadata_sha256.")
+    if require_thesis_grade and (
+        matched_ver != 2
+        or metadata_hash_version != 2
+        or not stored_metadata_sha
+        or not state["thesis_eval_ready"]
+    ):
         raise ValueError(
-            "Dataset failed thesis-grade verification: val/test evaluation splits must be non-empty and human-reviewed."
+            "Dataset failed thesis-grade verification: requires v2 manifest and metadata digest, "
+            "non-empty val/test splits, and individually human-reviewed labels."
         )
 
     return {
         "verified": True,
         "manifest_sha256": target_sha,
         "manifest_hash_version": matched_ver,
+        "metadata_sha256": stored_metadata_sha or None,
+        "metadata_hash_version": metadata_hash_version if stored_metadata_sha else None,
         "total_images": len(state["manifest_rows"]),
-        "thesis_eval_ready": state["thesis_eval_ready"],
+        "thesis_eval_ready": bool(
+            matched_ver == 2
+            and metadata_hash_version == 2
+            and stored_metadata_sha
+            and state["thesis_eval_ready"]
+        ),
         "quality_tier": state["quality_tier"],
         "provenance": state["provenance"],
     }

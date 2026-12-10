@@ -924,6 +924,8 @@ class GateEvaluationRunner:
         roi_polygon_norm: Sequence[tuple[float, float]] = (),
         min_box_area_px: float = 0.0,
         max_aspect_ratio: float = 0.0,
+        require_thesis_ready: bool = False,
+        allow_legacy_v1: bool = False,
     ) -> dict[str, Any]:
         """Run Gates `T1..T4`, persist Domain 3 audit records, and stamp certification."""
         rel_yaml = (
@@ -935,8 +937,12 @@ class GateEvaluationRunner:
         if (self.repo_root / rel_yaml).is_file():
             with session_scope(self.session_factory) as session:
                 ds_chk = AnalyticsRepository(session).get_or_create_dataset_by_yaml(rel_yaml)
-                if ds_chk.status == "frozen" and ds_chk.manifest_sha256:
+                if ds_chk.status == "frozen":
+                    if not ds_chk.manifest_sha256:
+                        raise ValueError("Frozen dataset is missing manifest_sha256.")
                     expected_frozen_sha = str(ds_chk.manifest_sha256)
+                elif require_thesis_ready:
+                    raise ValueError("Thesis Gate evaluation requires a frozen dataset.")
 
         use_paths_chk = self._uses_configured_active_dataset()
         split_cands = (
@@ -948,15 +954,16 @@ class GateEvaluationRunner:
             sp_f.is_file() and bool(sp_f.read_text(encoding="utf-8").strip())
             for sp_f in split_cands
         )
-        if has_disk_manifest_or_splits and (
-            expected_frozen_sha is not None
-            or (self.dataset_dir / "freeze_manifest.json").is_file()
-        ):
+        if expected_frozen_sha is not None or (self.dataset_dir / "freeze_manifest.json").is_file():
             verify_dataset_manifest(
                 self.dataset_dir,
                 expected_sha256=expected_frozen_sha,
                 repo_root=self.repo_root,
+                require_thesis_grade=bool(require_thesis_ready),
+                allow_legacy_v1=bool(allow_legacy_v1),
             )
+        elif require_thesis_ready:
+            raise ValueError("Thesis Gate evaluation requires a verified frozen manifest.")
 
         meta_frames = self._load_annotations_meta()
         gate_t1 = self._run_gate_t1(meta_frames)

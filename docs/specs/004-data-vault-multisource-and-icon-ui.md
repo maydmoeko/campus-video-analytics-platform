@@ -20,14 +20,14 @@
   3. Streamline all platform templates into an **Icon-First Minimalist UI** (`16px` stroke SVG icons + 1–2 word micro-labels + `title` tooltips, zero verbose paragraphs, `#cvaWorkspace`-only scroll).
 - **Non-Goals:**
   - Mutating `data/raw/video_records/2022-05-17_pm/` (`22` canonical thesis clips remain strictly read-only).
-  - Granting `/vault` or upload/capture permissions to the read-only `Viewer` role.
+  - Granting `/vault` or upload/capture permissions to a non-Admin account.
 
 ### 2. Numbered Requirements & Testable Acceptance Criteria
 
 - **`[REQ-CVA-22]` Unified Project Data & Model Vault (`Admin`-Only):**
   - **Given** project data and model directories under `repo_root`
   - **When** `Admin` queries `GET /vault`, `GET /api/vault/assets`, or `GET /api/vault/media`
-  - **Then** category counts and paginated items (`raw_videos`, `train_data`, `val_data`, `test_data`, `pretrained_models`, `trained_models`) are returned, media previews support HTTP `206 Partial Content`, path-traversal / non-media prefix requests fail with `400`, and `Viewer` receives `403`.
+  - **Then** category counts and paginated items (`raw_videos`, `train_data`, `val_data`, `test_data`, `pretrained_models`, `trained_models`) are returned, media previews support HTTP `206 Partial Content`, path-traversal / non-media prefix requests fail with `400`, and non-Admin accounts receive `403`.
 
 - **`[REQ-CVA-23]` Validated Local Video File Upload (`POST /api/media/upload`):**
   - **Given** a multipart video upload (`.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`) from `Admin`
@@ -65,4 +65,3 @@
 - **Upload Storage:** `data/raw/uploads/<YYYY-MM-DD>/` (`MAX_UPLOAD_MB` default `512`).
 - **Performance Target:** Paginated `os.scandir` vault queries complete in `< 15 ms` for `3,000+` files.
 - **Rollback:** Revert `SPEC-004` routes/templates cleanly with zero database schema migration required.
-

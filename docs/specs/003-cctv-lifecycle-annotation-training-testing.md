@@ -13,16 +13,16 @@
 
 ### 1. Problem & Goal (and Non-Goals)
 
-- **Problem:** Campus gate CCTV deployment requires strict operational separation between **`Admin`** (who extracts provenance frames from recorded CCTV videos at camera-specific `FPS`, runs COCO pretrained `YOLOv8` pre-annotation, refines bounding boxes and tags lighting/glare/shadows/hard-negatives, trains `YOLOv8n/s/m` in `FP32` on GTX 1080, runs a 4-gate validation suite, and selects which YOLOv8 sub-variant runs in each pipeline slot) and **`Viewer`** (live monitor who watches simultaneous annotated CCTV streaming and real-time `IN`/`OUT` object counts with zero configuration controls).
+- **Problem:** Campus gate CCTV deployment uses a single **`Admin`** role for provenance-frame extraction, YOLOv8 pre-annotation and training, validation, pipeline configuration, and monitoring.
 - **Goals:** Deliver `[REQ-CVA-16]` through `[REQ-CVA-21]` while keeping all `45` existing `SPEC-001` and `SPEC-002` tests 100% green.
 - **Non-Goals:** Paid external cloud annotation dependencies, FP16/AMP execution on Pascal GP104, or destructive modification of append-only 3NF audit tables.
 
 ### 2. Numbered Requirements & Testable Acceptance Criteria (`Given / When / Then`)
 
-- **`[REQ-CVA-16]` (Strict Two-Role `Admin` vs. Read-Only `Viewer` UI & API Isolation):**
-  - **Given** an authenticated `Viewer` session vs. an `Admin` session,
-  - **When** `Viewer` loads `/` or requests `/annotate` or any Admin lifecycle endpoint (`/api/annotate/*`, `/api/models/routing`, `/api/evaluate/run`, `/api/train`),
-  - **Then** `Viewer`'s sidebar exposes only `Monitoring` (`Overview` and `Traffic Reports`) with zero stream/annotation/training controls and receives `403 Forbidden` on Admin routes, whereas `Admin` accesses the full lifecycle workspace.
+- **`[REQ-CVA-16]` (Admin-Only Dashboard):**
+  - **Given** an authenticated Admin session or a non-Admin session,
+  - **When** the user loads dashboard pages or requests any dashboard API,
+  - **Then** Admin accesses the full lifecycle workspace and every non-Admin account receives `403 Forbidden`.
 
 - **`[REQ-CVA-17]` (In-App FPS-Aware CCTV Frame Extraction & COCO Pretrained Auto-Annotation Studio):**
   - **Given** an `Admin` selecting a repo-local CCTV `.mp4` clip, `native_fps`, `sample_fps`, and a COCO pretrained YOLOv8 variant (`yolov8n`/`yolov8s`/`yolov8m`),
@@ -90,4 +90,3 @@
 
 ### 10. Human Sign-Off
 - Approved by `HTA` on `2026-11-12`.
-

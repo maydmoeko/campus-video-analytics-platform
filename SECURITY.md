@@ -10,7 +10,7 @@
 
 1. **Authentication, RBAC & Brute-Force Lockout (`dashboard/auth.py`):**
    - Salted `scrypt` password hashing via Werkzeug (`ensure_user`).
-   - Three-role RBAC (`Admin`, `Operator`, `Viewer`) enforced server-side via `@login_required` and `@roles_required(...)`.
+   - Admin-only authorization enforced server-side via `@login_required` and `@roles_required("Admin")`.
    - Per-IP LRU-bounded rate limiting (`BoundedAuthThrottle`) + persistent per-user lockout (`HTTP 429` + `Retry-After`) after 5 failed attempts.
 2. **Session, CSRF & HTTP Headers (`dashboard/config.py`, `dashboard/extensions.py`):**
    - Isolated `cva_session` cookie (`HttpOnly=True`, `SameSite=Lax`, `8h` lifetime, `Secure=True` in `ProductionConfig`).

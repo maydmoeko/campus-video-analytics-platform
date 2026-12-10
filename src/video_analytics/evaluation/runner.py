@@ -342,6 +342,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--count-check", action="append", default=[])
     parser.add_argument("--auto-eval", action="store_true")
     parser.add_argument("--verify-manifest", action="store_true")
+    parser.add_argument(
+        "--thesis-evaluation",
+        action="store_true",
+        help="Require a frozen, verified v2 dataset with thesis_eval_ready=true.",
+    )
+    parser.add_argument(
+        "--allow-legacy-v1",
+        action="store_true",
+        help="Explicitly allow integrity verification of a legacy v1 manifest (never thesis-ready).",
+    )
     parser.add_argument("--repo-root", default=None)
     parser.add_argument("--native-fps", type=float, default=25.0)
     parser.add_argument("--database-url", default=None)
@@ -352,6 +362,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging()
     args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
     eff_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
+    if args.thesis_evaluation and not args.dataset_yaml and not args.auto_eval:
+        raise ValueError("--thesis-evaluation requires --dataset-yaml or --auto-eval.")
 
     class_metrics = [parse_class_metric_arg(item) for item in args.class_metric]
     count_checks = [parse_count_check_arg(item) for item in args.count_check]
@@ -428,6 +440,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 clip_ref=args.clip_ref,
                 native_fps=args.native_fps,
                 gpu_name=resolved_gpu,
+                require_thesis_ready=bool(args.thesis_evaluation),
+                allow_legacy_v1=bool(args.allow_legacy_v1),
             )
             logger.info(
                 "4-Gate Evaluation overall_passed=%s (run_id=%s, mAP50=%.4f, MOTA=%.2f%%, CountAcc=%.2f%%)",
@@ -445,15 +459,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.dataset_yaml:
                 ds = repo.get_or_create_dataset_by_yaml(str(args.dataset_yaml))
                 dataset_id = int(ds.dataset_id)
-                if ds.status == "frozen" and ds.manifest_sha256:
+                if ds.status == "frozen":
                     ds_yaml_abs = (eff_root / str(args.dataset_yaml)).resolve()
                     ds_dir = ds_yaml_abs.parent
-                    if args.verify_manifest or (ds_dir / "freeze_manifest.json").is_file():
-                        verify_dataset_manifest(
-                            ds_dir,
-                            expected_sha256=str(ds.manifest_sha256),
-                            repo_root=eff_root,
-                        )
+                    if not ds.manifest_sha256:
+                        raise ValueError(f"Frozen dataset_id={ds.dataset_id} has no manifest_sha256.")
+                    verify_dataset_manifest(
+                        ds_dir,
+                        expected_sha256=str(ds.manifest_sha256),
+                        repo_root=eff_root,
+                        require_thesis_grade=bool(args.thesis_evaluation),
+                        allow_legacy_v1=bool(args.allow_legacy_v1),
+                    )
+                elif args.thesis_evaluation:
+                    raise ValueError("Thesis evaluation requires a frozen dataset.")
+                elif args.verify_manifest:
+                    ds_dir = (eff_root / str(args.dataset_yaml)).resolve().parent
+                    verify_dataset_manifest(
+                        ds_dir,
+                        repo_root=eff_root,
+                        allow_legacy_v1=bool(args.allow_legacy_v1),
+                    )
 
             ev_run = record_evaluation_run(
                 session,

@@ -60,6 +60,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Relative path to active dataset data.yaml (defaults to CVA_DATASET_YAML).",
     )
     parser.add_argument("--dataset-id", type=int, default=None, help="Frozen Dataset ID in DB.")
+    parser.add_argument(
+        "--thesis-evaluation",
+        action="store_true",
+        help="Require a frozen, verified v2 dataset with thesis_eval_ready=true.",
+    )
+    parser.add_argument(
+        "--allow-legacy-v1",
+        action="store_true",
+        help="Explicitly allow integrity verification of a legacy v1 manifest (never thesis-ready).",
+    )
     parser.add_argument("--job-id", type=int, default=None, help="TrainingJob ID in DB.")
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--imgsz", type=int, default=None)
@@ -147,6 +157,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     job_base_model_id: int | None = None
     rel_run_dir = _to_repo_relative(args.run_dir, repo_root=eff_root) if args.run_dir else None
 
+    if args.thesis_evaluation and resolved_dataset_id is None and args.job_id is None:
+        raise ValueError("--thesis-evaluation requires a frozen --dataset-id.")
+
     if resolved_dataset_id is not None or args.job_id is not None:
         engine = build_engine(args.database_url)
         factory = build_session_factory(engine)
@@ -185,18 +198,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                         )
                     rel_data_yaml = ds_row.data_yaml_path
                     manifest_sha256 = ds_row.manifest_sha256
+                    if not manifest_sha256:
+                        raise ValueError(
+                            f"Frozen dataset_id={resolved_dataset_id} has no manifest_sha256."
+                        )
         finally:
             engine.dispose()
 
-        if resolved_dataset_id is not None and manifest_sha256:
+        if resolved_dataset_id is not None:
             ds_yaml_abs = (eff_root / rel_data_yaml).resolve()
             ds_dir = ds_yaml_abs.parent
-            if (not args.dry_run) or (ds_dir / "freeze_manifest.json").is_file():
-                verify_dataset_manifest(
-                    ds_dir,
-                    expected_sha256=manifest_sha256,
-                    repo_root=eff_root,
-                )
+            verify_dataset_manifest(
+                ds_dir,
+                expected_sha256=manifest_sha256,
+                repo_root=eff_root,
+                require_thesis_grade=bool(args.thesis_evaluation),
+                allow_legacy_v1=bool(args.allow_legacy_v1),
+            )
 
     scale = scale or base_cfg.scale
     epochs = int(epochs) if epochs is not None else 50
