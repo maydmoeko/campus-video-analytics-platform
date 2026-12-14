@@ -24,7 +24,8 @@
 
 <body class="cva-app-body">
   {% from "layout/_icons.html" import icon %}
-  <header class="cva-topbar">
+  <a href="#cvaWorkspace" class="cva-skip-link">Skip to main content</a>
+  <header id="cvaTopbar" class="cva-topbar">
     <div class="cva-breadcrumb-bar">
       <button type="button" id="sidebarToggleBtn" class="cva-btn-ghost d-inline-flex d-lg-none py-1 px-2"
         aria-label="Toggle navigation menu" aria-controls="cvaSidebar" aria-expanded="false">
@@ -42,17 +43,17 @@
       {% endif %}
       <span class="cva-crumb-pill"
         title="Detected host: {{ host_hw.gpu_name }} · {{ host_hw.cpu_cores_logical }} CPU threads · {{ host_hw.ram_total_gb }} GB RAM (Min GPU: {{ host_hw.min_gpu_baseline }})">
-        <span>gateA_main</span>
+        <span id="topbarActiveCamera">{{ stats.camera_name if stats is defined and stats.camera_name else 'Campus Gate' }}</span>
         <span class="cva-crumb-tag">{{ host_hw.precision_badge }}</span>
       </span>
     </div>
 
     <div class="d-flex align-items-center flex-wrap gap-2">
-      <span class="cva-status-pill">
-        <span class="cva-status-dot"></span>
-        <span>All OK</span>
+      <span id="globalConnStatusPill" class="cva-status-pill" role="status" aria-live="polite">
+        <span id="globalConnStatusDot" class="cva-status-dot"></span>
+        <span id="globalConnStatusText">Connected</span>
       </span>
-      <button type="button" id="themeToggleBtn" class="cva-theme-btn" aria-label="Switch to dark mode">Dark mode</button>
+      <button type="button" id="themeToggleBtn" class="cva-theme-btn" aria-label="Switch to dark mode" aria-pressed="false">Dark mode</button>
       {% if current_user %}
       <form method="post" action="{{ url_for('views.logout') }}" class="m-0">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -63,6 +64,7 @@
   </header>
 
   <div class="cva-app-shell">
+    <div id="cvaSidebarBackdrop" class="cva-sidebar-backdrop d-none" hidden></div>
     <aside id="cvaSidebar" class="cva-sidebar" aria-label="Primary Workspace Navigation">
       <div class="cva-sidebar-scroll">
         <div class="cva-search-box">
@@ -80,6 +82,7 @@
         <ul class="cva-nav-list">
           <li data-nav-item data-nav-keywords="live monitor stream overview summary kpi gate">
             <a class="cva-nav-link {% if active_nav in ('live', 'monitor_live') %}active{% endif %}"
+              {% if active_nav in ('live', 'monitor_live') %}aria-current="page"{% endif %}
               href="{{ url_for('views.live_dashboard') }}">
               {{ icon('cctv', 16) }}
               <span>Live Monitor</span>
@@ -87,6 +90,7 @@
           </li>
           <li data-nav-item data-nav-keywords="crossing events in out history audit database">
             <a class="cva-nav-link {% if active_nav == 'monitor_events' %}active{% endif %}"
+              {% if active_nav == 'monitor_events' %}aria-current="page"{% endif %}
               href="{{ url_for('views.monitor_events_view') }}">
               {{ icon('eye', 16) }}
               <span>Crossing Events</span>
@@ -94,6 +98,7 @@
           </li>
           <li data-nav-item data-nav-keywords="traffic reports peak hour modal csv chart">
             <a class="cva-nav-link {% if active_nav == 'reports' %}active{% endif %}"
+              {% if active_nav == 'reports' %}aria-current="page"{% endif %}
               href="{{ url_for('views.reports_view') }}">
               {{ icon('chart', 16) }}
               <span>Traffic Reports</span>
@@ -106,6 +111,7 @@
         <ul class="cva-nav-list">
           <li data-nav-item data-nav-keywords="frames auto label sample coco yolo zip">
             <a class="cva-nav-link {% if active_nav == 'annotate' %}active{% endif %}"
+              {% if active_nav == 'annotate' %}aria-current="page"{% endif %}
               href="{{ url_for('views.annotate_studio_view') }}">
               {{ icon('annotate', 16) }}
               <span>Frames &amp; Auto-Label</span>
@@ -113,6 +119,7 @@
           </li>
           <li data-nav-item data-nav-keywords="datasets versions splits anti-leakage freeze">
             <a class="cva-nav-link {% if active_nav == 'dataset' %}active{% endif %}"
+              {% if active_nav == 'dataset' %}aria-current="page"{% endif %}
               href="{{ url_for('views.dataset_studio_view') }}">
               {{ icon('dataset', 16) }}
               <span>Datasets</span>
@@ -120,6 +127,7 @@
           </li>
           <li data-nav-item data-nav-keywords="model training jobs yolov8 curves loss map">
             <a class="cva-nav-link {% if active_nav == 'training' %}active{% endif %}"
+              {% if active_nav == 'training' %}aria-current="page"{% endif %}
               href="{{ url_for('views.training_view') }}">
               {{ icon('cpu', 16) }}
               <span>Model Training</span>
@@ -127,6 +135,7 @@
           </li>
           <li data-nav-item data-nav-keywords="evaluation metrics mota idf1 map50 counting csv latex">
             <a class="cva-nav-link {% if active_nav == 'evaluation' %}active{% endif %}"
+              {% if active_nav == 'evaluation' %}aria-current="page"{% endif %}
               href="{{ url_for('views.models_evaluation_view') }}">
               {{ icon('shield', 16) }}
               <span>Evaluation &amp; Metrics</span>
@@ -138,6 +147,7 @@
         <ul class="cva-nav-list">
           <li data-nav-item data-nav-keywords="gate counting line thresholds routing model config">
             <a class="cva-nav-link {% if active_nav == 'settings' %}active{% endif %}"
+              {% if active_nav == 'settings' %}aria-current="page"{% endif %}
               href="{{ url_for('views.settings_view') }}">
               {{ icon('sliders', 16) }}
               <span>Gate &amp; Model Config</span>
@@ -304,7 +314,6 @@
         {% endif %}
       </div>
 
-      {% if current_user and current_user.is_admin %}
       <div class="cva-sidebar-hw-card py-2 px-3"
         title="CPU: {{ host_hw.cpu_name }} ({{ host_hw.cpu_cores_logical }}T) · RAM: {{ host_hw.ram_installed_gb }} GB installed ({{ host_hw.ram_total_gb }} GB usable) · GPU: {{ host_hw.gpu_name }} · Min CUDA baseline: {{ host_hw.min_gpu_baseline }}">
         <div class="d-flex align-items-center justify-content-between gap-1">
@@ -314,20 +323,29 @@
         <div class="cva-muted text-truncate" style="font-size: 0.71rem;">
           {{ host_hw.cpu_cores_logical }}T · {{ host_hw.ram_installed_gb|round(0)|int }} GB RAM{% if host_hw.vram_gb %} · {{ host_hw.vram_gb }}G VRAM{% elif host_hw.display_gpu_name %} · {{ host_hw.display_vram_gb|round(0)|int if host_hw.display_vram_gb else '' }}G iGPU{% endif %}
         </div>
-      </div>
-      {% else %}
-      <div class="cva-sidebar-hw-card py-2 px-3">
-        <div class="d-flex align-items-center justify-content-between">
-          <span class="small fw-semibold">Live Monitor</span>
-          <span class="cva-soft-badge cva-icon-mint">Read</span>
+        <div id="localOnlyPrivacyNotice" class="cva-muted mt-1" style="font-size: 0.68rem;" title="Campus CCTV footage, frames, and count-event CSVs stay strictly local on this workstation">
+          On-Premise Only · Local CCTV &amp; CSVs
         </div>
       </div>
-      {% endif %}
     </aside>
 
     <main id="cvaWorkspace" class="cva-workspace">
       {% block content %}{% endblock %}
     </main>
+  </div>
+
+  <!-- Shared Accessible Toast Live Region & Confirmation Modal (SPEC-017 REQ-017-06) -->
+  <div id="cvaToastRegion" class="cva-toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
+  <div id="cvaConfirmBackdrop" class="cva-modal-backdrop d-none" hidden>
+    <div id="cvaConfirmDialog" class="cva-confirm-dialog" role="dialog" aria-modal="true"
+      aria-labelledby="cvaConfirmTitle" aria-describedby="cvaConfirmMessage">
+      <h2 id="cvaConfirmTitle" class="h6 fw-semibold mb-2">Confirm Action</h2>
+      <p id="cvaConfirmMessage" class="small cva-muted mb-3"></p>
+      <div class="d-flex justify-content-end gap-2">
+        <button type="button" id="cvaConfirmCancelBtn" class="cva-btn-ghost">Cancel</button>
+        <button type="button" id="cvaConfirmOkBtn" class="cva-btn-charcoal">Confirm</button>
+      </div>
+    </div>
   </div>
 
   <script src="{{ url_for('static', filename='vendor/bootstrap.bundle.min.js') }}"></script>

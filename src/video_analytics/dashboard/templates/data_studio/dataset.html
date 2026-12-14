@@ -10,6 +10,7 @@
 {% set dups = prof.near_duplicates %}
 {% set issues = prof.annotation_issues %}
 {% set wx = studio.weather_summary %}
+{% set m1 = studio.m1_readiness %}
 
 <div class="cva-page-header align-items-center">
   <div class="d-flex align-items-center gap-2">
@@ -39,16 +40,16 @@
   </div>
 </div>
 
-<div id="datasetGlobalFeedback" class="small cva-muted mb-2"></div>
+<div id="datasetGlobalFeedback" class="small cva-muted mb-2" role="status" aria-live="polite"></div>
 
 <!-- Real Interactive ARIA Tab Bar (No vertical overload) -->
-<nav class="cva-underline-tabs" role="tablist" aria-label="Dataset Studio Sections">
-  <button type="button" class="cva-underline-tab active" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" data-tab-target="panel-overview">Overview &amp; Health</button>
-  <button type="button" class="cva-underline-tab" role="tab" id="tab-explorer" aria-selected="false" aria-controls="panel-explorer" data-tab-target="panel-explorer">Dataset Explorer</button>
-  <button type="button" class="cva-underline-tab" role="tab" id="tab-versions" aria-selected="false" aria-controls="panel-versions" data-tab-target="panel-versions">Versions &amp; Freeze</button>
-  <button type="button" class="cva-underline-tab" role="tab" id="tab-weather" aria-selected="false" aria-controls="panel-weather" data-tab-target="panel-weather">Weather &amp; Splits</button>
-  <button type="button" class="cva-underline-tab" role="tab" id="tab-workflow" aria-selected="false" aria-controls="panel-workflow" data-tab-target="panel-workflow">Workflow &amp; Guardrails</button>
-</nav>
+<div class="cva-underline-tabs" role="tablist" aria-label="Dataset Studio Sections">
+  <button type="button" class="cva-underline-tab active" role="tab" id="tab-overview" aria-selected="true" tabindex="0" aria-controls="panel-overview" data-tab-target="panel-overview">Overview &amp; Health</button>
+  <button type="button" class="cva-underline-tab" role="tab" id="tab-explorer" aria-selected="false" tabindex="-1" aria-controls="panel-explorer" data-tab-target="panel-explorer">Dataset Explorer</button>
+  <button type="button" class="cva-underline-tab" role="tab" id="tab-versions" aria-selected="false" tabindex="-1" aria-controls="panel-versions" data-tab-target="panel-versions">Versions &amp; Freeze</button>
+  <button type="button" class="cva-underline-tab" role="tab" id="tab-weather" aria-selected="false" tabindex="-1" aria-controls="panel-weather" data-tab-target="panel-weather">Weather &amp; Splits</button>
+  <button type="button" class="cva-underline-tab" role="tab" id="tab-workflow" aria-selected="false" tabindex="-1" aria-controls="panel-workflow" data-tab-target="panel-workflow">Workflow &amp; Guardrails</button>
+</div>
 
 <!-- TAB 1: Overview & Health -->
 <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
@@ -110,6 +111,71 @@
     <a href="{{ url_for('views.annotate_studio_view') }}" class="cva-btn-charcoal py-1 px-3">{{ 'Open Frames & Auto-Label' if is_seminar2_ui else 'Open Annotation Studio' }}</a>
   </div>
   {% endif %}
+
+  <!-- M1 Thesis Readiness, Dual-Digest & Coverage Cockpit (SPEC-017 REQ-017-05) -->
+  <div class="cva-card mb-4" id="m1ReadinessCockpit">
+    <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <span class="d-inline-flex align-items-center gap-2">{{ icon('shield', 15) }} <span>M1 Thesis Readiness &amp; Coverage Diagnostics</span></span>
+      <span class="cva-soft-badge {% if m1.thesis_eval_ready %}cva-icon-mint{% else %}cva-icon-peach{% endif %}">
+        {% if m1.thesis_eval_ready %}Thesis Ready (v2 Verified){% else %}Blocked ({{ m1.blockers|length }} item{{ '' if m1.blockers|length == 1 else 's' }}){% endif %}
+      </span>
+    </div>
+    <div class="p-3">
+      <div class="row g-3">
+        <div class="col-lg-6">
+          <div class="small fw-semibold mb-1">Pre-Flight Readiness Blockers</div>
+          <ul id="m1BlockerList" class="small mb-3 ps-3">
+            {% for b in m1.blockers %}
+            <li class="mb-1">{{ b }}</li>
+            {% else %}
+            <li class="cva-muted">All M1 thesis-readiness requirements passed.</li>
+            {% endfor %}
+          </ul>
+          <div class="d-flex justify-content-between small mb-1">
+            <span class="cva-muted">Val/Test Individual Human Review</span>
+            <span class="fw-semibold">{{ m1.eval_reviewed }} / {{ m1.eval_total }} ({{ m1.eval_review_pct }}%)</span>
+          </div>
+          <div id="m1EvalProgressBar" class="progress mb-2" style="height: 8px;" role="progressbar" aria-label="Val and Test individual human review progress" aria-valuenow="{{ m1.eval_review_pct|round|int }}" aria-valuemin="0" aria-valuemax="100">
+            <div class="progress-bar" style="width: {{ m1.eval_review_pct }}%;"></div>
+          </div>
+          <div class="small cva-muted">
+            <code>manifest_sha256</code>: <code>{{ m1.manifest_sha256[:12] if m1.manifest_sha256 else 'none' }}</code> ·
+            <code>metadata_sha256</code>: <code>{{ m1.metadata_sha256[:12] if m1.metadata_sha256 else 'none' }}</code>
+          </div>
+        </div>
+        <div class="col-lg-6" id="m1LightingInventory">
+          <div class="small fw-semibold mb-1">Segment Split Ratios, Lighting Inventory &amp; Coverage Warnings</div>
+          <div class="small mb-2">
+            {% if m1.realized_split_ratios %}
+            Realized 64/20/16 split:
+            <code>{{ (m1.realized_split_ratios.get('train', 0) * 100)|round(1) }}%</code> /
+            <code>{{ (m1.realized_split_ratios.get('val', 0) * 100)|round(1) }}%</code> /
+            <code>{{ (m1.realized_split_ratios.get('test', 0) * 100)|round(1) }}%</code>
+            · Boundary buffer trimmed: <code>{{ m1.boundary_buffer_count }}</code>
+            {% else %}
+            Run <strong>Build Splits</strong> after sampling clips to compute realized 64/20/16 ratios and boundary buffer drops.
+            {% endif %}
+          </div>
+          <div class="d-flex flex-wrap gap-2 mb-2 small">
+            <span class="cva-soft-badge cva-icon-sky">Day: {{ m1.lighting_inventory.day }}</span>
+            <span class="cva-soft-badge {% if m1.lighting_inventory.low_light > 0 %}cva-icon-mint{% else %}cva-icon-peach{% endif %}">Low-light: {{ m1.lighting_inventory.low_light }}</span>
+            <span class="cva-soft-badge cva-icon-lavender">Afternoon: {{ m1.lighting_inventory.afternoon }}</span>
+            <span class="cva-soft-badge cva-icon-lavender">Unverified: {{ m1.lighting_inventory.unverified }}</span>
+          </div>
+          {% if m1.coverage_gaps or m1.sparse_clips or m1.class_coverage_warnings or m1.clip_coverage_warnings %}
+          <ul class="small cva-muted mb-0 ps-3">
+            {% for gap in m1.coverage_gaps %}<li>Coverage gap (report-only): <code>{{ gap }}</code></li>{% endfor %}
+            {% for sc in m1.sparse_clips %}<li>Sparse clip (&lt;3 segments): <code>{{ sc }}</code></li>{% endfor %}
+            {% for cw in m1.class_coverage_warnings %}<li>Class warning: {{ cw }}</li>{% endfor %}
+            {% for cpw in m1.clip_coverage_warnings %}<li>Clip split warning: {{ cpw }}</li>{% endfor %}
+          </ul>
+          {% else %}
+          <div class="small cva-muted">No lighting, sparse-clip, or class coverage warnings recorded.</div>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div class="row g-4 mb-4">
     <div class="col-lg-7">
@@ -234,7 +300,44 @@
   {% endif %}
 </section>
 
-<!-- TAB 2: Versions & Freeze (Unified DB Freeze Gate + Historical Registry) -->
+<!-- TAB 2: Dataset Explorer (Aligned with visual tab order: Overview -> Explorer -> Versions -> Weather -> Workflow) -->
+<section id="panel-explorer" class="d-none" role="tabpanel" aria-labelledby="tab-explorer">
+  <div class="row g-3 cva-explorer-layout">
+    <div class="col-12 col-lg-4">
+      <div class="cva-card h-100 d-flex flex-column">
+        <div class="cva-card-header d-flex justify-content-between align-items-center py-2">
+          <span class="d-inline-flex align-items-center gap-2">{{ icon('vault', 15) }} <span>Project Data &amp; Model Tree</span></span>
+          <button type="button" id="refreshDatasetExplorerBtn" class="cva-action-pill" aria-label="Refresh Dataset Explorer tree">Refresh</button>
+        </div>
+        <div class="p-2 border-bottom" style="border-color: var(--cva-border-soft) !important;">
+          <label for="datasetExplorerSearchInput" class="visually-hidden">Filter Dataset Explorer folders and files</label>
+          <input id="datasetExplorerSearchInput" type="search" class="form-control form-control-sm" placeholder="Filter folders, splits, clips, or manifests..." aria-label="Filter Dataset Explorer folders and files">
+        </div>
+        <div id="datasetExplorerTree" class="cva-explorer-tree p-2 flex-grow-1" role="tree" aria-label="Dataset Studio file explorer">
+          <div class="small cva-muted p-2">Open Dataset Explorer to load project dataset and model folders...</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="col-12 col-lg-8">
+      <div class="cva-card h-100">
+        <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2">
+          <span id="datasetExplorerBreadcrumb" class="small fw-semibold text-truncate" style="max-width: 72%;">Select a folder, split, or asset on the left to inspect</span>
+          <span id="datasetExplorerKindBadge" class="cva-soft-badge cva-icon-sky">Explorer</span>
+        </div>
+        <div id="datasetExplorerInspector" class="cva-explorer-inspector p-3">
+          <div class="small cva-muted">
+            Browse <strong>Raw Video Recordings</strong>, <strong>Dataset Split Views (train / val / test / unassigned)</strong>,
+            <strong>Active Dataset Files</strong> (<code>images/</code>, <code>labels/</code>, <code>splits/</code>, <code>data.yaml</code>, <code>annotations_meta.json</code>, <code>freeze_manifest.json</code>),
+            <strong>Frozen Snapshots</strong> (<code>.snapshots/</code>), <strong>Tracking Ground Truth</strong> (<code>tracking_gt/</code>), and <strong>Model Weights &amp; Runs</strong> (<code>models/</code>).
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- TAB 3: Versions & Freeze (Unified DB Freeze Gate + Historical Registry) -->
 <section id="panel-versions" class="d-none" role="tabpanel" aria-labelledby="tab-versions">
   <div class="cva-card mb-4" id="db-datasets-card">
     <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
@@ -246,10 +349,16 @@
       </form>
     </div>
     <div class="px-3 pt-2 d-flex flex-wrap justify-content-between align-items-center gap-2">
-      <div id="datasetActionFeedback" class="small cva-muted"></div>
-      <div class="form-check m-0">
-        <input id="freezeSnapshotCheck" class="form-check-input" type="checkbox" checked>
-        <label for="freezeSnapshotCheck" class="form-check-label small">Export immutable .snapshots/&lt;sha12&gt; copy on Freeze</label>
+      <div id="datasetActionFeedback" class="small cva-muted" role="status" aria-live="polite"></div>
+      <div class="d-flex flex-wrap align-items-center gap-3">
+        <div class="form-check m-0">
+          <input id="freezeRequireThesisCheck" class="form-check-input" type="checkbox">
+          <label for="freezeRequireThesisCheck" class="form-check-label small">Require thesis-ready val/test review on Freeze</label>
+        </div>
+        <div class="form-check m-0">
+          <input id="freezeSnapshotCheck" class="form-check-input" type="checkbox" checked>
+          <label for="freezeSnapshotCheck" class="form-check-label small">Export immutable .snapshots/&lt;sha12&gt; copy on Freeze</label>
+        </div>
       </div>
     </div>
     <div class="table-responsive px-3 py-2">
@@ -276,16 +385,24 @@
               </span>
             </td>
             <td>{{ d.split_counts.train }} / {{ d.split_counts.val }} / {{ d.split_counts.test }}</td>
-            <td class="cva-muted small"><code>{{ d.manifest_sha256[:12] if d.manifest_sha256 else "—" }}</code></td>
+            <td class="cva-muted small">
+              <div><code>{{ d.manifest_sha256[:12] if d.manifest_sha256 else "—" }}</code></div>
+              {% if d.metadata_sha256 %}<div style="font-size:0.72rem;">meta: <code>{{ d.metadata_sha256[:12] }}</code></div>{% endif %}
+            </td>
             <td>
               {% if d.status == 'frozen' and d.manifest_verified %}
               <span class="cva-soft-badge cva-icon-mint">Verified</span>
               {% elif d.status == 'frozen' %}
-              <span class="cva-soft-badge cva-icon-peach" title="{{ d.verification_error or 'Manifest verification failed' }}">Unverified</span>
+              <span class="cva-soft-badge cva-icon-peach">Unverified</span>
+              {% if d.verification_error %}<div class="small cva-muted mt-1">{{ d.verification_error }}</div>{% endif %}
               {% else %}
               <span class="cva-muted small">Draft</span>
               {% endif %}
-              {% if d.thesis_eval_ready %}<span class="cva-soft-badge cva-icon-sky">Thesis ready</span>{% endif %}
+              {% if d.thesis_eval_ready %}
+              <span class="cva-soft-badge cva-icon-sky">Thesis ready</span>
+              {% elif d.status == 'frozen' %}
+              <span class="cva-soft-badge cva-icon-lavender">Not thesis ready</span>
+              {% endif %}
             </td>
             <td class="text-end">
               {% if d.status != 'frozen' %}
@@ -455,43 +572,6 @@
           {% endfor %}
         </tbody>
       </table>
-    </div>
-  </div>
-</section>
-
-<!-- TAB 5: Dataset Explorer (File-Explorer Tree & Asset Inspector for raw, splits, snapshots, tracking_gt & models) -->
-<section id="panel-explorer" class="d-none" role="tabpanel" aria-labelledby="tab-explorer">
-  <div class="row g-3 cva-explorer-layout">
-    <div class="col-12 col-lg-4">
-      <div class="cva-card h-100 d-flex flex-column">
-        <div class="cva-card-header d-flex justify-content-between align-items-center py-2">
-          <span class="d-inline-flex align-items-center gap-2">{{ icon('vault', 15) }} <span>Project Data &amp; Model Tree</span></span>
-          <button type="button" id="refreshDatasetExplorerBtn" class="cva-action-pill" aria-label="Refresh Dataset Explorer tree">Refresh</button>
-        </div>
-        <div class="p-2 border-bottom" style="border-color: var(--cva-border-soft) !important;">
-          <label for="datasetExplorerSearchInput" class="visually-hidden">Filter Dataset Explorer folders and files</label>
-          <input id="datasetExplorerSearchInput" type="search" class="form-control form-control-sm" placeholder="Filter folders, splits, clips, or manifests..." aria-label="Filter Dataset Explorer folders and files">
-        </div>
-        <div id="datasetExplorerTree" class="cva-explorer-tree p-2 flex-grow-1" role="tree" aria-label="Dataset Studio file explorer">
-          <div class="small cva-muted p-2">Loading dataset and model folders...</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="col-12 col-lg-8">
-      <div class="cva-card h-100">
-        <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2">
-          <span id="datasetExplorerBreadcrumb" class="small fw-semibold text-truncate" style="max-width: 72%;">Select a folder, split, or asset on the left to inspect</span>
-          <span id="datasetExplorerKindBadge" class="cva-soft-badge cva-icon-sky">Explorer</span>
-        </div>
-        <div id="datasetExplorerInspector" class="cva-explorer-inspector p-3">
-          <div class="small cva-muted">
-            Browse <strong>Raw Video Recordings</strong>, <strong>Dataset Split Views (train / val / test / unassigned)</strong>,
-            <strong>Active Dataset Files</strong> (<code>images/</code>, <code>labels/</code>, <code>splits/</code>, <code>data.yaml</code>, <code>annotations_meta.json</code>, <code>freeze_manifest.json</code>),
-            <strong>Frozen Snapshots</strong> (<code>.snapshots/</code>), <strong>Tracking Ground Truth</strong> (<code>tracking_gt/</code>), and <strong>Model Weights &amp; Runs</strong> (<code>models/</code>).
-          </div>
-        </div>
-      </div>
     </div>
   </div>
 </section>

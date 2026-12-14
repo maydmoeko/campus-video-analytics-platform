@@ -12,6 +12,9 @@ from video_analytics.dashboard.services.context import ServiceContext
 from video_analytics.dashboard.services.dataset_explorer_service import (
     DatasetExplorerMixin,
 )
+from video_analytics.dashboard.services.dataset_readiness import (
+    build_m1_readiness_summary,
+)
 from video_analytics.dashboard.services.routing_service import ModelRoutingService
 from video_analytics.dataset.curation import (
     extract_session_group,
@@ -29,17 +32,56 @@ class DatasetStudioService(DatasetExplorerMixin):
     def __init__(self, ctx: ServiceContext, routing: ModelRoutingService) -> None:
         self.ctx = ctx
         self.routing = routing
+        self._manifest_verify_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+    def _manifest_cache_key(self, ds_dir: Path) -> tuple[Any, ...]:
+        """Compute an mtime-based key invalidating cache immediately on any manifest/meta/split edit (`[REQ-017-12]`)."""
+        resolved = ds_dir.resolve()
+        watched = (
+            resolved / "freeze_manifest.json",
+            resolved / "annotations_meta.json",
+            resolved / "splits" / "train.txt",
+            resolved / "splits" / "val.txt",
+            resolved / "splits" / "test.txt",
+        )
+        stamps: list[tuple[int, int]] = []
+        for p in watched:
+            try:
+                st = p.stat()
+                stamps.append((int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                stamps.append((0, 0))
+        return (str(resolved), tuple(stamps))
+
+    def _verify_manifest_cached(
+        self, ds_dir: Path, *, expected_sha256: str | None = None
+    ) -> dict[str, Any]:
+        """Deduplicate `verify_dataset_manifest()` across studio context + dataset list while enforcing `expected_sha256`."""
+        key = self._manifest_cache_key(ds_dir)
+        cached = self._manifest_verify_cache.get(key)
+        if cached is None:
+            verified = verify_dataset_manifest(
+                ds_dir,
+                expected_sha256=expected_sha256,
+                repo_root=self.ctx.repo_root,
+            )
+            if len(self._manifest_verify_cache) >= 32:
+                self._manifest_verify_cache.clear()
+            self._manifest_verify_cache[key] = dict(verified)
+            return verified
+        if expected_sha256 and cached.get("manifest_sha256") != expected_sha256:
+            raise ValueError(
+                f"Manifest SHA-256 mismatch: expected {expected_sha256}, found {cached.get('manifest_sha256')}."
+            )
+        return dict(cached)
 
     def load_dataset_studio_context(self) -> dict[str, Any]:
-        """Return cached 6-Point Dataset Health Profile + 8-Menu & Three Cautions metadata."""
+        """Return cached 6-Point Dataset Health Profile + 8-Menu, Three Cautions & M1 Readiness metadata."""
         context = build_dataset_studio_context(self.ctx.paths)
         freeze_info = context.get("freeze_info")
         if freeze_info:
             try:
-                verified = verify_dataset_manifest(
-                    self.ctx.paths.active_dataset_dir,
-                    repo_root=self.ctx.repo_root,
-                )
+                verified = self._verify_manifest_cached(self.ctx.paths.active_dataset_dir)
                 freeze_info["verified"] = True
                 freeze_info["metadata_sha256"] = verified["metadata_sha256"]
                 freeze_info["thesis_eval_ready"] = verified["thesis_eval_ready"]
@@ -47,6 +89,7 @@ class DatasetStudioService(DatasetExplorerMixin):
                 freeze_info["verified"] = False
                 freeze_info["thesis_eval_ready"] = False
                 freeze_info["verification_error"] = str(exc)
+        context["m1_readiness"] = build_m1_readiness_summary(self.ctx.paths, context)
         return context
 
     def list_vault_assets(
@@ -97,10 +140,9 @@ class DatasetStudioService(DatasetExplorerMixin):
             if d.status == "frozen":
                 try:
                     ds_dir = (self.ctx.repo_root / d.data_yaml_path).resolve().parent
-                    verified = verify_dataset_manifest(
+                    verified = self._verify_manifest_cached(
                         ds_dir,
                         expected_sha256=d.manifest_sha256,
-                        repo_root=self.ctx.repo_root,
                     )
                     item["manifest_verified"] = True
                     item["thesis_eval_ready"] = verified["thesis_eval_ready"]
@@ -519,6 +561,7 @@ class DatasetStudioService(DatasetExplorerMixin):
             require_thesis_grade=bool(opts.get("require_thesis_grade", False)),
             snapshot_on_freeze=bool(opts.get("snapshot_on_freeze", False)),
         )
+        self._manifest_verify_cache.clear()
 
         with self.ctx.db_scope() as session:
             repo = AnalyticsRepository(session)
