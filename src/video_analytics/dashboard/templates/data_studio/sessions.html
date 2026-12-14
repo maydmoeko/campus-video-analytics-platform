@@ -23,10 +23,9 @@
     <strong>{{ unregistered_clips|length }} raw clip(s)</strong> found in configured raw clip directories are not yet linked to a recording session.
     Use <strong>Scan Raw Clips</strong> to group them automatically by folder into probed sessions.
   </div>
-  <span id="scanFeedbackBanner" class="small fw-semibold"></span>
 </div>
 {% endif %}
-<div id="scanRawFeedback" class="small cva-muted mb-2"></div>
+<div id="scanRawFeedback" class="small cva-muted mb-2" role="status" aria-live="polite"></div>
 
 <div class="row g-4">
   <div class="col-lg-4">
@@ -41,12 +40,13 @@
             <label for="sessionClipSelect" class="cva-field-label">Pick Indexed Clip</label>
             <select id="sessionClipSelect" class="form-select form-select-sm">
               <option value="">-- Select raw clip --</option>
+              {% set unreg_paths = unregistered_clips|map(attribute='repo_path')|list %}
               {% for uc in unregistered_clips %}
               <option value="{{ uc.repo_path }}" data-session-code="{{ uc.suggested_session_code }}" data-time-block="{{ uc.suggested_time_block or '' }}">
                 [New] {{ uc.suggested_session_code }} / {{ uc.name }}
               </option>
               {% endfor %}
-              {% for clip in available_clips %}
+              {% for clip in available_clips if clip not in unreg_paths %}
               <option value="{{ clip }}">{{ clip }}</option>
               {% endfor %}
             </select>
@@ -90,7 +90,7 @@
           </div>
           <button type="submit" class="cva-btn-charcoal w-100 justify-content-center">{{ icon('save', 14) }} <span>Register Session</span></button>
         </form>
-        <div id="sessionFeedback" class="small cva-muted mt-2"></div>
+        <div id="sessionFeedback" class="small cva-muted mt-2" role="status" aria-live="polite"></div>
       </div>
     </div>
   </div>
