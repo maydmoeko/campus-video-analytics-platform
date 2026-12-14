@@ -26,14 +26,52 @@
   </div>
 </div>
 
+{% set frozen_datasets_on_disk = datasets|selectattr('status', 'equalto', 'frozen')|list if datasets else [] %}
+{% if frozen_datasets_on_disk %}
+<div id="postFreezeMutationBanner" class="cva-info-banner mb-3" role="note">
+  <div class="small">
+    {{ icon('alert', 14) }}
+    <strong>Post-Freeze Integrity Notice:</strong>
+    {{ frozen_datasets_on_disk|length }} frozen dataset record(s) reference <code>data/datasets/campus6/</code>. Editing labels or rebuilding splits will require creating and freezing a new version to keep <code>manifest_sha256</code> and <code>metadata_sha256</code> verified.
+  </div>
+</div>
+{% endif %}
+
 <div class="cva-card mb-3">
-  <div class="cva-card-header d-flex align-items-center gap-2">
-    {{ icon('check', 15) }} <span>Manual Crossing Events</span>
-    <span class="cva-muted small">Read-only audit summary</span>
-  </div>
-  <div class="p-3">
-    <div id="countEventSummary" class="small mt-2" aria-live="polite"></div>
-  </div>
+  <details id="countEventsDetails">
+    <summary class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2" style="cursor:pointer;list-style:none;">
+      <span class="d-inline-flex align-items-center gap-2">
+        {{ icon('check', 15) }} <span>Manual Crossing Events (Local CSV Sidecar)</span>
+        <span id="countEventCountBadge" class="cva-soft-badge cva-icon-lavender">0 clips</span>
+      </span>
+      <span class="cva-muted small">Click to import or audit clip-level ground-truth counts</span>
+    </summary>
+    <div class="p-3 border-top" style="border-color: var(--cva-border-soft) !important;">
+      <form id="countEventImportForm" class="row g-2 align-items-end mb-2">
+        <div class="col-12 col-md-5">
+          <label for="countEventClipSelect" class="cva-field-label">Sampled Clip (Clip ID)</label>
+          <select id="countEventClipSelect" class="form-select form-select-sm" aria-label="Target sampled clip for crossing-event CSV">
+            <option value="">Sample frames from a clip first to populate clip IDs</option>
+          </select>
+        </div>
+        <div class="col-12 col-md-4">
+          <label for="countEventFileInput" class="cva-field-label">Crossing-Event CSV (.csv)</label>
+          <input id="countEventFileInput" type="file" accept=".csv" class="form-control form-control-sm">
+        </div>
+        <div class="col-12 col-md-3 d-grid">
+          <button type="submit" id="countEventImportBtn" class="cva-btn-charcoal justify-content-center"
+            title="Atomically validate and import local clip-level count-event CSV">
+            {{ icon('upload', 14) }} <span>Import Count CSV</span>
+          </button>
+        </div>
+      </form>
+      <div class="small cva-muted mb-2">
+        Required header: <code>clip_id,t_sec,line_id,class,direction</code> (all-or-nothing atomic validation; sidecars stay local-only and are hashed into <code>metadata_sha256</code>).
+      </div>
+      <div id="countEventImportFeedback" class="small cva-muted mb-2" role="status" aria-live="polite"></div>
+      <div id="countEventSummary" class="small" role="status" aria-live="polite"></div>
+    </div>
+  </details>
 </div>
 
 <!-- Row 1: Source Clip Frame Sampler & COCO Auto-Label Toolbars -->
@@ -122,13 +160,16 @@
           </div>
           <input id="extractPrefixInput" type="hidden" value="gateA">
           <div class="col-12 d-flex flex-wrap justify-content-between align-items-center gap-2 mt-2">
-            <span id="selectedClipMetaReadout" class="small cva-muted text-truncate">
-              {% if active_clip_info and active_clip_info.fps %}
-                Probed: {{ active_clip_info.width }}×{{ active_clip_info.height }} @ {{ "%.2f"|format(active_clip_info.fps) }} FPS · {{ "%.1f"|format(active_clip_info.duration_s or 0) }}s · {{ active_clip_info.extracted_frames_count }} sampled
-              {% else %}
-                Select one or more recorded clips to sample frames at Sample FPS.
-              {% endif %}
-            </span>
+            <div class="d-flex flex-wrap align-items-center gap-2 min-w-0">
+              <span id="extractModeIndicator" class="cva-soft-badge cva-icon-sky">Single Clip Mode</span>
+              <span id="selectedClipMetaReadout" class="small cva-muted text-truncate">
+                {% if active_clip_info and active_clip_info.fps %}
+                  Probed: {{ active_clip_info.width }}×{{ active_clip_info.height }} @ {{ "%.2f"|format(active_clip_info.fps) }} FPS · {{ "%.1f"|format(active_clip_info.duration_s or 0) }}s · {{ active_clip_info.extracted_frames_count }} sampled (cap: 250 frames/clip)
+                {% else %}
+                  Select one or more recorded clips to sample frames at Sample FPS (cap: 250 frames/clip).
+                {% endif %}
+              </span>
+            </div>
             <button type="submit" id="extractSubmitBtn" class="cva-btn-charcoal justify-content-center"
               title="Extract frames from selected source clip(s)">
               {{ icon('scissors', 14) }} <span>Extract Frames</span>
@@ -216,7 +257,8 @@
       <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2">
         <div class="d-flex align-items-center gap-2 min-w-0 flex-wrap">
           <span id="activeFramePos" class="cva-soft-badge cva-icon-lavender">0 / 0</span>
-          <span id="activeFrameTitle" class="small fw-semibold text-truncate" style="max-width: 280px;">—</span>
+          <span id="activeFrameTitle" class="small fw-semibold text-truncate" style="max-width: 240px;">—</span>
+          <span id="activeFrameSplitBadge" class="cva-soft-badge cva-icon-lavender">unassigned</span>
           <span id="activeFrameProvenanceBadge" class="cva-soft-badge cva-icon-sky">Unlabeled</span>
           <span id="annotationSaveStateBadge" class="cva-soft-badge cva-icon-mint d-none">Saved</span>
         </div>
@@ -262,13 +304,28 @@
             </button>
             {% endfor %}
           </div>
-          <div class="d-flex align-items-center gap-2">
+          <div class="d-flex flex-wrap align-items-center gap-1">
             <label for="activeFrameConditionSelect" class="visually-hidden">Active frame scene condition</label>
             <select id="activeFrameConditionSelect" class="form-select form-select-sm" style="width: auto;" aria-label="Active frame scene condition">
               {% for cond in conditions %}
               <option value="{{ cond }}">{{ cond|replace('_', ' ') }}</option>
               {% endfor %}
             </select>
+            <button type="button" id="undoBoxBtn" class="cva-action-pill" disabled aria-label="Undo last bounding box edit" title="Undo (Ctrl+Z)">
+              {{ icon('undo', 12) }} <span>Undo</span>
+            </button>
+            <button type="button" id="redoBoxBtn" class="cva-action-pill" disabled aria-label="Redo bounding box edit" title="Redo (Ctrl+Shift+Z)">
+              {{ icon('redo', 12) }} <span>Redo</span>
+            </button>
+            <button type="button" id="zoomOutCanvasBtn" class="cva-action-pill" aria-label="Zoom out annotation canvas" title="Zoom out">
+              {{ icon('zoom-out', 12) }}
+            </button>
+            <button type="button" id="zoomResetCanvasBtn" class="cva-action-pill" aria-label="Reset canvas zoom to 100 percent" title="Reset zoom (0)">
+              <span id="zoomReadoutLabel">100%</span>
+            </button>
+            <button type="button" id="zoomInCanvasBtn" class="cva-action-pill" aria-label="Zoom in annotation canvas" title="Zoom in">
+              {{ icon('zoom-in', 12) }}
+            </button>
             <button type="button" id="deleteSelectedBoxBtn" class="cva-action-pill" disabled aria-label="Delete selected bounding box" title="Delete selected box (Delete / Backspace)">
               Delete Box
             </button>
@@ -303,12 +360,20 @@
             aria-label="Filter frames">
         </div>
         <div class="d-flex flex-wrap gap-1">
-          <button type="button" class="cva-class-chip active" data-frame-filter="all">All (<span id="filterCountAll">{{ frames|length }}</span>)</button>
-          <button type="button" class="cva-class-chip" data-frame-filter="unlabeled"
+          <button type="button" class="cva-class-chip active" data-frame-filter="all" aria-pressed="true">All (<span id="filterCountAll">{{ frames|length }}</span>)</button>
+          <button type="button" class="cva-class-chip" data-frame-filter="needs_review" aria-pressed="false"
+            aria-label="Show frames needing individual human review">Needs Review (<span id="filterCountNeedsReview">0</span>)</button>
+          <button type="button" class="cva-class-chip" data-frame-filter="val_test" aria-pressed="false"
+            aria-label="Show validation and test split frames">Val/Test (<span id="filterCountValTest">0</span>)</button>
+          <button type="button" class="cva-class-chip" data-frame-filter="auto" aria-pressed="false"
+            aria-label="Show auto-labeled frames">Auto (<span id="filterCountAuto">0</span>)</button>
+          <button type="button" class="cva-class-chip" data-frame-filter="bulk_accepted" aria-pressed="false"
+            aria-label="Show bulk-accepted frames">Bulk (<span id="filterCountBulkAccepted">0</span>)</button>
+          <button type="button" class="cva-class-chip" data-frame-filter="unlabeled" aria-pressed="false"
             aria-label="Show unlabeled frames">Unlabeled (<span id="filterCountUnlabeled">0</span>)</button>
-          <button type="button" class="cva-class-chip" data-frame-filter="labeled"
+          <button type="button" class="cva-class-chip" data-frame-filter="labeled" aria-pressed="false"
             aria-label="Show labeled frames">Labeled (<span id="filterCountLabeled">0</span>)</button>
-          <button type="button" class="cva-class-chip" data-frame-filter="empty"
+          <button type="button" class="cva-class-chip" data-frame-filter="empty" aria-pressed="false"
             aria-label="Show 0-box empty frames">Empty (<span id="filterCountEmpty">0</span>)</button>
         </div>
       </div>
@@ -362,7 +427,7 @@
     <span class="d-inline-flex align-items-center gap-2">{{ icon('annotate', 15) }} <span>CVAT Bridge &amp; 4-Gate QA Import</span></span>
     <div class="d-flex align-items-center gap-2">
       <span class="cva-soft-badge cva-icon-mint">4 Validation Gates</span>
-      <a href="{{ cvat_cfg.cvat_url }}" target="_blank" rel="noopener" class="cva-btn-ghost py-1 px-2 small">Open Local CVAT</a>
+      <a href="{{ cvat_cfg.cvat_url }}" target="_blank" rel="noopener noreferrer" class="cva-btn-ghost py-1 px-2 small">Open Local CVAT</a>
     </div>
   </div>
   <div class="p-3">

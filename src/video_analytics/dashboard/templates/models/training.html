@@ -70,9 +70,12 @@
           </div>
           <div class="mb-2">
             <label for="trainDatasetSelect" class="cva-field-label">Dataset Snapshot</label>
+            {% set sel_ns = namespace(found=false) %}
             <select id="trainDatasetSelect" class="form-select form-select-sm">
               {% for ds in datasets %}
-              <option value="{{ ds.dataset_id }}" {% if ds.status=='frozen' %}selected{% endif %}>
+              {% set is_sel = (ds.status == 'frozen') and (not sel_ns.found) %}
+              {% if is_sel %}{% set sel_ns.found = true %}{% endif %}
+              <option value="{{ ds.dataset_id }}" {% if is_sel %}selected{% endif %}>
                 #{{ ds.dataset_id }} · {{ ds.name }} ({{ ds.version }}) [{{ ds.status }}]
               </option>
               {% else %}
@@ -121,22 +124,25 @@
               <input id="trainSeedInput" type="number" min="0" value="42" class="form-control form-control-sm">
             </div>
           </div>
-          <div class="d-flex gap-3 mb-3">
+          <div class="d-flex flex-wrap gap-3 mb-2">
             <div class="form-check">
-              <input id="trainDryRunCheck" class="form-check-input" type="checkbox" checked>
-              <label class="form-check-label small" for="trainDryRunCheck">Dry-Run</label>
+              <input id="trainDryRunCheck" class="form-check-input" type="checkbox" checked aria-describedby="trainDryRunHint">
+              <label class="form-check-label small" for="trainDryRunCheck">Dry-Run (validate config only)</label>
             </div>
             <div class="form-check">
               <input id="trainRectCheck" class="form-check-input" type="checkbox" checked>
               <label class="form-check-label small" for="trainRectCheck">Rectangular</label>
             </div>
           </div>
-          <button type="submit" class="cva-btn-charcoal w-100 justify-content-center"
+          <div id="trainDryRunHint" class="small cva-muted mb-3">
+            Uncheck Dry-Run for full GPU/CPU fine-tuning on a verified frozen snapshot.
+          </div>
+          <button type="submit" id="trainSubmitBtn" class="cva-btn-charcoal w-100 justify-content-center"
             title="Start isolated YOLOv8 training job">
             {{ icon('play', 14) }} <span>Start Training ({{ host_hw.precision_badge }})</span>
           </button>
         </form>
-        <div id="trainFeedback" class="small cva-muted mt-2"></div>
+        <div id="trainFeedback" class="small cva-muted mt-2" role="status" aria-live="polite"></div>
         {% else %}
         <div class="cva-muted small">Admin only</div>
         {% endif %}
@@ -152,8 +158,8 @@
         <span class="cva-soft-badge cva-icon-sky">mAP &amp; Loss</span>
       </div>
       <div class="p-3">
-        <canvas id="trainingCurvesCanvas" height="115"></canvas>
-        <div id="trainingCurvesSummary" class="small cva-muted mt-2">
+        <canvas id="trainingCurvesCanvas" height="115" role="img" aria-label="Training epoch mAP and loss curves"></canvas>
+        <div id="trainingCurvesSummary" class="small cva-muted mt-2" role="status" aria-live="polite">
           Select a training job below and click Plot to visualize mAP@50, mAP@50-95, box loss, and cls loss.
         </div>
       </div>
