@@ -129,14 +129,28 @@
     let activeDrawClassId = 2;
     let isDirty = false;
     let dragState = null;
+    let undoStack = [];
+    let redoStack = [];
+    let zoomLevel = 1;
+    let panX = 0;
+    let panY = 0;
+    let spacePanActive = false;
+    let imageLoadToken = 0;
 
     const feedbackEl = document.getElementById("annotateFeedback");
     const frameListEl = document.getElementById("frameListContainer");
     const frameCountBadge = document.getElementById("frameCountBadge");
     const activeFrameTitle = document.getElementById("activeFrameTitle");
     const activeFramePos = document.getElementById("activeFramePos");
+    const activeFrameSplitBadge = document.getElementById("activeFrameSplitBadge");
     const activeFrameProvBadge = document.getElementById("activeFrameProvenanceBadge");
     const saveStateBadge = document.getElementById("annotationSaveStateBadge");
+    const undoBtn = document.getElementById("undoBoxBtn");
+    const redoBtn = document.getElementById("redoBoxBtn");
+    const zoomOutBtn = document.getElementById("zoomOutCanvasBtn");
+    const zoomResetBtn = document.getElementById("zoomResetCanvasBtn");
+    const zoomInBtn = document.getElementById("zoomInCanvasBtn");
+    const zoomReadoutLabel = document.getElementById("zoomReadoutLabel");
     const saveBtn = document.getElementById("saveAnnotationBtn");
     const saveNextBtn = document.getElementById("saveAndNextAnnotationBtn");
     const markEmptyBtn = document.getElementById("markEmptyFrameBtn");
@@ -158,6 +172,65 @@
     const frameNextPageBtn = document.getElementById("frameNextPageBtn");
     const framePageReadout = document.getElementById("framePageReadout");
     const countEventSummary = document.getElementById("countEventSummary");
+    const countEventCountBadge = document.getElementById("countEventCountBadge");
+    const countEventClipSelect = document.getElementById("countEventClipSelect");
+    const countEventImportForm = document.getElementById("countEventImportForm");
+    const countEventFileInput = document.getElementById("countEventFileInput");
+    const countEventImportBtn = document.getElementById("countEventImportBtn");
+    const countEventImportFeedback = document.getElementById("countEventImportFeedback");
+
+    function buildSampledClipMap() {
+      const byClipId = {};
+      frames.forEach((fr) => {
+        const cid = String(fr && fr.clip_id ? fr.clip_id : "").trim();
+        if (!cid || byClipId[cid]) return;
+        const src = String(fr.source_video || fr.image_name || cid);
+        const parts = src.split("/");
+        byClipId[cid] = parts[parts.length - 1] || cid;
+      });
+      return byClipId;
+    }
+
+    function syncCountEventClipSelect() {
+      if (!countEventClipSelect) return;
+      const prev = countEventClipSelect.value;
+      const byClipId = buildSampledClipMap();
+      const ids = Object.keys(byClipId);
+      countEventClipSelect.innerHTML = "";
+      if (!ids.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "Sample frames from a clip first to populate clip IDs";
+        countEventClipSelect.appendChild(opt);
+        return;
+      }
+      ids.forEach((cid) => {
+        const opt = document.createElement("option");
+        opt.value = cid;
+        opt.textContent = byClipId[cid] + " (" + cid + ")";
+        countEventClipSelect.appendChild(opt);
+      });
+      if (prev && byClipId[prev]) countEventClipSelect.value = prev;
+    }
+
+    function formatCountBreakdown(row) {
+      const byDir = row.class_direction_counts || {};
+      const byCls = row.class_counts || {};
+      const dirKeys = Object.keys(byDir);
+      if (dirKeys.length) {
+        return dirKeys
+          .map((cls) => {
+            const d = byDir[cls] || {};
+            return cls + ": " + Number(d.IN || 0) + " IN / " + Number(d.OUT || 0) + " OUT";
+          })
+          .join(", ");
+      }
+      const clsKeys = Object.keys(byCls);
+      if (clsKeys.length) {
+        return clsKeys.map((cls) => cls + ": " + Number(byCls[cls] || 0)).join(", ");
+      }
+      return "";
+    }
 
     async function refreshCountEventSummary() {
       if (!countEventSummary) return;
@@ -167,11 +240,87 @@
         return;
       }
       const rows = resp.data.events || [];
-      countEventSummary.textContent = rows.length
-        ? rows.map((row) => row.clip_id + ": " + row.event_count + " events · " + row.sha256.slice(0, 12)).join(" | ")
-        : "No count-event CSVs imported.";
+      const clipMap = buildSampledClipMap();
+      if (countEventCountBadge) {
+        countEventCountBadge.textContent = rows.length + (rows.length === 1 ? " clip" : " clips");
+      }
+      if (!rows.length) {
+        countEventSummary.textContent = "No count-event CSVs imported yet.";
+        return;
+      }
+      countEventSummary.innerHTML = rows
+        .map((row) => {
+          const humanName = clipMap[row.clip_id] || row.clip_id;
+          const breakdown = formatCountBreakdown(row);
+          return (
+            '<div class="py-1 border-bottom" style="border-color: var(--cva-border-soft) !important;">' +
+            "<strong>" + escHtml(humanName) + "</strong> " +
+            '<code class="small">' + escHtml(row.clip_id) + "</code> · " +
+            escHtml(String(row.event_count)) + " events · " +
+            '<code class="small">' + escHtml(String(row.sha256 || "").slice(0, 12)) + "</code>" +
+            (breakdown ? '<div class="cva-muted">' + escHtml(breakdown) + "</div>" : "") +
+            "</div>"
+          );
+        })
+        .join("");
     }
 
+    if (countEventImportForm) {
+      countEventImportForm.addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        if (isBusy) return;
+        const clipId = countEventClipSelect ? countEventClipSelect.value.trim() : "";
+        const file = countEventFileInput && countEventFileInput.files ? countEventFileInput.files[0] : null;
+        if (!clipId || !file) {
+          if (countEventImportFeedback) {
+            countEventImportFeedback.textContent = "Select a sampled clip and choose a .csv count-event file first.";
+            countEventImportFeedback.classList.add("cva-text-danger");
+          }
+          return;
+        }
+        const fd = new FormData();
+        fd.append("clip_id", clipId);
+        fd.append("file", file);
+        if (countEventImportBtn) countEventImportBtn.disabled = true;
+        if (countEventImportFeedback) {
+          countEventImportFeedback.classList.remove("cva-text-danger");
+          countEventImportFeedback.textContent = "Validating and importing count-event CSV...";
+        }
+        try {
+          const resp = await fetch("/api/annotate/count-events/import", {
+            method: "POST",
+            headers: { "X-CSRF-Token": getCsrfToken() },
+            body: fd,
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            if (countEventImportFeedback) {
+              countEventImportFeedback.textContent = "Atomic reject (" + resp.status + "): " + (data.error || "Invalid CSV.");
+              countEventImportFeedback.classList.add("cva-text-danger");
+            }
+            setFeedback(data.error || "Count-event CSV import failed.", true);
+            return;
+          }
+          if (countEventFileInput) countEventFileInput.value = "";
+          if (countEventImportFeedback) {
+            countEventImportFeedback.classList.remove("cva-text-danger");
+            countEventImportFeedback.textContent =
+              "Imported " + Number(data.event_count || 0) + " crossing events for " + clipId + " (SHA-256 " + String(data.sha256 || "").slice(0, 12) + ").";
+          }
+          await refreshCountEventSummary();
+          setFeedback("Imported local count-event CSV (" + Number(data.event_count || 0) + " events).", false);
+        } catch (err) {
+          if (countEventImportFeedback) {
+            countEventImportFeedback.textContent = "Network error importing CSV: " + String(err);
+            countEventImportFeedback.classList.add("cva-text-danger");
+          }
+        } finally {
+          if (countEventImportBtn) countEventImportBtn.disabled = false;
+        }
+      });
+    }
+
+    syncCountEventClipSelect();
     refreshCountEventSummary();
 
     function isFrameLabeled(fr) {
@@ -181,13 +330,89 @@
     function setFeedback(msg, isError) {
       if (!feedbackEl) return;
       feedbackEl.textContent = msg;
-      feedbackEl.style.color = isError ? "#dc2626" : "";
+      feedbackEl.classList.toggle("cva-text-danger", Boolean(isError));
     }
+
+    function pushUndoSnapshot() {
+      undoStack.push(JSON.stringify(draftBoxes));
+      if (undoStack.length > 50) undoStack.shift();
+      redoStack = [];
+      syncSaveStateUI();
+    }
+
+    function undoCanvasEdit() {
+      if (!undoStack.length) return;
+      redoStack.push(JSON.stringify(draftBoxes));
+      draftBoxes = cloneBoxes(JSON.parse(undoStack.pop()));
+      selectedBoxIdx = -1;
+      markDirty(true);
+      renderCanvasEditor();
+      setFeedback("Undid last bounding box edit.", false);
+    }
+
+    function redoCanvasEdit() {
+      if (!redoStack.length) return;
+      undoStack.push(JSON.stringify(draftBoxes));
+      draftBoxes = cloneBoxes(JSON.parse(redoStack.pop()));
+      selectedBoxIdx = -1;
+      markDirty(true);
+      renderCanvasEditor();
+      setFeedback("Redid bounding box edit.", false);
+    }
+
+    function clampPan() {
+      const maxX = Math.max(0, canvas.width * (zoomLevel - 1));
+      const maxY = Math.max(0, canvas.height * (zoomLevel - 1));
+      panX = Math.max(-maxX, Math.min(0, panX));
+      panY = Math.max(-maxY, Math.min(0, panY));
+    }
+
+    function setZoomLevel(nextZoom) {
+      zoomLevel = Math.max(1, Math.min(4, Number(nextZoom) || 1));
+      if (zoomLevel === 1) {
+        panX = 0;
+        panY = 0;
+      } else {
+        clampPan();
+      }
+      if (zoomReadoutLabel) zoomReadoutLabel.textContent = Math.round(zoomLevel * 100) + "%";
+      renderCanvasEditor();
+    }
+
+    function confirmDiscardDirty(targetLabel, onProceed) {
+      if (!isDirty || activeFrameIdx < 0 || !frames[activeFrameIdx]) {
+        onProceed();
+        return;
+      }
+      const curName = frames[activeFrameIdx].image_name || "current frame";
+      const msg = "You have unsaved bounding box edits on " + curName + ". Discard them and switch to " + targetLabel + "?";
+      if (typeof window.cvaConfirm === "function") {
+        window.cvaConfirm({
+          title: "Discard Unsaved Canvas Edits?",
+          message: msg,
+          confirmLabel: "Discard & Switch",
+          danger: true,
+        }).then((ok) => {
+          if (ok) onProceed();
+        });
+      } else if (window.confirm(msg)) {
+        onProceed();
+      }
+    }
+
+    window.addEventListener("beforeunload", function (ev) {
+      if (isDirty) {
+        ev.preventDefault();
+        ev.returnValue = "";
+      }
+    });
 
     function syncSaveStateUI() {
       if (deleteBoxBtn) {
         deleteBoxBtn.disabled = isBusy || selectedBoxIdx < 0 || selectedBoxIdx >= draftBoxes.length;
       }
+      if (undoBtn) undoBtn.disabled = isBusy || !undoStack.length;
+      if (redoBtn) redoBtn.disabled = isBusy || !redoStack.length;
       const hasActive = activeFrameIdx >= 0 && Boolean(frames[activeFrameIdx]);
       if (saveBtn) saveBtn.disabled = isBusy || !hasActive;
       if (saveNextBtn) saveNextBtn.disabled = isBusy || !hasActive;
@@ -298,14 +523,45 @@
     const selThreeBtn = document.getElementById("selectThreeClipsBtn");
     const selAllBtn = document.getElementById("selectAllClipsBtn");
     const clrBatchBtn = document.getElementById("clearBatchClipsBtn");
+    const extractModeBadge = document.getElementById("extractModeIndicator");
+    const extractSubmitBtn = document.getElementById("extractSubmitBtn");
+    const extractCondEl = document.getElementById("extractConditionSelect");
+    const extractLightEl = document.getElementById("lightingBucketSelect");
+
     function getBatchChecks() {
       return Array.from(document.querySelectorAll(".js-batch-clip-check"));
     }
+
+    function syncExtractModeIndicator() {
+      const checkedCount = getBatchChecks().filter((c) => c.checked).length;
+      if (extractModeBadge) {
+        extractModeBadge.textContent = checkedCount > 0 ? "Batch Mode (" + checkedCount + " clips)" : "Single Clip Mode";
+        extractModeBadge.className = "cva-soft-badge " + (checkedCount > 0 ? "cva-icon-mint" : "cva-icon-sky");
+      }
+      if (extractSubmitBtn) {
+        const span = extractSubmitBtn.querySelector("span");
+        if (span) span.textContent = checkedCount > 0 ? "Extract " + checkedCount + " Clips" : "Extract Frames";
+      }
+    }
+
+    function syncConditionToLightingBucket() {
+      if (!extractCondEl || !extractLightEl) return;
+      const condVal = String(extractCondEl.value || "").toLowerCase();
+      extractLightEl.value = condVal === "night" || condVal === "low_light" ? "low_light" : "day";
+    }
+
+    if (extractCondEl) {
+      extractCondEl.addEventListener("change", syncConditionToLightingBucket);
+    }
+    getBatchChecks().forEach((chk) => {
+      chk.addEventListener("change", syncExtractModeIndicator);
+    });
     if (selThreeBtn) {
       selThreeBtn.addEventListener("click", function () {
         getBatchChecks().forEach((chk, i) => {
           chk.checked = i < 3;
         });
+        syncExtractModeIndicator();
       });
     }
     if (selAllBtn) {
@@ -313,6 +569,7 @@
         getBatchChecks().forEach((chk) => {
           chk.checked = true;
         });
+        syncExtractModeIndicator();
       });
     }
     if (clrBatchBtn) {
@@ -320,8 +577,10 @@
         getBatchChecks().forEach((chk) => {
           chk.checked = false;
         });
+        syncExtractModeIndicator();
       });
     }
+    syncExtractModeIndicator();
 
     function setActiveDrawClass(cid) {
       const nextCid = Number(cid);
@@ -332,12 +591,19 @@
       });
       if (selectedBoxIdx >= 0 && draftBoxes[selectedBoxIdx]) {
         if (draftBoxes[selectedBoxIdx].class_id !== nextCid) {
+          pushUndoSnapshot();
           draftBoxes[selectedBoxIdx].class_id = nextCid;
           markDirty(true);
           renderCanvasEditor();
         }
       }
     }
+
+    if (undoBtn) undoBtn.addEventListener("click", undoCanvasEdit);
+    if (redoBtn) redoBtn.addEventListener("click", redoCanvasEdit);
+    if (zoomInBtn) zoomInBtn.addEventListener("click", () => setZoomLevel(zoomLevel + 0.5));
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", () => setZoomLevel(zoomLevel - 0.5));
+    if (zoomResetBtn) zoomResetBtn.addEventListener("click", () => setZoomLevel(1));
 
     document.querySelectorAll(".js-draw-class-chip").forEach((chip) => {
       chip.addEventListener("click", function () {
@@ -354,6 +620,7 @@
 
     function deleteSelectedBox() {
       if (selectedBoxIdx < 0 || selectedBoxIdx >= draftBoxes.length) return;
+      pushUndoSnapshot();
       draftBoxes.splice(selectedBoxIdx, 1);
       selectedBoxIdx = -1;
       markDirty(true);
@@ -364,6 +631,10 @@
       deleteBoxBtn.addEventListener("click", deleteSelectedBox);
     }
 
+    function isIndividuallyHumanReviewed(fr) {
+      return Boolean(fr && fr.has_label_file && fr.reviewed && fr.label_source === "human");
+    }
+
     function getFilteredIndices() {
       const q = currentSearch.trim().toLowerCase();
       const out = [];
@@ -371,11 +642,27 @@
         const fr = frames[i];
         const labeled = isFrameLabeled(fr);
         const boxCnt = (fr.boxes || []).length;
+        const src = String(fr.label_source || "").toLowerCase();
+        const split = String(fr.split || "").toLowerCase();
         if (currentFilter === "unlabeled" && labeled) continue;
         if (currentFilter === "labeled" && !labeled) continue;
         if (currentFilter === "empty" && (!labeled || boxCnt > 0)) continue;
+        if (currentFilter === "needs_review" && isIndividuallyHumanReviewed(fr)) continue;
+        if (currentFilter === "val_test" && split !== "val" && split !== "test") continue;
+        if (currentFilter === "auto" && (!labeled || src !== "auto")) continue;
+        if (currentFilter === "bulk_accepted" && (!labeled || src !== "bulk_accepted")) continue;
         if (q) {
-          const hay = ((fr.image_name || "") + " " + (fr.condition || "") + " " + (fr.label_source || "")).toLowerCase();
+          const hay = (
+            (fr.image_name || "") +
+            " " +
+            (fr.condition || "") +
+            " " +
+            src +
+            " " +
+            split +
+            " " +
+            (fr.clip_id || "")
+          ).toLowerCase();
           if (!hay.includes(q)) continue;
         }
         out.push(i);
@@ -386,10 +673,21 @@
     function updateFilterCounts() {
       let labeled = 0;
       let empty = 0;
+      let needsReview = 0;
+      let valTest = 0;
+      let autoCnt = 0;
+      let bulkCnt = 0;
       for (let i = 0; i < frames.length; i++) {
-        if (isFrameLabeled(frames[i])) {
+        const fr = frames[i];
+        const src = String(fr.label_source || "").toLowerCase();
+        const split = String(fr.split || "").toLowerCase();
+        if (!isIndividuallyHumanReviewed(fr)) needsReview += 1;
+        if (split === "val" || split === "test") valTest += 1;
+        if (isFrameLabeled(fr)) {
           labeled += 1;
-          if (!(frames[i].boxes || []).length) empty += 1;
+          if (!(fr.boxes || []).length) empty += 1;
+          if (src === "auto") autoCnt += 1;
+          if (src === "bulk_accepted") bulkCnt += 1;
         }
       }
       const setTxt = (id, val) => {
@@ -397,6 +695,10 @@
         if (el) el.textContent = String(val);
       };
       setTxt("filterCountAll", frames.length);
+      setTxt("filterCountNeedsReview", needsReview);
+      setTxt("filterCountValTest", valTest);
+      setTxt("filterCountAuto", autoCnt);
+      setTxt("filterCountBulkAccepted", bulkCnt);
       setTxt("filterCountUnlabeled", frames.length - labeled);
       setTxt("filterCountLabeled", labeled);
       setTxt("filterCountEmpty", empty);
@@ -426,11 +728,11 @@
           return (
             '<span class="cva-soft-badge" style="background:var(--cva-surface-alt);border:1px solid var(--cva-border);">' +
             '<span class="cva-class-dot me-1" style="background:' +
-            col +
+            escHtml(col) +
             ';"></span>' +
             name +
             " ×" +
-            counts[cid] +
+            escHtml(String(counts[cid])) +
             "</span>"
           );
         })
@@ -471,6 +773,9 @@
         return;
       }
 
+      ctx.save();
+      ctx.translate(panX, panY);
+      ctx.scale(zoomLevel, zoomLevel);
       ctx.drawImage(loadedImg, 0, 0, canvas.width, canvas.height);
       if (boxCountEl) boxCountEl.textContent = String(draftBoxes.length);
       renderActiveLegend(draftBoxes, fr);
@@ -488,30 +793,31 @@
           ctx.fillRect(x, y, bw, bh);
         }
         ctx.strokeStyle = isSel ? "#ffffff" : col;
-        ctx.lineWidth = isSel ? 3 : 2;
+        ctx.lineWidth = (isSel ? 3 : 2) / zoomLevel;
         ctx.strokeRect(x, y, bw, bh);
         if (isSel) {
           ctx.strokeStyle = col;
-          ctx.lineWidth = 1.5;
+          ctx.lineWidth = 1.5 / zoomLevel;
           ctx.strokeRect(x, y, bw, bh);
         }
 
         const label = campusClasses[b.class_id] || String(b.class_id);
+        ctx.font = "600 12px sans-serif";
         ctx.fillStyle = col;
-        const tagW = Math.max(48, label.length * 8 + 12);
+        const tagW = Math.max(48, Math.ceil(ctx.measureText(label).width) + 12);
         ctx.fillRect(x, Math.max(0, y - 19), tagW, 19);
         ctx.fillStyle = "#ffffff";
-        ctx.font = "600 12px sans-serif";
         ctx.fillText(label, x + 5, Math.max(13, y - 5));
 
         if (isSel) {
           const handles = getHandlePositionsPx(b);
+          const hr = HANDLE_RADIUS_PX / zoomLevel;
           Object.values(handles).forEach((pt) => {
             ctx.fillStyle = "#ffffff";
             ctx.strokeStyle = col;
-            ctx.lineWidth = 2;
+            ctx.lineWidth = 2 / zoomLevel;
             ctx.beginPath();
-            ctx.rect(pt[0] - HANDLE_RADIUS_PX, pt[1] - HANDLE_RADIUS_PX, HANDLE_RADIUS_PX * 2, HANDLE_RADIUS_PX * 2);
+            ctx.rect(pt[0] - hr, pt[1] - hr, hr * 2, hr * 2);
             ctx.fill();
             ctx.stroke();
           });
@@ -526,23 +832,36 @@
         const ph = pb.h * canvas.height;
         const pCol = CLASS_COLORS[pb.class_id] || "#3b82f6";
         ctx.save();
-        ctx.setLineDash([6, 4]);
+        ctx.setLineDash([6 / zoomLevel, 4 / zoomLevel]);
         ctx.strokeStyle = pCol;
-        ctx.lineWidth = 2.5;
+        ctx.lineWidth = 2.5 / zoomLevel;
         ctx.strokeRect(px, py, pw, ph);
         ctx.restore();
       }
+      ctx.restore();
     }
 
     function pointerToCanvasPx(ev) {
       const rect = canvas.getBoundingClientRect();
       const sx = rect.width > 0 ? canvas.width / rect.width : 1;
       const sy = rect.height > 0 ? canvas.height / rect.height : 1;
+      const rawX = (ev.clientX - rect.left) * sx;
+      const rawY = (ev.clientY - rect.top) * sy;
       return {
-        x: Math.max(0, Math.min(canvas.width, (ev.clientX - rect.left) * sx)),
-        y: Math.max(0, Math.min(canvas.height, (ev.clientY - rect.top) * sy)),
-        scale: (sx + sy) * 0.5,
+        x: Math.max(0, Math.min(canvas.width, (rawX - panX) / zoomLevel)),
+        y: Math.max(0, Math.min(canvas.height, (rawY - panY) / zoomLevel)),
+        rawX: rawX,
+        rawY: rawY,
+        scale: ((sx + sy) * 0.5) / zoomLevel,
       };
+    }
+
+    function handleCursorForKey(hKey) {
+      if (hKey === "nw" || hKey === "se") return "nwse-resize";
+      if (hKey === "ne" || hKey === "sw") return "nesw-resize";
+      if (hKey === "n" || hKey === "s") return "ns-resize";
+      if (hKey === "e" || hKey === "w") return "ew-resize";
+      return "crosshair";
     }
 
     function hitTestHandle(box, px, py, hitRadius) {
@@ -573,12 +892,29 @@
       if (ev.button !== undefined && ev.button !== 0) return;
 
       const pt = pointerToCanvasPx(ev);
-      const hitTol = HANDLE_HIT_PX * Math.max(1, pt.scale);
+      const touchBoost = ev.pointerType === "touch" ? 1.6 : 1;
+      const hitTol = HANDLE_HIT_PX * touchBoost * Math.max(1, pt.scale);
+
+      if (spacePanActive && zoomLevel > 1) {
+        ev.preventDefault();
+        try { canvas.setPointerCapture(ev.pointerId); } catch (_e) {}
+        dragState = {
+          pointerId: ev.pointerId,
+          mode: "pan",
+          startRawX: pt.rawX,
+          startRawY: pt.rawY,
+          origPanX: panX,
+          origPanY: panY,
+        };
+        canvas.style.cursor = "grabbing";
+        return;
+      }
 
       if (selectedBoxIdx >= 0 && draftBoxes[selectedBoxIdx]) {
         const hKey = hitTestHandle(draftBoxes[selectedBoxIdx], pt.x, pt.y, hitTol);
         if (hKey) {
           ev.preventDefault();
+          pushUndoSnapshot();
           try {
             canvas.setPointerCapture(ev.pointerId);
           } catch (_e) {}
@@ -596,10 +932,16 @@
       const hitIdx = hitTestBoxIndex(pt.x, pt.y);
       if (hitIdx >= 0) {
         ev.preventDefault();
+        pushUndoSnapshot();
         try {
           canvas.setPointerCapture(ev.pointerId);
         } catch (_e) {}
         selectedBoxIdx = hitIdx;
+        const boxCls = Number(draftBoxes[hitIdx].class_id);
+        activeDrawClassId = boxCls;
+        document.querySelectorAll(".js-draw-class-chip").forEach((btn) => {
+          btn.classList.toggle("active", Number(btn.getAttribute("data-class-id")) === boxCls);
+        });
         syncSaveStateUI();
         renderCanvasEditor();
         dragState = {
@@ -632,8 +974,31 @@
     });
 
     canvas.addEventListener("pointermove", function (ev) {
-      if (!dragState || ev.pointerId !== dragState.pointerId) return;
       const pt = pointerToCanvasPx(ev);
+      if (!dragState) {
+        if (spacePanActive && zoomLevel > 1) {
+          canvas.style.cursor = "grab";
+          return;
+        }
+        const hitTol = HANDLE_HIT_PX * Math.max(1, pt.scale);
+        if (selectedBoxIdx >= 0 && draftBoxes[selectedBoxIdx]) {
+          const hKey = hitTestHandle(draftBoxes[selectedBoxIdx], pt.x, pt.y, hitTol);
+          if (hKey) {
+            canvas.style.cursor = handleCursorForKey(hKey);
+            return;
+          }
+        }
+        canvas.style.cursor = hitTestBoxIndex(pt.x, pt.y) >= 0 ? "move" : "crosshair";
+        return;
+      }
+      if (ev.pointerId !== dragState.pointerId) return;
+      if (dragState.mode === "pan") {
+        panX = dragState.origPanX + (pt.rawX - dragState.startRawX);
+        panY = dragState.origPanY + (pt.rawY - dragState.startRawY);
+        clampPan();
+        renderCanvasEditor();
+        return;
+      }
       const nx = clamp01(pt.x / canvas.width);
       const ny = clamp01(pt.y / canvas.height);
 
@@ -681,19 +1046,36 @@
         canvas.releasePointerCapture(ev.pointerId);
       } catch (_e) {}
       if (dragState.mode === "draw" && dragState.previewBox) {
+        pushUndoSnapshot();
         draftBoxes.push(dragState.previewBox);
-        selectedBoxIdx = draftBoxes.length - 1;
+        selectedBoxIdx = -1;
         markDirty(true);
       }
       dragState = null;
+      canvas.style.cursor = spacePanActive && zoomLevel > 1 ? "grab" : "crosshair";
       syncSaveStateUI();
       renderCanvasEditor();
     }
+
+    canvas.addEventListener("wheel", function (ev) {
+      if (!ev.ctrlKey && !ev.metaKey) return;
+      ev.preventDefault();
+      setZoomLevel(zoomLevel + (ev.deltaY < 0 ? 0.25 : -0.25));
+    }, { passive: false });
 
     canvas.addEventListener("pointerup", finishPointerDrag);
     canvas.addEventListener("pointercancel", finishPointerDrag);
 
     function updateProvenanceBadge(fr) {
+      if (activeFrameSplitBadge) {
+        const splitVal = fr && fr.split ? String(fr.split).toLowerCase() : "unassigned";
+        activeFrameSplitBadge.textContent = "split: " + splitVal;
+        activeFrameSplitBadge.className = "cva-soft-badge " + (
+          splitVal === "val" || splitVal === "test"
+            ? "cva-icon-sky"
+            : (splitVal === "train" ? "cva-icon-mint" : (splitVal === "buffer" ? "cva-icon-peach" : "cva-icon-lavender"))
+        );
+      }
       if (!activeFrameProvBadge) return;
       if (!fr || !fr.has_label_file) {
         activeFrameProvBadge.textContent = "Unlabeled";
@@ -703,18 +1085,26 @@
       }
       const src = fr.label_source || "curated";
       const rev = Boolean(fr.reviewed) && src === "human";
+      const isBulk = src === "bulk_accepted";
       const emptyTag = !(fr.boxes || []).length ? " · Empty" : "";
-      activeFrameProvBadge.textContent = (rev ? "human · Individually reviewed" : src + " · Needs individual review") + emptyTag;
-      activeFrameProvBadge.className = "cva-soft-badge " + (rev ? "cva-icon-mint" : "cva-icon-lavender");
+      activeFrameProvBadge.textContent =
+        (rev
+          ? "human · Individually reviewed"
+          : (isBulk ? "bulk_accepted · Val/Test still need human review" : src + " · Needs individual review")) +
+        emptyTag;
+      activeFrameProvBadge.className = "cva-soft-badge " + (rev ? "cva-icon-mint" : (isBulk ? "cva-icon-peach" : "cva-icon-lavender"));
       if (acceptFrameBtn) acceptFrameBtn.disabled = isBusy || rev;
     }
 
-    function selectFrame(idx) {
+    function applySelectFrame(idx) {
       if (idx < 0 || idx >= frames.length) {
         activeFrameIdx = -1;
         loadedImg = null;
         draftBoxes = [];
+        undoStack = [];
+        redoStack = [];
         selectedBoxIdx = -1;
+        setZoomLevel(1);
         markDirty(false);
         if (activeFrameTitle) activeFrameTitle.textContent = "—";
         if (activeFramePos) activeFramePos.textContent = "0 / 0";
@@ -722,19 +1112,19 @@
         renderCanvasEditor();
         return;
       }
-      const wasDirtyName = isDirty && activeFrameIdx >= 0 && frames[activeFrameIdx] && activeFrameIdx !== idx
-        ? frames[activeFrameIdx].image_name
-        : "";
       activeFrameIdx = idx;
       const fr = frames[idx];
       draftBoxes = cloneBoxes(fr.boxes || []);
       draftCondition = fr.condition || "day";
+      undoStack = [];
+      redoStack = [];
       selectedBoxIdx = -1;
+      zoomLevel = 1;
+      panX = 0;
+      panY = 0;
+      if (zoomReadoutLabel) zoomReadoutLabel.textContent = "100%";
       if (activeCondSelect) activeCondSelect.value = draftCondition;
       markDirty(false);
-      if (wasDirtyName) {
-        setFeedback("Switched frames (discarded unsaved draft edits on " + wasDirtyName + ").", false);
-      }
 
       if (activeFrameTitle) {
         activeFrameTitle.textContent = fr.image_name;
@@ -743,8 +1133,10 @@
       if (activeFramePos) activeFramePos.textContent = (idx + 1) + " / " + frames.length;
       updateProvenanceBadge(fr);
 
+      const loadToken = ++imageLoadToken;
       const img = new Image();
       img.onload = function () {
+        if (loadToken !== imageLoadToken) return;
         loadedImg = img;
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           const maxDim = 1280;
@@ -758,8 +1150,23 @@
         }
         renderCanvasEditor();
       };
+      img.onerror = function () {
+        if (loadToken !== imageLoadToken) return;
+        loadedImg = null;
+        renderCanvasEditor();
+        setFeedback("Failed to load frame image " + fr.image_name + ". Click the frame again to retry.", true);
+      };
       img.src = "/api/annotate/image/" + encodeURIComponent(fr.image_name);
       renderFrameList();
+    }
+
+    function selectFrame(idx, opts) {
+      const force = Boolean(opts && opts.force);
+      if (!force && idx >= 0 && idx < frames.length && idx !== activeFrameIdx && isDirty) {
+        confirmDiscardDirty(frames[idx].image_name || "another frame", () => applySelectFrame(idx));
+        return;
+      }
+      applySelectFrame(idx);
     }
 
     async function saveCurrentFrame(opts) {
@@ -821,7 +1228,19 @@
       });
     }
     if (markEmptyBtn) {
-      markEmptyBtn.addEventListener("click", function () {
+      markEmptyBtn.addEventListener("click", async function () {
+        if (draftBoxes.length > 0) {
+          const ok = typeof window.cvaConfirm === "function"
+            ? await window.cvaConfirm({
+                title: "Mark Frame Empty?",
+                message: "This frame currently has " + draftBoxes.length + " box(es). Marking empty will clear all boxes and save a verified 0-box hard-negative label.",
+                confirmLabel: "Clear & Mark Empty",
+                danger: true,
+              })
+            : window.confirm("Clear " + draftBoxes.length + " box(es) and save frame as Empty?");
+          if (!ok) return;
+          pushUndoSnapshot();
+        }
         saveCurrentFrame({ forceEmpty: true, advanceNext: false });
       });
     }
@@ -853,19 +1272,27 @@
         const labeled = isFrameLabeled(fr);
         const boxCnt = (fr.boxes || []).length;
         const shortMeta = formatShortFrameLabel(fr.image_name, fr.condition);
-        const badgeCls = !labeled ? "cva-icon-sky" : (boxCnt > 0 ? "cva-icon-mint" : "cva-icon-lavender");
-        const badgeTxt = !labeled ? "Unlabeled" : (boxCnt > 0 ? String(boxCnt) : "Empty");
+        const splitVal = fr.split ? String(fr.split).toLowerCase() : "";
+        const srcVal = String(fr.label_source || "").toLowerCase();
+        const revHuman = isIndividuallyHumanReviewed(fr);
+        const badgeCls = !labeled ? "cva-icon-sky" : (revHuman ? "cva-icon-mint" : (srcVal === "bulk_accepted" ? "cva-icon-peach" : "cva-icon-lavender"));
+        const provShort = !labeled ? "Unlabeled" : (revHuman ? "human" : (srcVal === "bulk_accepted" ? "bulk" : (srcVal || "auto")));
+        const badgeTxt = !labeled ? "Unlabeled" : ((boxCnt > 0 ? String(boxCnt) + "b" : "Empty") + " · " + provShort);
+        const splitCls = splitVal === "val" || splitVal === "test" ? "cva-icon-sky" : (splitVal === "buffer" ? "cva-icon-peach" : "cva-icon-lavender");
 
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "cva-frame-item " + (idx === activeFrameIdx ? "active" : "");
-        btn.title = fr.image_name;
+        btn.title = fr.image_name + (splitVal ? " [" + splitVal + "]" : "");
         btn.innerHTML =
           '<span class="d-inline-flex align-items-center gap-2 text-truncate">' +
           '<code class="small">' + escHtml(shortMeta.primary) + "</code>" +
           '<span class="cva-muted" style="font-size:0.71rem;">' + escHtml(shortMeta.tag) + "</span>" +
           "</span>" +
-          '<span class="cva-soft-badge ' + badgeCls + '">' + escHtml(badgeTxt) + "</span>";
+          '<span class="d-inline-flex align-items-center gap-1">' +
+          (splitVal ? '<span class="cva-soft-badge ' + splitCls + '">' + escHtml(splitVal) + "</span>" : "") +
+          '<span class="cva-soft-badge ' + badgeCls + '">' + escHtml(badgeTxt) + "</span>" +
+          "</span>";
         btn.addEventListener("click", () => selectFrame(idx));
         frag.appendChild(btn);
       });
@@ -876,7 +1303,8 @@
       const res = await apiJson("/api/annotate/frames", "GET");
       if (res.ok && Array.isArray(res.data.frames)) {
         frames = res.data.frames;
-        selectFrame(frames.length ? Math.min(Math.max(activeFrameIdx, 0), frames.length - 1) : -1);
+        syncCountEventClipSelect();
+        selectFrame(frames.length ? Math.min(Math.max(activeFrameIdx, 0), frames.length - 1) : -1, { force: true });
       }
     }
 
@@ -884,8 +1312,12 @@
       chip.addEventListener("click", function () {
         currentFilter = chip.getAttribute("data-frame-filter") || "all";
         currentQueuePage = 1;
-        document.querySelectorAll("[data-frame-filter]").forEach((c) => c.classList.remove("active"));
+        document.querySelectorAll("[data-frame-filter]").forEach((c) => {
+          c.classList.remove("active");
+          c.setAttribute("aria-pressed", "false");
+        });
         chip.classList.add("active");
+        chip.setAttribute("aria-pressed", "true");
         renderFrameList();
       });
     });
@@ -928,6 +1360,13 @@
     if (prevBtn) prevBtn.addEventListener("click", () => stepFrame(-1));
     if (nextBtn) nextBtn.addEventListener("click", () => stepFrame(1));
 
+    document.addEventListener("keyup", function (ev) {
+      if (ev.code === "Space") {
+        spacePanActive = false;
+        if (!dragState) canvas.style.cursor = "crosshair";
+      }
+    });
+
     document.addEventListener("keydown", function (ev) {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
         if (activeFrameIdx >= 0) {
@@ -938,6 +1377,34 @@
       }
       const tag = (document.activeElement && document.activeElement.tagName) || "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z") {
+        ev.preventDefault();
+        if (ev.shiftKey) redoCanvasEdit();
+        else undoCanvasEdit();
+        return;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "y") {
+        ev.preventDefault();
+        redoCanvasEdit();
+        return;
+      }
+      if (ev.code === "Space" && zoomLevel > 1) {
+        ev.preventDefault();
+        spacePanActive = true;
+        if (!dragState) canvas.style.cursor = "grab";
+        return;
+      }
+      if (ev.key === "Escape") {
+        selectedBoxIdx = -1;
+        dragState = null;
+        syncSaveStateUI();
+        renderCanvasEditor();
+        return;
+      }
+      if (ev.key === "0") {
+        setZoomLevel(1);
+        return;
+      }
       if (ev.key === "ArrowLeft") {
         ev.preventDefault();
         stepFrame(-1);
@@ -1063,9 +1530,21 @@
     const autoAllBtn = document.getElementById("autoLabelUnlabeledBtn");
     const finBtn = document.getElementById("finalizeDatasetBtn");
     if (autoCurBtn) {
-      autoCurBtn.addEventListener("click", function () {
+      autoCurBtn.addEventListener("click", async function () {
         if (activeFrameIdx >= 0 && frames[activeFrameIdx]) {
-          runAutoLabel([frames[activeFrameIdx].image_name]);
+          const fr = frames[activeFrameIdx];
+          if (draftBoxes.length > 0 || isDirty || (fr.reviewed && fr.label_source === "human")) {
+            const ok = typeof window.cvaConfirm === "function"
+              ? await window.cvaConfirm({
+                  title: "Overwrite Existing Labels?",
+                  message: "Auto-Label (COCO) persists directly to disk and will replace existing or unsaved boxes on " + fr.image_name + ".",
+                  confirmLabel: "Overwrite with COCO",
+                  danger: true,
+                })
+              : window.confirm("Overwrite existing labels on " + fr.image_name + " with COCO Auto-Label?");
+            if (!ok) return;
+          }
+          runAutoLabel([fr.image_name]);
         } else {
           setFeedback("Extract or select a frame first before running Auto-Label (COCO).", true);
         }
@@ -1114,7 +1593,7 @@
       });
     }
     if (acceptAllFramesBtn) {
-      acceptAllFramesBtn.addEventListener("click", function () {
+      acceptAllFramesBtn.addEventListener("click", async function () {
         const pending = frames
           .filter((f) => f.has_label_file && !(f.reviewed && f.label_source === "human"))
           .map((f) => f.image_name);
@@ -1122,6 +1601,18 @@
           setFeedback("All labeled frames have individual human review.", false);
           return;
         }
+        const ok = typeof window.cvaConfirm === "function"
+          ? await window.cvaConfirm({
+              title: "Bulk Accept Remaining Labels?",
+              message:
+                "Bulk accepting " +
+                pending.length +
+                " frame(s) marks them as bulk_accepted. Per SPEC-016, val/test frames still require individual human review to qualify for thesis_eval_ready.",
+              confirmLabel: "Bulk Accept",
+              danger: true,
+            })
+          : window.confirm("Bulk accept " + pending.length + " frame(s)? Val/test still need individual human review.");
+        if (!ok) return;
         markFramesReviewed(pending, true);
       });
     }
@@ -1158,6 +1649,7 @@
           if (res.data.clip_coverage_warnings && res.data.clip_coverage_warnings.length) {
             msg += " Clip split coverage warnings: " + res.data.clip_coverage_warnings.length + ".";
           }
+          await refreshFrames();
           setFeedback(msg, false);
         } finally {
           setBusy(false);
@@ -1221,8 +1713,6 @@
         }
         const fd = new FormData();
         fd.append("file", file);
-        const revChk = document.getElementById("directYoloZipReviewedCheck");
-        fd.append("mark_reviewed", revChk && !revChk.checked ? "false" : "true");
         setBusy(true, "Importing & validating CVAT YOLO ZIP...");
         try {
           const resp = await fetch("/api/annotation-tasks/" + encodeURIComponent(taskId) + "/import-cvat", {

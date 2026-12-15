@@ -28,8 +28,8 @@
           </div>
           <div class="row g-2 mb-3">
             <div class="col-6">
-              <label for="newRoleSelect" class="form-label small fw-semibold mb-1">Role</label>
-              <select id="newRoleSelect" class="form-select form-select-sm" disabled>
+              <label for="newRoleSelect" class="form-label small fw-semibold mb-1">Role (ADR-0006)</label>
+              <select id="newRoleSelect" class="form-select form-select-sm" disabled aria-describedby="adminRolePolicyHint">
                 <option value="Admin" selected>Admin</option>
               </select>
             </div>
@@ -38,9 +38,12 @@
               <input id="newPasswordInput" type="password" class="form-control form-control-sm" required>
             </div>
           </div>
+          <div id="adminRolePolicyHint" class="small cva-muted mb-2">
+            Single-role Admin-only policy (ADR-0006): all dashboard accounts receive Admin access.
+          </div>
           <button type="submit" class="cva-btn-charcoal w-100 justify-content-center">{{ icon('save', 14) }} <span>Save User</span></button>
         </form>
-        <div id="adminUsersFeedback" class="small cva-muted mt-2"></div>
+        <div id="adminUsersFeedback" class="small cva-muted mt-2" role="status" aria-live="polite"></div>
       </div>
     </div>
   </div>

@@ -22,6 +22,7 @@
     if (btn) {
       btn.textContent = normalized === "dark" ? "Light mode" : "Dark mode";
       btn.setAttribute("aria-label", "Switch to " + (normalized === "dark" ? "light" : "dark") + " mode");
+      btn.setAttribute("aria-pressed", normalized === "dark" ? "true" : "false");
     }
     window.dispatchEvent(new CustomEvent("cva:themechange", { detail: { theme: normalized } }));
   }
@@ -40,9 +41,89 @@
       .replace(/'/g, "&#39;");
   }
 
+  function safeRelUrl(u) {
+    const s = String(u || "").trim();
+    return s.startsWith("/") && !s.startsWith("//") ? s : "";
+  }
+
   function fmtUtc(isoStr) {
     return String(isoStr || "").replace("T", " ").slice(0, 19);
   }
+
+  function cvaToast(message, variant) {
+    const region = document.getElementById("cvaToastRegion");
+    if (!region || !message) return;
+    const item = document.createElement("div");
+    item.className = "cva-toast-item" + (variant === "error" ? " cva-toast-error" : (variant === "warn" ? " cva-toast-warn" : ""));
+    item.textContent = String(message);
+    region.appendChild(item);
+    setTimeout(function () {
+      if (item.parentNode) item.parentNode.removeChild(item);
+    }, 4000);
+  }
+  window.cvaToast = cvaToast;
+
+  function setGlobalConnState(state, label) {
+    const dot = document.getElementById("globalConnStatusDot");
+    const txt = document.getElementById("globalConnStatusText");
+    if (txt) {
+      txt.textContent = label || (state === "expired" ? "Session Expired (401)" : (state === "reconnecting" ? "Reconnecting..." : "Connected"));
+    }
+    if (dot) {
+      dot.classList.remove("is-warn", "is-error");
+      if (state === "reconnecting") dot.classList.add("is-warn");
+      else if (state === "expired") dot.classList.add("is-error");
+    }
+  }
+  window.setGlobalConnState = setGlobalConnState;
+
+  function cvaConfirm(opts) {
+    const cfg = opts || {};
+    const backdrop = document.getElementById("cvaConfirmBackdrop");
+    const titleEl = document.getElementById("cvaConfirmTitle");
+    const msgEl = document.getElementById("cvaConfirmMessage");
+    const cancelBtn = document.getElementById("cvaConfirmCancelBtn");
+    const okBtn = document.getElementById("cvaConfirmOkBtn");
+    if (!backdrop || !titleEl || !msgEl || !cancelBtn || !okBtn) {
+      return Promise.resolve(window.confirm(cfg.message || cfg.title || "Proceed?"));
+    }
+    return new Promise(function (resolve) {
+      const prevFocus = document.activeElement;
+      titleEl.textContent = cfg.title || "Confirm Action";
+      msgEl.textContent = cfg.message || "";
+      cancelBtn.textContent = cfg.cancelLabel || "Cancel";
+      okBtn.textContent = cfg.confirmLabel || "Confirm";
+      okBtn.className = cfg.danger ? "cva-btn-charcoal cva-btn-danger-outline" : "cva-btn-charcoal";
+      backdrop.hidden = false;
+      backdrop.classList.remove("d-none");
+      cancelBtn.focus();
+
+      function finish(result) {
+        backdrop.classList.add("d-none");
+        backdrop.hidden = true;
+        cancelBtn.removeEventListener("click", onCancel);
+        okBtn.removeEventListener("click", onOk);
+        backdrop.removeEventListener("click", onBackdrop);
+        document.removeEventListener("keydown", onKey);
+        if (prevFocus && typeof prevFocus.focus === "function") prevFocus.focus();
+        resolve(result);
+      }
+      function onCancel() { finish(false); }
+      function onOk() { finish(true); }
+      function onBackdrop(ev) { if (ev.target === backdrop) finish(false); }
+      function onKey(ev) {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          finish(false);
+        }
+      }
+      cancelBtn.addEventListener("click", onCancel);
+      okBtn.addEventListener("click", onOk);
+      backdrop.addEventListener("click", onBackdrop);
+      document.addEventListener("keydown", onKey);
+    });
+  }
+  window.cvaConfirm = cvaConfirm;
 
   async function postJson(url, payload) {
     const resp = await fetch(url, {
@@ -640,9 +721,189 @@
       });
     }
 
-    // Option Camera 1..7 Matrix & + Add Camera Registration
+    // Wireframe L-Shaped 1+N Live Matrix: Toolbar Picker for Dev Clips + Bound RTSP/Pinned Option Cameras (SPEC-017 REQ-017-13)
+    const BOUND_STORAGE_KEY = "cva-live-bound-sources";
+    const matrixEl = document.getElementById("liveCctvMatrix");
+    const pickerSelect = document.getElementById("liveSourcePickerSelect");
+    const pinCurBtn = document.getElementById("pinCurrentSourceBtn");
+    const bindPanel = document.getElementById("bindSourcesPanel");
+    const toggleBindBtn = document.getElementById("toggleBindSourcesBtn");
+    const bindChecklist = document.getElementById("bindSourcesChecklist");
+    const bankControlsWrap = document.getElementById("optCamBankControls");
+    const mjpegOverlay = document.getElementById("mjpegReconnectOverlay");
+    const mjpegReconnectBtn = document.getElementById("mjpegReconnectBtn");
+    const BANK_SLOTS_1N = 7;
+
+    // Default filter shows only Bound Option Cameras (configured RTSP cameras + user-pinned clips, NEVER dumping all dev clips)
+    sourceKindFilter = "bound";
+
+    function loadBoundSourceIds() {
+      try {
+        const raw = localStorage.getItem(BOUND_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map(String) : null;
+      } catch (_e) {
+        return null;
+      }
+    }
+
+    let boundSourceIds = loadBoundSourceIds();
+
+    function saveBoundSourceIds(next) {
+      boundSourceIds = next;
+      try {
+        if (next === null) localStorage.removeItem(BOUND_STORAGE_KEY);
+        else localStorage.setItem(BOUND_STORAGE_KEY, JSON.stringify(next));
+      } catch (_e) {}
+    }
+
+    function getSourceKey(s) {
+      return String((s && (s.source_id || s.source_uri)) || "");
+    }
+
+    function isSourceBound(s) {
+      // By default (null), ONLY configured RTSP cameras are auto-bound; dev clips stay cleanly inside the toolbar dropdown until pinned.
+      if (boundSourceIds === null) return Boolean(s && s.kind === "rtsp");
+      return boundSourceIds.includes(getSourceKey(s));
+    }
+
+    function syncPinButtonState() {
+      if (!pinCurBtn) return;
+      const curItem = monitorSources.find((s) =>
+        selectedSourceId ? s.source_id === selectedSourceId : s.source_uri === selectedSourceUri
+      );
+      const pinned = Boolean(curItem && isSourceBound(curItem));
+      const span = pinCurBtn.querySelector("span");
+      if (span) span.textContent = pinned ? "Unpin" : "Pin";
+      pinCurBtn.setAttribute("aria-pressed", pinned ? "true" : "false");
+    }
+
     function getFilteredSources() {
-      return monitorSources.filter((s) => sourceKindFilter === "all" || s.kind === sourceKindFilter);
+      return monitorSources.filter((s) => {
+        if (!isSourceBound(s)) return false;
+        if (sourceKindFilter === "rtsp") return s.kind === "rtsp";
+        if (sourceKindFilter === "clip") return s.kind === "clip";
+        return true;
+      });
+    }
+
+    function renderBindSourcesChecklist() {
+      if (!bindChecklist) return;
+      bindChecklist.innerHTML = "";
+      if (!monitorSources.length) {
+        bindChecklist.innerHTML = '<div class="small cva-muted">No RTSP cameras or video records available yet.</div>';
+        return;
+      }
+      monitorSources.forEach(function (src, idx) {
+        const key = getSourceKey(src);
+        const wrap = document.createElement("label");
+        wrap.className = "cva-class-chip d-inline-flex align-items-center gap-1";
+        wrap.setAttribute("for", "bindSrcChk_" + idx);
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.id = "bindSrcChk_" + idx;
+        chk.className = "form-check-input m-0";
+        chk.checked = isSourceBound(src);
+        chk.addEventListener("change", function () {
+          const currentKeys = boundSourceIds === null
+            ? monitorSources.filter((s) => s.kind === "rtsp").map(getSourceKey)
+            : boundSourceIds.slice();
+          const set = new Set(currentKeys);
+          if (chk.checked) set.add(key);
+          else set.delete(key);
+          saveBoundSourceIds(Array.from(set));
+          optionBankIdx = 0;
+          syncPinButtonState();
+          renderOptionCameraTiles();
+        });
+        const span = document.createElement("span");
+        span.textContent = "[" + String(src.kind || "clip").toUpperCase() + "] " + (src.label || key);
+        wrap.appendChild(chk);
+        wrap.appendChild(span);
+        bindChecklist.appendChild(wrap);
+      });
+    }
+
+    if (pickerSelect) {
+      pickerSelect.addEventListener("change", function () {
+        const uri = pickerSelect.value || "";
+        const matched = monitorSources.find((s) => s.source_uri === uri);
+        if (matched) {
+          selectMonitorSource(matched);
+        } else if (srcInput && uri) {
+          srcInput.value = uri;
+        }
+      });
+    }
+
+    if (pinCurBtn) {
+      pinCurBtn.addEventListener("click", function () {
+        const curItem = monitorSources.find((s) =>
+          selectedSourceId ? s.source_id === selectedSourceId : s.source_uri === selectedSourceUri
+        );
+        if (!curItem) return;
+        const key = getSourceKey(curItem);
+        const currentKeys = boundSourceIds === null
+          ? monitorSources.filter((s) => s.kind === "rtsp").map(getSourceKey)
+          : boundSourceIds.slice();
+        const set = new Set(currentKeys);
+        if (set.has(key)) {
+          set.delete(key);
+          cvaToast("Unpinned " + (curItem.label || key) + " from Option Cameras.", "info");
+        } else {
+          set.add(key);
+          cvaToast("Pinned " + (curItem.label || key) + " to 1+N Option Cameras.", "info");
+        }
+        saveBoundSourceIds(Array.from(set));
+        syncPinButtonState();
+        if (bindPanel && !bindPanel.classList.contains("d-none")) renderBindSourcesChecklist();
+        renderOptionCameraTiles();
+      });
+    }
+
+    if (toggleBindBtn && bindPanel) {
+      toggleBindBtn.addEventListener("click", function () {
+        const nowHidden = bindPanel.classList.toggle("d-none");
+        toggleBindBtn.setAttribute("aria-expanded", nowHidden ? "false" : "true");
+        if (!nowHidden) renderBindSourcesChecklist();
+      });
+    }
+    const bindRtspBtn = document.getElementById("bindRtspOnlyBtn");
+    const clearBoundBtn = document.getElementById("clearBoundSourcesBtn");
+    if (bindRtspBtn) {
+      bindRtspBtn.addEventListener("click", function () {
+        saveBoundSourceIds(null);
+        syncPinButtonState();
+        renderBindSourcesChecklist();
+        renderOptionCameraTiles();
+      });
+    }
+    if (clearBoundBtn) {
+      clearBoundBtn.addEventListener("click", function () {
+        saveBoundSourceIds([]);
+        syncPinButtonState();
+        renderBindSourcesChecklist();
+        renderOptionCameraTiles();
+      });
+    }
+
+    if (streamImg && mjpegOverlay) {
+      streamImg.addEventListener("error", function () {
+        if (isRunning && !previewPaused) {
+          mjpegOverlay.classList.remove("d-none");
+          setGlobalConnState("reconnecting", "Stream disconnected");
+        }
+      });
+      streamImg.addEventListener("load", function () {
+        mjpegOverlay.classList.add("d-none");
+      });
+    }
+    if (mjpegReconnectBtn) {
+      mjpegReconnectBtn.addEventListener("click", function () {
+        if (mjpegOverlay) mjpegOverlay.classList.add("d-none");
+        reconnectLiveMjpeg();
+      });
     }
 
     async function selectMonitorSource(srcItem) {
@@ -651,19 +912,33 @@
       selectedSourceUri = srcItem.source_uri || "";
       selectedCameraId = srcItem.camera_id || null;
       if (srcInput) srcInput.value = selectedSourceUri;
+      if (pickerSelect && pickerSelect.value !== selectedSourceUri) {
+        pickerSelect.value = selectedSourceUri;
+      }
       if (camIdInput) camIdInput.value = selectedCameraId ? String(selectedCameraId) : "";
-      const camBadge = document.getElementById("liveActiveCameraBadge");
-      if (camBadge && srcItem.camera_name) camBadge.textContent = srcItem.camera_name;
-      const mainOverlay = document.getElementById("mainCameraOverlayLabel");
-      if (mainOverlay) mainOverlay.textContent = "Main Camera · " + (srcItem.label || srcItem.camera_name || "Live");
-      const hudSrc = document.getElementById("hudActiveSource");
-      if (hudSrc && !isRunning) {
-        hudSrc.textContent = selectedSourceUri;
-        hudSrc.title = selectedSourceUri;
+
+      const topCam = document.getElementById("topbarActiveCamera");
+      if (!isRunning) {
+        const camBadge = document.getElementById("liveActiveCameraBadge");
+        if (camBadge && srcItem.camera_name) camBadge.textContent = srcItem.camera_name;
+        if (topCam && (srcItem.camera_name || srcItem.label)) {
+          topCam.textContent = srcItem.camera_name || srcItem.label;
+        }
+        const mainOverlay = document.getElementById("mainCameraOverlayLabel");
+        if (mainOverlay) mainOverlay.textContent = "Main Camera · " + (srcItem.label || srcItem.camera_name || "Live");
+        const hudSrc = document.getElementById("hudActiveSource");
+        if (hudSrc) {
+          hudSrc.textContent = selectedSourceUri;
+          hudSrc.title = selectedSourceUri;
+        }
+        const safePreview = safeRelUrl(srcItem.preview_url);
+        if (streamImg && safePreview) {
+          streamImg.src = safePreview;
+        }
+      } else if (streamMsg) {
+        streamMsg.textContent = "Selected " + (srcItem.label || selectedSourceUri) + " — click Stream to switch the live feed.";
       }
-      if (!isRunning && streamImg && srcItem.preview_url) {
-        streamImg.src = srcItem.preview_url;
-      }
+      syncPinButtonState();
       await loadCountingLineForSource(
         selectedSourceUri,
         selectedCameraId,
@@ -676,13 +951,19 @@
     function renderOptionCameraTiles() {
       if (!optionGrid) return;
       const countEl = document.getElementById("sourceCountAll");
+      const boundCountEl = document.getElementById("sourceCountBound");
+      const matrixCountEl = document.getElementById("liveMatrixCountReadout");
       if (countEl) countEl.textContent = String(monitorSources.length);
-      const filtered = getFilteredSources();
-      const others = filtered.filter((s) =>
+
+      const allBoundOthers = monitorSources.filter((s) =>
+        isSourceBound(s) && (selectedSourceId ? s.source_id !== selectedSourceId : s.source_uri !== selectedSourceUri)
+      );
+      if (boundCountEl) boundCountEl.textContent = String(allBoundOthers.length);
+
+      const filtered = getFilteredSources().filter((s) =>
         selectedSourceId ? s.source_id !== selectedSourceId : s.source_uri !== selectedSourceUri
       );
-      const listForSlots = others.length ? others : filtered;
-      const totalBanks = Math.max(1, Math.ceil(listForSlots.length / 7));
+      const totalBanks = Math.max(1, Math.ceil(filtered.length / BANK_SLOTS_1N));
       if (optionBankIdx >= totalBanks) optionBankIdx = totalBanks - 1;
       if (optionBankIdx < 0) optionBankIdx = 0;
 
@@ -692,54 +973,55 @@
       if (bankReadout) bankReadout.textContent = "Bank " + (optionBankIdx + 1) + " / " + totalBanks;
       if (prevBankBtn) prevBankBtn.disabled = optionBankIdx <= 0;
       if (nextBankBtn) nextBankBtn.disabled = optionBankIdx >= totalBanks - 1;
+      if (bankControlsWrap) bankControlsWrap.classList.toggle("d-none", filtered.length <= BANK_SLOTS_1N);
+      if (matrixCountEl) matrixCountEl.textContent = "1+" + filtered.length + " active";
 
-      const bankSlice = listForSlots.slice(optionBankIdx * 7, optionBankIdx * 7 + 7);
+      const bankSlice = filtered.slice(optionBankIdx * BANK_SLOTS_1N, (optionBankIdx + 1) * BANK_SLOTS_1N);
+      if (matrixEl) {
+        matrixEl.setAttribute("data-has-options", bankSlice.length > 0 ? "true" : "false");
+        matrixEl.setAttribute("data-has-bottom-row", bankSlice.length >= 4 ? "true" : "false");
+      }
+
       optionGrid.innerHTML = "";
-      for (let slot = 1; slot <= 7; slot++) {
-        const item = bankSlice[slot - 1] || null;
+      bankSlice.forEach(function (item, idx) {
+        const slot = idx + 1;
         const btn = document.createElement("button");
         btn.type = "button";
         const isTileSelected = Boolean(
-          item && (selectedSourceId ? item.source_id === selectedSourceId : item.source_uri === selectedSourceUri)
+          selectedSourceId ? item.source_id === selectedSourceId : item.source_uri === selectedSourceUri
         );
         btn.className = "cva-option-camera-tile" + (isTileSelected ? " is-selected" : "");
         btn.setAttribute("data-slot", String(slot));
-        btn.setAttribute("data-source-uri", item ? String(item.source_uri || "") : "");
-        btn.setAttribute("data-camera-id", item && item.camera_id ? String(item.camera_id) : "");
+        btn.setAttribute("data-source-id", String(item.source_id || ""));
+        btn.setAttribute("data-source-uri", String(item.source_uri || ""));
+        btn.setAttribute("data-camera-id", item.camera_id ? String(item.camera_id) : "");
         btn.setAttribute(
           "aria-label",
-          "Option Camera " + slot + (item ? ": " + item.label : " (Standby)")
+          "Option Camera " + slot + " (" + String(item.kind || "clip").toUpperCase() + "): " + String(item.label || item.source_uri || "")
         );
-        if (item) {
-          btn.innerHTML =
-            '<img class="cva-option-camera-thumb" src="' + escHtml(item.preview_url) + '" alt="' + escHtml(item.label) + '" loading="lazy">' +
-            '<span class="cva-option-camera-badge">' + escHtml(String(item.kind || "clip").toUpperCase()) + "</span>" +
-            '<span class="cva-option-camera-caption">' +
-            "<strong>Option Camera " + slot + "</strong>" +
-            '<span class="text-truncate">' + escHtml(item.label) + "</span>" +
-            "</span>";
-          btn.addEventListener("click", () => selectMonitorSource(item));
-        } else {
-          btn.innerHTML =
-            '<div class="cva-option-camera-empty">' +
-            "<strong>Option Camera " + slot + "</strong>" +
-            '<span class="small cva-muted">Standby Slot</span>' +
-            "</div>";
-          if (addCamPanel) {
-            btn.addEventListener("click", function () {
-              addCamPanel.classList.remove("d-none");
-            });
-          }
-        }
+        const safePreview = safeRelUrl(item.preview_url);
+        btn.innerHTML =
+          (safePreview ? '<img class="cva-option-camera-thumb" src="' + escHtml(safePreview) + '" alt="' + escHtml(item.label) + '" loading="lazy">' : "") +
+          '<span class="cva-option-camera-badge">' + escHtml(String(item.kind || "clip").toUpperCase()) + "</span>" +
+          '<span class="cva-option-camera-caption">' +
+          "<strong>Option Camera " + escHtml(slot) + "</strong>" +
+          '<span class="text-truncate">' + escHtml(item.label) + "</span>" +
+          "</span>";
+        btn.addEventListener("click", () => selectMonitorSource(item));
         optionGrid.appendChild(btn);
-      }
+      });
+      syncPinButtonState();
     }
 
     document.querySelectorAll(".js-source-kind-filter").forEach((btn) => {
       btn.addEventListener("click", function () {
         sourceKindFilter = btn.getAttribute("data-source-kind") || "all";
         optionBankIdx = 0;
-        document.querySelectorAll(".js-source-kind-filter").forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelectorAll(".js-source-kind-filter").forEach((b) => {
+          const on = b === btn;
+          b.classList.toggle("active", on);
+          b.setAttribute("aria-pressed", on ? "true" : "false");
+        });
         renderOptionCameraTiles();
       });
     });
@@ -765,6 +1047,56 @@
       toggleAddCamBtn.addEventListener("click", function () {
         addCamPanel.classList.toggle("d-none");
       });
+    }
+
+    function refreshSourcePickerSelect() {
+      if (!pickerSelect) return;
+      const prevVal = selectedSourceUri || pickerSelect.value || "";
+      pickerSelect.innerHTML = "";
+      const rtspList = monitorSources.filter((s) => s.kind === "rtsp");
+      const clipList = monitorSources.filter((s) => s.kind !== "rtsp");
+      if (rtspList.length) {
+        const og = document.createElement("optgroup");
+        og.label = "Configured RTSP Cameras (" + rtspList.length + ")";
+        rtspList.forEach(function (src) {
+          const opt = document.createElement("option");
+          opt.value = src.source_uri || "";
+          opt.setAttribute("data-source-id", String(src.source_id || ""));
+          opt.textContent = "[RTSP] " + (src.label || src.source_uri || "");
+          if (opt.value === prevVal) opt.selected = true;
+          og.appendChild(opt);
+        });
+        pickerSelect.appendChild(og);
+      }
+      if (clipList.length) {
+        const og = document.createElement("optgroup");
+        og.label = "Development Video Clips (" + clipList.length + ")";
+        clipList.forEach(function (src) {
+          const opt = document.createElement("option");
+          opt.value = src.source_uri || "";
+          opt.setAttribute("data-source-id", String(src.source_id || ""));
+          opt.textContent = "[Clip] " + (src.label || src.source_uri || "");
+          if (opt.value === prevVal) opt.selected = true;
+          og.appendChild(opt);
+        });
+        pickerSelect.appendChild(og);
+      }
+      if (!monitorSources.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No RTSP cameras or video clips found";
+        pickerSelect.appendChild(opt);
+      }
+      const dl = document.getElementById("clipSuggestions");
+      if (dl) {
+        dl.innerHTML = "";
+        monitorSources.forEach(function (src) {
+          const opt = document.createElement("option");
+          opt.value = src.source_uri || "";
+          opt.textContent = src.label || src.source_uri || "";
+          dl.appendChild(opt);
+        });
+      }
     }
 
     if (regCamForm) {
@@ -793,6 +1125,17 @@
           if (sResp.ok) {
             const sJson = await sResp.json();
             monitorSources = Array.isArray(sJson.sources) ? sJson.sources : monitorSources;
+            if (sType === "rtsp" && boundSourceIds !== null && res.data && res.data.camera) {
+              const newCam = monitorSources.find((s) => s.camera_id === res.data.camera.id || s.source_uri === rawUri);
+              if (newCam) {
+                const key = getSourceKey(newCam);
+                if (key && !boundSourceIds.includes(key)) {
+                  saveBoundSourceIds(boundSourceIds.concat([key]));
+                }
+              }
+            }
+            refreshSourcePickerSelect();
+            if (bindPanel && !bindPanel.classList.contains("d-none")) renderBindSourcesChecklist();
             renderOptionCameraTiles();
           }
         }
@@ -985,6 +1328,8 @@
     }
 
     let pollTimer = null;
+    let pollBackoffMs = 0;
+    let lastFeedSignature = "";
 
     function applyStatusBadge(statusRaw) {
       const badge = document.getElementById("streamStatusBadge");
@@ -1004,7 +1349,19 @@
         const resp = await fetch("/api/stats?include_hourly=0", {
           headers: { Accept: "application/json" },
         });
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          if (resp.status === 401) {
+            setGlobalConnState("expired", "Session Expired (401)");
+            pollBackoffMs = 30000;
+            cvaToast("Session expired (401). Sign in in a new tab to resume live telemetry.", "error");
+          } else {
+            pollBackoffMs = Math.min(20000, Math.max(3000, (pollBackoffMs || 2000) * 2));
+            setGlobalConnState("reconnecting", "Reconnecting (" + resp.status + ")");
+          }
+          return;
+        }
+        pollBackoffMs = 0;
+        setGlobalConnState("ok", isRunning ? "Live · Synced" : "Connected");
         const s = await resp.json();
         const wasRunning = isRunning;
         latestStats = s;
@@ -1012,6 +1369,8 @@
         if (!wasRunning && isRunning && !previewPaused) {
           reconnectLiveMjpeg();
         }
+        const topCam = document.getElementById("topbarActiveCamera");
+        if (topCam && s.camera_name) topCam.textContent = s.camera_name;
 
         const setTxt = (id, val) => {
           const el = document.getElementById(id);
@@ -1066,16 +1425,30 @@
           });
         }
 
-        await refreshRightRailFeed();
+        const feedSig =
+          String(s.total_in || 0) +
+          ":" +
+          String(s.total_out || 0) +
+          ":" +
+          String(s.camera_total_in || 0) +
+          ":" +
+          String(s.camera_total_out || 0) +
+          ":" +
+          String(trackFilter);
+        if (trackFilter === "INSIDE" || feedSig !== lastFeedSignature) {
+          lastFeedSignature = feedSig;
+          await refreshRightRailFeed();
+        }
       } catch (_err) {
-        /* keep UI resilient on transient poll errors */
+        pollBackoffMs = Math.min(20000, Math.max(3000, (pollBackoffMs || 2000) * 2));
+        setGlobalConnState("reconnecting", "Offline · Retrying");
       }
     }
 
     function scheduleNext() {
       clearTimeout(pollTimer);
       if (document.hidden) return;
-      const delayMs = isRunning ? 1500 : 5000;
+      const delayMs = pollBackoffMs > 0 ? pollBackoffMs : (isRunning ? 1500 : 5000);
       pollTimer = setTimeout(async function () {
         await refreshStats();
         scheduleNext();
@@ -1220,6 +1593,15 @@
     renderEvents(state);
   }
 
+  function chartColors() {
+    const style = getComputedStyle(document.documentElement);
+    return {
+      text: style.getPropertyValue("--cva-text").trim() || "#0f172a",
+      muted: style.getPropertyValue("--cva-muted").trim() || "#475569",
+      grid: style.getPropertyValue("--cva-chart-grid").trim() || "rgba(15,23,42,0.06)",
+    };
+  }
+
   function initReportsCharts() {
     const hourlyCanvas = document.getElementById("hourlyTrafficChart");
     const classCanvas = document.getElementById("classBreakdownChart");
@@ -1228,15 +1610,6 @@
     const rawDataEl = document.getElementById("reportsInitialData");
     if (!rawDataEl) return;
     let stats = JSON.parse(rawDataEl.textContent || "{}");
-
-    function chartColors() {
-      const style = getComputedStyle(document.documentElement);
-      return {
-        text: style.getPropertyValue("--cva-text").trim() || "#0f172a",
-        muted: style.getPropertyValue("--cva-muted").trim() || "#64748b",
-        grid: style.getPropertyValue("--cva-chart-grid").trim() || "rgba(15,23,42,0.06)",
-      };
-    }
 
     const c = chartColors();
     const hourlyChart = new window.Chart(hourlyCanvas, {
@@ -1279,8 +1652,9 @@
         datasets: [
           {
             data: [],
-            backgroundColor: ["#6ee7b7", "#93c5fd", "#fdba74", "#c4b5fd", "#fde68a", "#fbcfe8"],
-            borderWidth: 0,
+            backgroundColor: ["#047857", "#1d4ed8", "#c2410c", "#6d28d9", "#b45309", "#be185d"],
+            borderColor: "#ffffff",
+            borderWidth: 1,
           },
         ],
       },
@@ -1322,8 +1696,8 @@
       classChart.data.datasets[0].data = tot > 0 ? clsTotals : [1];
       classChart.data.datasets[0].backgroundColor =
         tot > 0
-          ? ["#6ee7b7", "#93c5fd", "#fdba74", "#c4b5fd", "#fde68a", "#fbcfe8"]
-          : ["#cbd5e1"];
+          ? ["#047857", "#1d4ed8", "#c2410c", "#6d28d9", "#b45309", "#be185d"]
+          : ["#94a3b8"];
       classChart.update();
 
       const tbody = document.getElementById("reportsClassTableBody");
@@ -1423,10 +1797,18 @@
     const stopBtn = document.getElementById("stopStreamBtn");
     if (stopBtn) {
       stopBtn.addEventListener("click", async function () {
+        const ok = await cvaConfirm({
+          title: "Stop Active Stream?",
+          message: "Stopping the active campus stream pauses live detection and counting until started again.",
+          confirmLabel: "Stop Stream",
+          danger: true,
+        });
+        if (!ok) return;
         const res = await postJson("/api/pipeline/stop", {});
         if (streamMsg) {
           streamMsg.textContent = res.ok ? "Stream stop requested." : "Error stopping stream.";
         }
+        cvaToast(res.ok ? "Stream stop requested." : "Error stopping stream.", res.ok ? "info" : "error");
       });
     }
 
@@ -1485,19 +1867,27 @@
         if (dsEl && dsEl.value) {
           payload.dataset_id = parseInt(dsEl.value, 10);
         }
-        const res = await postJson("/api/train", payload);
-        if (trainMsg) {
-          trainMsg.textContent = res.ok
-            ? "Job #" + (res.data.job_id || "—") + " (" + res.data.status + "): " + payload.scale + " · " + payload.precision.toUpperCase()
-            : "Error (" + res.status + "): " + (res.data.error || "Busy");
-        }
-        if (res.ok && (res.data.status === "started" || res.data.status === "running")) {
-          const badge = document.getElementById("trainStatusBadge");
-          if (badge) {
-            badge.textContent = "RUNNING";
-            badge.setAttribute("data-training-status", "running");
+        const submitBtn = document.getElementById("trainSubmitBtn") || trainForm.querySelector('button[type="submit"]');
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+          const res = await postJson("/api/train", payload);
+          if (trainMsg) {
+            trainMsg.textContent = res.ok
+              ? "Job #" + (res.data.job_id || "—") + " (" + res.data.status + "): " + payload.scale + " · " + payload.precision.toUpperCase()
+              : "Error (" + res.status + "): " + (res.data.error || "Busy");
           }
-          startTrainingJobPolling();
+          if (res.ok && (res.data.status === "started" || res.data.status === "running")) {
+            const badge = document.getElementById("trainStatusBadge");
+            if (badge) {
+              badge.textContent = "RUNNING";
+              badge.setAttribute("data-training-status", "running");
+            }
+            startTrainingJobPolling();
+          }
+        } catch (err) {
+          if (trainMsg) trainMsg.textContent = "Network error: " + String(err);
+        } finally {
+          if (submitBtn) submitBtn.disabled = false;
         }
       });
     }
@@ -1525,16 +1915,35 @@
       btn.addEventListener("click", async function () {
         const dsId = btn.getAttribute("data-dataset-id");
         const snapChk = document.getElementById("freezeSnapshotCheck");
-        const res = await postJson("/api/datasets/" + dsId + "/freeze", {
-          snapshot_on_freeze: snapChk ? Boolean(snapChk.checked) : false,
+        const reqThesisChk = document.getElementById("freezeRequireThesisCheck");
+        const requireThesis = reqThesisChk ? Boolean(reqThesisChk.checked) : false;
+        const ok = await cvaConfirm({
+          title: "Freeze Dataset Version?",
+          message:
+            "Freezing Dataset #" +
+            dsId +
+            " locks its v2 manifest_sha256 and canonical metadata_sha256 atomically and verifies both on read-back" +
+            (requireThesis ? " (strict thesis-ready val/test review enforced)." : "."),
+          confirmLabel: "Freeze & Verify",
         });
-        if (dsFeedback) {
-          dsFeedback.style.color = res.ok ? "" : "#dc2626";
-          dsFeedback.textContent = res.ok
-            ? "Frozen #" + dsId + " SHA-256=" + (res.data.manifest_sha256 || "").slice(0, 12) + (res.data.snapshot_dir ? " · Snapshot: " + res.data.snapshot_dir : "")
-            : "Freeze blocked: " + (res.data.error || res.status);
+        if (!ok) return;
+        btn.disabled = true;
+        try {
+          const res = await postJson("/api/datasets/" + dsId + "/freeze", {
+            snapshot_on_freeze: snapChk ? Boolean(snapChk.checked) : false,
+            require_thesis_grade: requireThesis,
+          });
+          if (dsFeedback) {
+            dsFeedback.classList.toggle("cva-text-danger", !res.ok);
+            dsFeedback.textContent = res.ok
+              ? "Frozen #" + dsId + " SHA-256=" + (res.data.manifest_sha256 || "").slice(0, 12) + (res.data.snapshot_dir ? " · Snapshot: " + res.data.snapshot_dir : "")
+              : "Freeze blocked: " + (res.data.error || res.status);
+          }
+          cvaToast(res.ok ? "Dataset #" + dsId + " frozen and verified." : "Freeze blocked: " + (res.data.error || res.status), res.ok ? "info" : "error");
+          if (res.ok) setTimeout(() => window.location.reload(), 500);
+        } finally {
+          btn.disabled = false;
         }
-        if (res.ok) setTimeout(() => window.location.reload(), 500);
       });
     });
 
@@ -1549,7 +1958,7 @@
         const codeInput = document.getElementById("sessionCodeInput");
         const blockInput = document.getElementById("sessionBlockInput");
         if (clipInput && pathVal) clipInput.value = pathVal;
-        if (opt && codeInput && !codeInput.value.trim()) {
+        if (opt && codeInput) {
           const suggested = opt.getAttribute("data-session-code") || "";
           if (suggested) codeInput.value = suggested;
         }
@@ -1699,29 +2108,38 @@
     }
 
     let activeLogJobId = null;
-    async function loadJobLogs(jobId) {
+    async function loadJobLogs(jobId, opts) {
+      const options = opts || {};
       const outEl = document.getElementById("trainingLogOutput");
       const titleEl = document.getElementById("trainingLogTitle");
       const refBtn = document.getElementById("refreshTrainingLogBtn");
       activeLogJobId = jobId;
       if (refBtn) refBtn.disabled = false;
       if (titleEl) titleEl.textContent = "Training Log · Job #" + jobId;
-      if (outEl) outEl.textContent = "Loading train.log for Job #" + jobId + "...";
+      if (outEl && !options.silent) {
+        outEl.textContent = "Loading train.log for Job #" + jobId + "...";
+      }
       try {
         const resp = await fetch("/api/training/jobs/" + encodeURIComponent(jobId) + "/log?tail=200");
         const data = await resp.json();
         if (!resp.ok) {
-          if (outEl) outEl.textContent = "Log error: " + (data.error || resp.status);
+          if (outEl && !options.silent) outEl.textContent = "Log error: " + (data.error || resp.status);
           return;
         }
         if (outEl) {
-          outEl.textContent = data.exists && data.text
+          const nearBottom = (outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight) < 40;
+          const nextText = data.exists && data.text
             ? data.text
             : (data.error_message ? "Error: " + data.error_message : "No train.log output yet for Job #" + jobId + ".");
-          outEl.scrollTop = outEl.scrollHeight;
+          if (outEl.textContent !== nextText) {
+            outEl.textContent = nextText;
+            if (!options.silent || nearBottom) {
+              outEl.scrollTop = outEl.scrollHeight;
+            }
+          }
         }
       } catch (err) {
-        if (outEl) outEl.textContent = "Log error: " + String(err);
+        if (outEl && !options.silent) outEl.textContent = "Log error: " + String(err);
       }
     }
 
@@ -1757,6 +2175,13 @@
       (root || document).querySelectorAll(".js-cancel-job").forEach(function (btn) {
         btn.addEventListener("click", async function () {
           const jid = btn.getAttribute("data-job-id");
+          const ok = await cvaConfirm({
+            title: "Cancel Training Job?",
+            message: "Cancelling Job #" + jid + " will terminate the running YOLOv8 training subprocess.",
+            confirmLabel: "Cancel Job",
+            danger: true,
+          });
+          if (!ok) return;
           btn.disabled = true;
           const res = await postJson("/api/training/jobs/" + encodeURIComponent(jid) + "/cancel", {});
           if (trainMsg) {
@@ -1764,7 +2189,8 @@
               ? "Cancelled Job #" + jid + "."
               : "Cancel error: " + (res.data.error || res.status);
           }
-          if (res.ok) setTimeout(() => window.location.reload(), 450);
+          cvaToast(res.ok ? "Cancelled Job #" + jid + "." : "Cancel error: " + (res.data.error || res.status), res.ok ? "warn" : "error");
+          if (res.ok) startTrainingJobPolling();
           else btn.disabled = false;
         });
       });
@@ -1772,8 +2198,41 @@
     bindJobTableActions(document);
 
     let trainPollTimer = null;
+    let trainPollBackoffMs = 3000;
+    function syncTrainingJobsTable(jobs) {
+      const tbody = document.getElementById("trainingJobsTableBody");
+      const countBadge = document.getElementById("trainingJobsCountBadge");
+      if (countBadge && Array.isArray(jobs)) {
+        countBadge.textContent = jobs.length + " jobs";
+      }
+      if (!tbody || !Array.isArray(jobs)) return;
+      jobs.forEach(function (j) {
+        const tr = tbody.querySelector('tr[data-job-id="' + String(j.job_id) + '"]');
+        if (!tr) return;
+        tr.setAttribute("data-job-status", String(j.status || ""));
+        const cells = tr.querySelectorAll("td");
+        if (cells[4] && j.duration_seconds !== null && j.duration_seconds !== undefined) {
+          cells[4].textContent = Number(j.duration_seconds).toFixed(1) + "s";
+        }
+        if (cells[5]) {
+          const st = String(j.status || "idle");
+          const cls = st === "completed" ? "cva-icon-sky" : (st === "failed" ? "cva-icon-peach" : (st === "cancelled" ? "cva-icon-lavender" : "cva-icon-mint"));
+          const badgeEl = cells[5].querySelector(".cva-soft-badge");
+          if (badgeEl) {
+            badgeEl.className = "cva-soft-badge " + cls;
+            badgeEl.textContent = st;
+          }
+        }
+        if (j.status !== "running") {
+          const cancelBtn = tr.querySelector(".js-cancel-job");
+          if (cancelBtn) cancelBtn.remove();
+        }
+      });
+    }
+
     function startTrainingJobPolling() {
       if (trainPollTimer || !document.getElementById("trainingJobsTableBody")) return;
+      trainPollBackoffMs = 3000;
       async function pollJobs() {
         if (document.hidden) {
           trainPollTimer = setTimeout(pollJobs, 5000);
@@ -1781,24 +2240,41 @@
         }
         try {
           const resp = await fetch("/api/training/jobs", { headers: { Accept: "application/json" } });
-          if (!resp.ok) return;
+          if (!resp.ok) {
+            trainPollBackoffMs = Math.min(20000, Math.round(trainPollBackoffMs * 1.6));
+            if (trainMsg) {
+              trainMsg.textContent = resp.status === 401
+                ? "Session expired (401). Sign in again to resume training updates."
+                : "Training poll error (" + resp.status + "). Retrying in " + Math.round(trainPollBackoffMs / 1000) + "s...";
+            }
+            trainPollTimer = resp.status === 401 ? null : setTimeout(pollJobs, trainPollBackoffMs);
+            return;
+          }
+          trainPollBackoffMs = 3000;
           const payload = await resp.json();
           const st = (payload.training_state || {}).status || "idle";
           const badge = document.getElementById("trainStatusBadge");
           if (badge) {
             badge.textContent = String(st).toUpperCase();
             badge.setAttribute("data-training-status", st);
+            badge.className = "cva-soft-badge " + (st === "running" ? "cva-icon-mint" : (st === "failed" ? "cva-icon-peach" : "cva-icon-lavender"));
           }
-          const anyRunning = st === "running" || (payload.jobs || []).some((j) => j.status === "running");
-          if (activeLogJobId && anyRunning) loadJobLogs(activeLogJobId);
+          const jobs = payload.jobs || [];
+          syncTrainingJobsTable(jobs);
+          const anyRunning = st === "running" || jobs.some((j) => j.status === "running");
+          if (activeLogJobId && anyRunning) loadJobLogs(activeLogJobId, { silent: true });
           if (anyRunning) {
             trainPollTimer = setTimeout(pollJobs, 3000);
           } else {
             trainPollTimer = null;
-            window.location.reload();
+            if (activeLogJobId) loadJobLogs(activeLogJobId, { silent: true });
+            if (trainMsg) {
+              trainMsg.textContent = "Training state updated: " + String(st).toUpperCase() + ". Click Plot or Logs on any job below.";
+            }
           }
         } catch (_err) {
-          trainPollTimer = setTimeout(pollJobs, 5000);
+          trainPollBackoffMs = Math.min(20000, Math.round(trainPollBackoffMs * 1.6));
+          trainPollTimer = setTimeout(pollJobs, trainPollBackoffMs);
         }
       }
       trainPollTimer = setTimeout(pollJobs, 3000);
@@ -1845,6 +2321,15 @@
           drop_frames_when_behind: document.getElementById("fpsDropBehindCheck").checked,
           force_promote: document.getElementById("forcePromoteCheck").checked,
         };
+        if (payload.force_promote) {
+          const ok = await cvaConfirm({
+            title: "Bypass 4-Gate Certification?",
+            message: "Force-promote bypasses Gate T1-T4 certification and deploys an uncertified model to Live Monitor. Continue?",
+            confirmLabel: "Force Promote",
+            danger: true,
+          });
+          if (!ok) return;
+        }
         const res = await postJson("/api/models/routing", payload);
         if (routingMsg) {
           routingMsg.textContent = res.ok
@@ -1852,7 +2337,7 @@
             res.data.fps_profile.computed_track_buffer +
             " frames), and CLAHE/shadow filters."
             : "Blocked: " + (res.data.error || res.status);
-          routingMsg.style.color = res.ok ? "" : "#dc2626";
+          routingMsg.classList.toggle("cva-text-danger", !res.ok);
         }
       });
     }
@@ -1870,87 +2355,99 @@
           gateMsg.style.color = "";
           gateMsg.textContent = "Running Gates T1 (Hygiene), T2 (Stratified mAP), T3 (MOTA/FPS), T4 (IN/OUT Counts)...";
         }
-        const res = await postJson("/api/evaluate/run", {
-          detector_model_id: candId,
-          clip_ref: clipVal || null,
-          native_fps: nFps,
-        });
-        if (!res.ok) {
+        const submitBtn = document.getElementById("gateEvalSubmitBtn") || gateForm.querySelector('button[type="submit"]');
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+          const res = await postJson("/api/evaluate/run", {
+            detector_model_id: candId,
+            clip_ref: clipVal || null,
+            native_fps: nFps,
+          });
+          if (!res.ok) {
+            if (gateMsg) {
+              gateMsg.classList.add("cva-text-danger");
+              gateMsg.textContent = "Gate evaluation error: " + (res.data.error || res.status);
+            }
+            return;
+          }
+          if (gateMsg) gateMsg.classList.remove("cva-text-danger");
+          const d = res.data;
+          const g = d.gates || {};
           if (gateMsg) {
-            gateMsg.style.color = "#dc2626";
-            gateMsg.textContent = "Gate evaluation error: " + (res.data.error || res.status);
+            gateMsg.textContent = d.overall_passed
+              ? "Model #" + candId + " PASSED all 4 testing gates (EvaluationRun #" + d.evaluation_run_id + ")."
+              : "Model #" + candId + " FAILED one or more testing gates — inspect breakdown below.";
           }
-          return;
-        }
-        const d = res.data;
-        const g = d.gates || {};
-        if (gateMsg) {
-          gateMsg.textContent = d.overall_passed
-            ? "Model #" + candId + " PASSED all 4 testing gates (EvaluationRun #" + d.evaluation_run_id + ")."
-            : "Model #" + candId + " FAILED one or more testing gates — inspect breakdown below.";
-        }
-        if (gateResBox) {
-          gateResBox.classList.remove("d-none");
-          const badge = (ok) =>
-            ok
-              ? '<span class="cva-soft-badge cva-icon-mint">PASS</span>'
-              : '<span class="cva-soft-badge cva-icon-peach">FAIL</span>';
-          const t1 = d.gate_t1 || g.T1_dataset_hygiene || {};
-          const t2 = d.gate_t2 || g.T2_detection_and_illumination || {};
-          const t3 = d.gate_t3 || g.T3_tracking_and_fps_stress || {};
-          const t4 = d.gate_t4 || g.T4_counting_and_latency || {};
-          const map50Val = (t2.overall || {}).map_50 ?? (t2.overall || {}).map50 ?? 0;
-          const hardNegFp = t2.hard_negative_false_positives ?? (t2.hard_negative_audit || {}).false_positive_boxes ?? 0;
-          const countAcc = t4.counting_accuracy_pct ?? t4.overall_counting_accuracy_pct ?? 0;
-          const fpsVal = t3.avg_fps ?? t4.avg_fps ?? 0;
-          gateResBox.innerHTML =
-            '<div class="cva-gate-row"><span><strong>T1</strong> · Dataset Hygiene &amp; Split Leakage (' +
-            escHtml(t1.session_split_overlaps || 0) +
-            ")</span>" +
-            badge(t1.passed) +
-            "</div>" +
-            '<div class="cva-gate-row"><span><strong>T2</strong> · Stratified mAP@0.5 (' +
-            escHtml(Number(map50Val).toFixed(3)) +
-            ") · Hard-Neg FP (" +
-            escHtml(hardNegFp) +
-            ")</span>" +
-            badge(t2.passed) +
-            "</div>" +
-            '<div class="cva-gate-row"><span><strong>T3</strong> · ByteTrack MOTA (' +
-            escHtml(Number(t3.mota || 0).toFixed(1)) +
-            "%) · IDF1 (" +
-            escHtml(Number(t3.idf1 || 0).toFixed(1)) +
-            "%)</span>" +
-            badge(t3.passed) +
-            "</div>" +
-            '<div class="cva-gate-row"><span><strong>T4</strong> · Gate Count Acc (' +
-            escHtml(Number(countAcc).toFixed(1)) +
-            "%) · " +
-            escHtml(Number(fpsVal).toFixed(1)) +
-            " FPS</span>" +
-            badge(t4.passed) +
-            "</div>" +
-            (d.overall_passed
-              ? '<button type="button" id="promoteCertifiedBtn" class="cva-btn-charcoal w-100 justify-content-center mt-2">Promote Certified Model #' +
-              escHtml(candId) +
-              " to Live CCTV</button>"
-              : "");
+          if (gateResBox) {
+            gateResBox.classList.remove("d-none");
+            const badge = (ok) =>
+              ok
+                ? '<span class="cva-soft-badge cva-icon-mint">PASS</span>'
+                : '<span class="cva-soft-badge cva-icon-peach">FAIL</span>';
+            const t1 = d.gate_t1 || g.T1_dataset_hygiene || {};
+            const t2 = d.gate_t2 || g.T2_detection_and_illumination || {};
+            const t3 = d.gate_t3 || g.T3_tracking_and_fps_stress || {};
+            const t4 = d.gate_t4 || g.T4_counting_and_latency || {};
+            const map50Val = (t2.overall || {}).map_50 ?? (t2.overall || {}).map50 ?? 0;
+            const hardNegFp = t2.hard_negative_false_positives ?? (t2.hard_negative_audit || {}).false_positive_boxes ?? 0;
+            const countAcc = t4.counting_accuracy_pct ?? t4.overall_counting_accuracy_pct ?? 0;
+            const fpsVal = t3.avg_fps ?? t4.avg_fps ?? 0;
+            gateResBox.innerHTML =
+              '<div class="cva-gate-row"><span><strong>T1</strong> · Dataset Hygiene &amp; Split Leakage (' +
+              escHtml(t1.session_split_overlaps || 0) +
+              ")</span>" +
+              badge(t1.passed) +
+              "</div>" +
+              '<div class="cva-gate-row"><span><strong>T2</strong> · Stratified mAP@0.5 (' +
+              escHtml(Number(map50Val).toFixed(3)) +
+              ") · Hard-Neg FP (" +
+              escHtml(hardNegFp) +
+              ")</span>" +
+              badge(t2.passed) +
+              "</div>" +
+              '<div class="cva-gate-row"><span><strong>T3</strong> · ByteTrack MOTA (' +
+              escHtml(Number(t3.mota || 0).toFixed(1)) +
+              "%) · IDF1 (" +
+              escHtml(Number(t3.idf1 || 0).toFixed(1)) +
+              "%)</span>" +
+              badge(t3.passed) +
+              "</div>" +
+              '<div class="cva-gate-row"><span><strong>T4</strong> · Gate Count Acc (' +
+              escHtml(Number(countAcc).toFixed(1)) +
+              "%) · " +
+              escHtml(Number(fpsVal).toFixed(1)) +
+              " FPS</span>" +
+              badge(t4.passed) +
+              "</div>" +
+              (d.overall_passed
+                ? '<button type="button" id="promoteCertifiedBtn" class="cva-btn-charcoal w-100 justify-content-center mt-2">Promote Certified Model #' +
+                escHtml(candId) +
+                " to Live CCTV</button>"
+                : "");
 
-          const promBtn = document.getElementById("promoteCertifiedBtn");
-          if (promBtn) {
-            promBtn.addEventListener("click", async function () {
-              const pr = await postJson("/api/models/routing", {
-                evaluation_candidate_model_id: candId,
-                active_live_detector_model_id: candId,
-                force_promote: false,
+            const promBtn = document.getElementById("promoteCertifiedBtn");
+            if (promBtn) {
+              promBtn.addEventListener("click", async function () {
+                const pr = await postJson("/api/models/routing", {
+                  evaluation_candidate_model_id: candId,
+                  active_live_detector_model_id: candId,
+                  force_promote: false,
+                });
+                if (gateMsg) {
+                  gateMsg.textContent = pr.ok
+                    ? "Promoted certified model #" + candId + " to live CCTV stream!"
+                    : "Promotion error: " + (pr.data.error || pr.status);
+                }
               });
-              if (gateMsg) {
-                gateMsg.textContent = pr.ok
-                  ? "Promoted certified model #" + candId + " to live CCTV stream!"
-                  : "Promotion error: " + (pr.data.error || pr.status);
-              }
-            });
+            }
           }
+        } catch (err) {
+          if (gateMsg) {
+            gateMsg.classList.add("cva-text-danger");
+            gateMsg.textContent = "Network error during gate evaluation: " + String(err);
+          }
+        } finally {
+          if (submitBtn) submitBtn.disabled = false;
         }
       });
     }
@@ -1958,6 +2455,8 @@
     const evalFilterBtns = Array.from(document.querySelectorAll(".js-eval-filter"));
     const evalRowsBody = document.getElementById("evalRunsTableBody");
     const evalCountBadge = document.getElementById("evalRunsCountBadge");
+    const evalCsvLink = document.getElementById("evalExportCsvLink");
+    const evalLatexLink = document.getElementById("evalExportLatexLink");
     if (evalFilterBtns.length && evalRowsBody) {
       evalFilterBtns.forEach(function (btn) {
         btn.addEventListener("click", function () {
@@ -1971,6 +2470,9 @@
             if (show) visible += 1;
           });
           if (evalCountBadge) evalCountBadge.textContent = String(visible);
+          const suffix = target === "ALL" ? "" : "?experiment=" + encodeURIComponent(target);
+          if (evalCsvLink) evalCsvLink.setAttribute("href", (evalCsvLink.getAttribute("data-base-href") || "/api/experiments/export.csv") + suffix);
+          if (evalLatexLink) evalLatexLink.setAttribute("href", (evalLatexLink.getAttribute("data-base-href") || "/api/experiments/export.tex") + suffix);
         });
       });
     }
@@ -2042,6 +2544,12 @@
       btn.addEventListener("click", async function () {
         const mid = parseInt(btn.getAttribute("data-model-id") || "", 10);
         if (!mid) return;
+        const ok = await cvaConfirm({
+          title: "Promote Model to Live?",
+          message: "Promoting Model #" + mid + " switches the Active Live Detector used on Live Monitor.",
+          confirmLabel: "Promote to Live",
+        });
+        if (!ok) return;
         btn.disabled = true;
         const res = await postJson("/api/models/routing", {
           active_live_detector_model_id: mid,
@@ -2102,16 +2610,19 @@
         .map((t) => document.getElementById(t.getAttribute("data-tab-target") || ""))
         .filter(Boolean);
 
-      function activateTab(tab, updateHash) {
+      function activateTab(tab, updateHash, focusTab) {
         const targetId = tab.getAttribute("data-tab-target");
         ariaTabs.forEach((t) => {
           const active = t === tab;
           t.classList.toggle("active", active);
           t.setAttribute("aria-selected", active ? "true" : "false");
+          t.tabIndex = active ? 0 : -1;
         });
         panels.forEach((p) => {
           p.classList.toggle("d-none", p.id !== targetId);
         });
+        if (focusTab && typeof tab.focus === "function") tab.focus();
+        window.dispatchEvent(new CustomEvent("cva:tabchange", { detail: { targetId: targetId } }));
         if (updateHash && targetId) {
           try {
             window.history.replaceState(null, "", "#" + targetId);
@@ -2121,16 +2632,31 @@
         }
       }
 
-      ariaTabs.forEach((tab) => {
+      ariaTabs.forEach((tab, idx) => {
         tab.addEventListener("click", function () {
-          activateTab(tab, true);
+          activateTab(tab, true, false);
+        });
+        tab.addEventListener("keydown", function (ev) {
+          if (ev.key === "ArrowRight") {
+            ev.preventDefault();
+            activateTab(ariaTabs[(idx + 1) % ariaTabs.length], true, true);
+          } else if (ev.key === "ArrowLeft") {
+            ev.preventDefault();
+            activateTab(ariaTabs[(idx - 1 + ariaTabs.length) % ariaTabs.length], true, true);
+          } else if (ev.key === "Home") {
+            ev.preventDefault();
+            activateTab(ariaTabs[0], true, true);
+          } else if (ev.key === "End") {
+            ev.preventDefault();
+            activateTab(ariaTabs[ariaTabs.length - 1], true, true);
+          }
         });
       });
 
       const hashTarget = (window.location.hash || "").slice(1);
       if (hashTarget) {
         const match = ariaTabs.find((t) => t.getAttribute("data-tab-target") === hashTarget);
-        if (match) activateTab(match, false);
+        if (match) activateTab(match, false, false);
       }
       return;
     }
@@ -2155,18 +2681,57 @@
   function bindMobileSidebarDrawer() {
     const toggleBtn = document.getElementById("sidebarToggleBtn");
     const sidebar = document.getElementById("cvaSidebar");
+    const backdrop = document.getElementById("cvaSidebarBackdrop");
+    const topbar = document.getElementById("cvaTopbar") || document.querySelector(".cva-topbar");
     if (!toggleBtn || !sidebar) return;
 
+    function setDrawerOpen(open) {
+      const next = Boolean(open);
+      if (next && topbar && window.innerWidth < 992) {
+        const bottom = Math.ceil(topbar.getBoundingClientRect().bottom);
+        sidebar.style.top = Math.max(52, bottom + 4) + "px";
+      } else if (!next) {
+        sidebar.style.top = "";
+      }
+      sidebar.classList.toggle("open", next);
+      toggleBtn.setAttribute("aria-expanded", next ? "true" : "false");
+      if (backdrop) {
+        backdrop.hidden = !next;
+        backdrop.classList.toggle("d-none", !next);
+      }
+    }
+
     toggleBtn.addEventListener("click", function () {
-      const isOpen = sidebar.classList.toggle("open");
-      toggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      setDrawerOpen(!sidebar.classList.contains("open"));
+    });
+
+    if (backdrop) {
+      backdrop.addEventListener("click", function () {
+        setDrawerOpen(false);
+        toggleBtn.focus();
+      });
+    }
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && sidebar.classList.contains("open")) {
+        ev.preventDefault();
+        setDrawerOpen(false);
+        toggleBtn.focus();
+      }
+    });
+
+    window.addEventListener("resize", function () {
+      if (window.innerWidth >= 992 && sidebar.classList.contains("open")) {
+        setDrawerOpen(false);
+      } else if (sidebar.classList.contains("open") && topbar) {
+        sidebar.style.top = Math.max(52, Math.ceil(topbar.getBoundingClientRect().bottom) + 4) + "px";
+      }
     });
 
     sidebar.querySelectorAll("a.cva-nav-link").forEach((link) => {
       link.addEventListener("click", function () {
         if (window.innerWidth < 992 && sidebar.classList.contains("open")) {
-          sidebar.classList.remove("open");
-          toggleBtn.setAttribute("aria-expanded", "false");
+          setDrawerOpen(false);
         }
       });
     });
@@ -2625,6 +3190,16 @@
 
     let treeRoots = [];
     let activePath = "";
+    let dirQuery = "";
+    let treeLoaded = false;
+
+    function syncActiveTreeHighlight() {
+      treeEl.querySelectorAll(".cva-explorer-node-btn[data-node-path]").forEach(function (btn) {
+        const isAct = (btn.getAttribute("data-node-path") || "") === activePath;
+        btn.classList.toggle("active", isAct);
+        btn.setAttribute("aria-selected", isAct ? "true" : "false");
+      });
+    }
 
     function fmtBytes(bytes) {
       const n = Number(bytes) || 0;
@@ -2659,8 +3234,11 @@
         wrap.className = depth === 0 ? "cva-explorer-root-block" : "";
         const btn = document.createElement("button");
         btn.type = "button";
-        const nodePath = node.path || "";
+        const nodePath = node.path || (node.virtual_split ? "virtual://splits/" + node.virtual_split : "");
         btn.className = "cva-explorer-node-btn" + (nodePath && nodePath === activePath ? " active" : "");
+        btn.setAttribute("role", "treeitem");
+        btn.setAttribute("data-node-path", nodePath);
+        btn.setAttribute("aria-selected", nodePath && nodePath === activePath ? "true" : "false");
         const titleTxt = node.label || node.name || nodePath;
         const countTag = node.item_count !== undefined
           ? '<span class="cva-soft-badge cva-icon-sky">' + escHtml(node.item_count) + "</span>"
@@ -2672,8 +3250,11 @@
         const kids = Array.isArray(node.children) ? node.children : [];
         let childWrap = null;
         if (kids.length) {
+          const initiallyCollapsed = depth > 1 && !q;
+          btn.setAttribute("aria-expanded", initiallyCollapsed ? "false" : "true");
           childWrap = document.createElement("div");
-          childWrap.className = "cva-explorer-children" + (depth > 1 && !q ? " d-none" : "");
+          childWrap.setAttribute("role", "group");
+          childWrap.className = "cva-explorer-children" + (initiallyCollapsed ? " d-none" : "");
           kids.forEach((child) => {
             childWrap.appendChild(buildNodeDom(child, depth + 1));
           });
@@ -2681,12 +3262,14 @@
 
         btn.addEventListener("click", function () {
           if (childWrap && depth > 0) {
-            childWrap.classList.toggle("d-none");
+            const nowHidden = childWrap.classList.toggle("d-none");
+            btn.setAttribute("aria-expanded", nowHidden ? "false" : "true");
           }
+          dirQuery = "";
           if (node.virtual_split) {
-            inspectNode({ virtualSplit: node.virtual_split, path: nodePath, page: 1 });
-          } else if (nodePath) {
-            inspectNode({ path: nodePath, page: 1 });
+            inspectNode({ virtualSplit: node.virtual_split, path: node.path || "", page: 1 });
+          } else if (node.path) {
+            inspectNode({ path: node.path, page: 1 });
           }
         });
 
@@ -2704,12 +3287,15 @@
       const pathVal = opts.path || "";
       const vSplit = opts.virtualSplit || "";
       const page = opts.page || 1;
+      const qVal = opts.q !== undefined ? opts.q : dirQuery;
+      dirQuery = qVal;
       activePath = pathVal || (vSplit ? "virtual://splits/" + vSplit : "");
-      renderTree();
+      syncActiveTreeHighlight();
 
       const qs = new URLSearchParams();
       if (vSplit) qs.set("virtual_split", vSplit);
       else if (pathVal) qs.set("path", pathVal);
+      if (qVal) qs.set("q", qVal);
       qs.set("page", String(page));
       qs.set("per_page", "50");
 
@@ -2766,6 +3352,10 @@
           inspEl.innerHTML =
             descHtml +
             splitMetaHtml +
+            '<div class="d-flex gap-2 mb-2">' +
+            '<input id="expDirFilterInput" type="search" class="form-control form-control-sm" placeholder="Filter files in this folder..." aria-label="Filter files in folder" value="' + escHtml(qVal) + '">' +
+            '<button type="button" id="expDirFilterBtn" class="cva-action-pill">Filter</button>' +
+            "</div>" +
             '<div class="table-responsive"><table class="table table-sm align-middle mb-2">' +
             "<thead><tr><th>Name</th><th>Type</th><th class=\"text-end\">Details</th></tr></thead>" +
             "<tbody>" + rowsHtml + "</tbody></table></div>" +
@@ -2775,15 +3365,26 @@
             '<button type="button" class="cva-btn-ghost py-0 px-2" id="expNextPageBtn" ' + (page >= totalPages ? "disabled" : "") + ">Next</button>" +
             "</div>";
 
+          const dirIn = document.getElementById("expDirFilterInput");
+          const dirBtn = document.getElementById("expDirFilterBtn");
+          if (dirBtn && dirIn) {
+            dirBtn.addEventListener("click", () => inspectNode({ path: pathVal, virtualSplit: vSplit, page: 1, q: dirIn.value.trim() }));
+            dirIn.addEventListener("keydown", (ev) => {
+              if (ev.key === "Enter") {
+                ev.preventDefault();
+                inspectNode({ path: pathVal, virtualSplit: vSplit, page: 1, q: dirIn.value.trim() });
+              }
+            });
+          }
           inspEl.querySelectorAll(".js-exp-item").forEach((b) => {
             b.addEventListener("click", function () {
-              inspectNode({ path: b.getAttribute("data-item-path") || "", page: 1 });
+              inspectNode({ path: b.getAttribute("data-item-path") || "", page: 1, q: "" });
             });
           });
           const pBtn = document.getElementById("expPrevPageBtn");
           const nBtn = document.getElementById("expNextPageBtn");
-          if (pBtn) pBtn.addEventListener("click", () => page > 1 && inspectNode({ path: pathVal, virtualSplit: vSplit, page: page - 1 }));
-          if (nBtn) nBtn.addEventListener("click", () => page < totalPages && inspectNode({ path: pathVal, virtualSplit: vSplit, page: page + 1 }));
+          if (pBtn) pBtn.addEventListener("click", () => page > 1 && inspectNode({ path: pathVal, virtualSplit: vSplit, page: page - 1, q: qVal }));
+          if (nBtn) nBtn.addEventListener("click", () => page < totalPages && inspectNode({ path: pathVal, virtualSplit: vSplit, page: page + 1, q: qVal }));
           return;
         }
 
@@ -2800,7 +3401,7 @@
             (prov.condition ? '<span class="cva-soft-badge cva-icon-lavender">Condition: ' + escHtml(prov.condition) + "</span>" : "") +
             "</div>" +
             '<div class="cva-explorer-img-stage mb-2">' +
-            '<img id="expPreviewImg" src="' + escHtml(data.media_url) + '" alt="' + escHtml(data.name) + '">' +
+            '<img id="expPreviewImg" src="' + escHtml(safeRelUrl(data.media_url)) + '" alt="' + escHtml(data.name) + '">' +
             '<canvas id="expPreviewBoxCanvas"></canvas>' +
             "</div>" +
             (data.has_label_file
@@ -2853,7 +3454,7 @@
             '<a class="cva-action-pill ms-auto" href="/?clip=' + encodeURIComponent(data.path) + '">Open in Live Monitor</a>' +
             '<a class="cva-action-pill" href="/annotate?clip=' + encodeURIComponent(data.path) + '">Sample in Frames &amp; Auto-Label</a>' +
             "</div>" +
-            '<video class="cva-video-frame" controls preload="metadata" src="' + escHtml(data.media_url) + '"></video>';
+            '<video class="cva-video-frame" controls preload="metadata" src="' + escHtml(safeRelUrl(data.media_url)) + '"></video>';
           return;
         }
 
@@ -2883,20 +3484,37 @@
     }
 
     async function loadTree() {
+      treeEl.innerHTML = '<div class="small cva-muted p-2">Loading dataset and model folders...</div>';
       try {
         const resp = await fetch("/api/dataset/explorer/tree", {
           headers: { Accept: "application/json" },
         });
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          treeEl.innerHTML = '<div class="cva-live-error-banner">Failed to load explorer tree (' + escHtml(resp.status) + ").</div>";
+          return;
+        }
         const payload = await resp.json();
         treeRoots = Array.isArray(payload.roots) ? payload.roots : [];
+        treeLoaded = true;
         renderTree();
-      } catch (_e) {}
+      } catch (_e) {
+        treeEl.innerHTML = '<div class="cva-live-error-banner">Network error loading explorer tree.</div>';
+      }
     }
 
     if (searchEl) searchEl.addEventListener("input", renderTree);
     if (refreshBtn) refreshBtn.addEventListener("click", loadTree);
-    loadTree();
+
+    // Lazy-load Explorer tree only when the Explorer tab is visible or activated ([REQ-017-12])
+    const expPanel = document.getElementById("panel-explorer");
+    if (expPanel && !expPanel.classList.contains("d-none")) {
+      loadTree();
+    }
+    window.addEventListener("cva:tabchange", function (ev) {
+      if (ev.detail && ev.detail.targetId === "panel-explorer" && !treeLoaded) {
+        loadTree();
+      }
+    });
   }
 
   document.addEventListener("DOMContentLoaded", function () {

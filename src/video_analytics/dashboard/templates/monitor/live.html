@@ -60,17 +60,17 @@
             <span id="kpiCameraTotalsSummary" class="cva-muted small me-1" title="Cumulative database crossings for active camera">
               Cam Total: {{ stats.camera_total_in }} IN · {{ stats.camera_total_out }} OUT
             </span>
-            <button type="button" id="toggleStreamPauseBtn" class="cva-action-pill" aria-label="Pause or resume video preview" title="Pause MJPEG preview">
+            <button type="button" id="toggleStreamPauseBtn" class="cva-action-pill" aria-pressed="false" aria-label="Pause or resume video preview" title="Pause MJPEG preview">
               <span>Pause</span>
             </button>
-            <button type="button" id="toggleFullscreenBtn" class="cva-action-pill" aria-label="Toggle fullscreen video" title="Toggle fullscreen stage">
+            <button type="button" id="toggleFullscreenBtn" class="cva-action-pill" aria-pressed="false" aria-label="Toggle fullscreen video" title="Toggle fullscreen stage">
               <span>Fullscreen</span>
             </button>
             {% if current_user and current_user.is_admin %}
-            <button type="button" id="toggleLineEditorBtn" class="cva-action-pill" aria-label="Configure counting line on canvas" title="Draw or drag counting line on video stage">
+            <button type="button" id="toggleLineEditorBtn" class="cva-action-pill" aria-expanded="false" aria-controls="countingLineEditorBar" aria-label="Configure counting line on canvas" title="Draw or drag counting line on video stage">
               {{ icon('sliders', 13) }} <span>Counting Line</span>
             </button>
-            <button type="button" id="toggleAddCameraBtn" class="cva-action-pill" aria-label="Register RTSP or clip camera" title="Register new RTSP or recorded clip camera">
+            <button type="button" id="toggleAddCameraBtn" class="cva-action-pill" aria-expanded="false" aria-controls="addMonitorCameraPanel" aria-label="Register RTSP or clip camera" title="Register new RTSP or recorded clip camera">
               <span>+ Camera</span>
             </button>
             {% endif %}
@@ -78,13 +78,43 @@
         </div>
 
         {% if current_user and current_user.is_admin %}
+        {% set rtsp_sources = monitor_sources|selectattr('kind', 'equalto', 'rtsp')|list %}
+        {% set clip_sources = monitor_sources|selectattr('kind', 'equalto', 'clip')|list %}
         <form id="startStreamForm" class="row g-2 align-items-center mt-1">
           <input id="selectedCameraIdInput" type="hidden" value="{{ stats.camera_id or '' }}">
-          <div class="col-12 col-md-7 col-lg-8">
+          <div class="col-12 col-md-5 col-lg-5">
+            <label for="liveSourcePickerSelect" class="visually-hidden">Select RTSP camera or development video clip</label>
+            <select id="liveSourcePickerSelect" class="form-select form-select-sm"
+                    aria-label="Select RTSP camera or development video clip"
+                    data-native-select="true">
+              {% if rtsp_sources %}
+              <optgroup label="Configured RTSP Cameras ({{ rtsp_sources|length }})">
+                {% for src in rtsp_sources %}
+                <option value="{{ src.source_uri }}" data-source-id="{{ src.source_id }}" {% if src.source_uri == active_src %}selected{% endif %}>
+                  [RTSP] {{ src.label }}
+                </option>
+                {% endfor %}
+              </optgroup>
+              {% endif %}
+              {% if clip_sources %}
+              <optgroup label="Development Video Clips ({{ clip_sources|length }})">
+                {% for src in clip_sources %}
+                <option value="{{ src.source_uri }}" data-source-id="{{ src.source_id }}" {% if src.source_uri == active_src %}selected{% endif %}>
+                  [Clip] {{ src.label }}
+                </option>
+                {% endfor %}
+              </optgroup>
+              {% endif %}
+              {% if not monitor_sources %}
+              <option value="">No RTSP cameras or video clips found</option>
+              {% endif %}
+            </select>
+          </div>
+          <div class="col-12 col-md-3 col-lg-3">
             <label for="videoSourceInput" class="visually-hidden">Recorded clip path or RTSP stream URI</label>
             <input id="videoSourceInput" list="clipSuggestions" class="form-control form-control-sm"
                    aria-label="Recorded clip path or RTSP stream URI"
-                   placeholder="data/datasets/video_records/...mp4 or rtsp://camera-host:554/stream"
+                   placeholder="data/datasets/video_records/...mp4 or rtsp://..."
                    value="{{ active_src }}" required>
             <datalist id="clipSuggestions">
               {% for src in monitor_sources %}
@@ -92,12 +122,15 @@
               {% endfor %}
             </datalist>
           </div>
-          <div class="col-12 col-md-5 col-lg-4 d-flex gap-2">
+          <div class="col-12 col-md-4 col-lg-4 d-flex gap-2">
             <button type="submit" id="startStreamBtn" class="cva-btn-charcoal flex-grow-1 justify-content-center" title="Start live detection and counting">
               {{ icon('play', 14) }} <span>Stream</span>
             </button>
             <button type="button" id="stopStreamBtn" class="cva-btn-ghost" title="Stop active stream" aria-label="Stop live stream">
               {{ icon('stop', 14) }} <span>Stop</span>
+            </button>
+            <button type="button" id="pinCurrentSourceBtn" class="cva-btn-ghost" title="Bind or unbind the selected clip as an Option Camera tile" aria-label="Pin selected source to Option Camera matrix">
+              <span>Pin</span>
             </button>
           </div>
         </form>
@@ -106,7 +139,7 @@
         <div id="livePipelineErrorBanner" class="cva-live-error-banner mt-2 {{ '' if stats.last_error else 'd-none' }}" role="alert">
           <strong>Stream Error:</strong> <span id="livePipelineErrorText">{{ stats.last_error or '' }}</span>
         </div>
-        <div id="streamActionFeedback" class="small cva-muted mt-1"></div>
+        <div id="streamActionFeedback" class="small cva-muted mt-1" role="status" aria-live="polite"></div>
 
         {% if current_user and current_user.is_admin %}
         <!-- Collapsible + Add Camera Registration Drawer -->
@@ -184,11 +217,15 @@
         {% endif %}
       </div>
 
-      <!-- Wireframe L-Shaped CCTV Stage: Main Camera (3x3) + Option Camera 1..7 Surrounding Tiles -->
+      <!-- Wireframe L-Shaped Dynamic 1+N CCTV Stage: Main Camera + N Configured RTSP Cameras & User-Bound Clips (SPEC-017 REQ-017-13) -->
+      {% set rtsp_option_sources = monitor_sources|selectattr('kind', 'equalto', 'rtsp')|rejectattr('source_uri', 'equalto', active_src)|list %}
+      {% set init_preview = (monitor_sources[0].preview_url if monitor_sources and status_upper != 'RUNNING' else url_for('api.video_feed')) %}
       <div class="cva-card p-2">
-        <div class="cva-cctv-matrix" id="liveCctvMatrix">
+        <div class="cva-cctv-matrix" id="liveCctvMatrix" data-matrix-mode="1+n"
+             data-has-options="{{ 'true' if rtsp_option_sources else 'false' }}"
+             data-has-bottom-row="{{ 'true' if rtsp_option_sources|length >= 4 else 'false' }}">
           <div id="liveStreamStage" class="cva-main-camera-stage position-relative">
-            <img id="liveStreamImg" class="cva-video-frame" data-stream-src="{{ url_for('api.video_feed') }}" src="{{ url_for('api.video_feed') }}" alt="Main camera live stream">
+            <img id="liveStreamImg" class="cva-video-frame" data-stream-src="{{ url_for('api.video_feed') }}" src="{{ init_preview }}" alt="Main camera live stream">
             <canvas id="countingLineCanvas" class="cva-counting-line-canvas d-none" width="1280" height="720" aria-label="Interactive counting line overlay"></canvas>
             <div class="cva-camera-corner-tag" id="mainCameraOverlayLabel">
               Main Camera · {{ stats.camera_name }}
@@ -196,30 +233,29 @@
             <div id="streamPausedOverlay" class="cva-stream-paused-overlay d-none">
               <span>Preview Paused (Telemetry continues)</span>
             </div>
+            <div id="mjpegReconnectOverlay" class="cva-stream-paused-overlay d-none" role="alert">
+              <div class="d-flex flex-column align-items-center gap-2">
+                <span>Live video stream disconnected.</span>
+                <button type="button" id="mjpegReconnectBtn" class="cva-btn-charcoal py-1 px-3">Reconnect Stream</button>
+              </div>
+            </div>
           </div>
 
-          <div id="liveOptionCamerasGrid" class="cva-option-cameras-wrap" aria-label="Option cameras and recorded clips">
-            {% for slot_idx in range(1, 8) %}
-            {% set src_item = monitor_sources[slot_idx] if monitor_sources|length > slot_idx else (monitor_sources[0] if slot_idx == 1 and monitor_sources|length == 1 else none) %}
+          <div id="liveOptionCamerasGrid" class="cva-option-cameras-wrap" aria-label="Configured RTSP option cameras and user-bound video records">
+            {% for src_item in rtsp_option_sources[:7] %}
             <button type="button"
                     class="cva-option-camera-tile"
-                    data-slot="{{ slot_idx }}"
-                    data-source-uri="{{ src_item.source_uri if src_item else '' }}"
-                    data-camera-id="{{ src_item.camera_id if src_item else '' }}"
-                    aria-label="Option Camera {{ slot_idx }}{% if src_item %}: {{ src_item.label }}{% endif %}">
-              {% if src_item %}
+                    data-slot="{{ loop.index }}"
+                    data-source-id="{{ src_item.source_id }}"
+                    data-source-uri="{{ src_item.source_uri }}"
+                    data-camera-id="{{ src_item.camera_id or '' }}"
+                    aria-label="Option Camera {{ loop.index }} ({{ src_item.kind|upper }}): {{ src_item.label }}">
               <img class="cva-option-camera-thumb" src="{{ src_item.preview_url }}" alt="{{ src_item.label }}" loading="lazy">
               <span class="cva-option-camera-badge">{{ src_item.kind|upper }}</span>
               <span class="cva-option-camera-caption">
-                <strong>Option Camera {{ slot_idx }}</strong>
+                <strong>Option Camera {{ loop.index }}</strong>
                 <span class="text-truncate">{{ src_item.label }}</span>
               </span>
-              {% else %}
-              <div class="cva-option-camera-empty">
-                <strong>Option Camera {{ slot_idx }}</strong>
-                <span class="small cva-muted">Standby Slot</span>
-              </div>
-              {% endif %}
             </button>
             {% endfor %}
           </div>
@@ -227,21 +263,42 @@
 
         <div id="optionCameraBankBar" class="d-flex flex-wrap justify-content-between align-items-center gap-2 px-1 pt-2">
           <div class="d-flex flex-wrap align-items-center gap-1">
-            <button type="button" class="cva-class-chip active js-source-kind-filter" data-source-kind="all">
-              All Sources (<span id="sourceCountAll">{{ monitor_sources|length }}</span>)
+            <button type="button" class="cva-class-chip active js-source-kind-filter" data-source-kind="bound" aria-pressed="true">
+              Bound Cameras (<span id="sourceCountBound">{{ rtsp_option_sources|length }}</span>)
             </button>
-            <button type="button" class="cva-class-chip js-source-kind-filter" data-source-kind="rtsp">
+            <button type="button" class="cva-class-chip js-source-kind-filter" data-source-kind="rtsp" aria-pressed="false">
               RTSP
             </button>
-            <button type="button" class="cva-class-chip js-source-kind-filter" data-source-kind="clip">
-              Clips
+            <button type="button" class="cva-class-chip js-source-kind-filter" data-source-kind="clip" aria-pressed="false">
+              Pinned Clips
             </button>
+            <button type="button" id="toggleBindSourcesBtn" class="cva-action-pill" aria-expanded="false" aria-controls="bindSourcesPanel" title="Choose which RTSP cameras or development clips appear as Option Camera tiles">
+              <span>Bind Option Cameras</span>
+            </button>
+            <span class="small cva-muted ms-1">
+              <span id="sourceCountAll">{{ monitor_sources|length }}</span> source(s) in toolbar dropdown
+            </span>
           </div>
           <div class="d-flex align-items-center gap-1">
-            <button type="button" id="optCamPrevBankBtn" class="cva-btn-ghost py-0 px-2" aria-label="Previous camera tile bank">Prev</button>
-            <span id="optCamBankReadout" class="small cva-muted">Bank 1 / 1</span>
-            <button type="button" id="optCamNextBankBtn" class="cva-btn-ghost py-0 px-2" aria-label="Next camera tile bank">Next</button>
+            <span id="liveMatrixCountReadout" class="small cva-muted me-1">1+{{ rtsp_option_sources|length }} active</span>
+            <div id="optCamBankControls" class="d-inline-flex align-items-center gap-1 {{ '' if rtsp_option_sources|length > 7 else 'd-none' }}">
+              <button type="button" id="optCamPrevBankBtn" class="cva-btn-ghost py-0 px-2" aria-label="Previous option camera bank">Prev</button>
+              <span id="optCamBankReadout" class="small cva-muted">Bank 1 / 1</span>
+              <button type="button" id="optCamNextBankBtn" class="cva-btn-ghost py-0 px-2" aria-label="Next option camera bank">Next</button>
+            </div>
           </div>
+        </div>
+
+        <!-- Collapsible 1+N Source Binding Drawer (choose specific RTSP cameras & video records to bind as Option Camera tiles) -->
+        <div id="bindSourcesPanel" class="d-none border-top mt-2 pt-2 px-1" style="border-color: var(--cva-border-soft) !important;">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <span class="small fw-semibold">Bind Option Cameras (only checked RTSP cameras &amp; video clips appear as tiles)</span>
+            <div class="d-flex flex-wrap gap-1">
+              <button type="button" id="bindRtspOnlyBtn" class="cva-action-pill">RTSP Only (Default)</button>
+              <button type="button" id="clearBoundSourcesBtn" class="cva-action-pill">Unbind All</button>
+            </div>
+          </div>
+          <div id="bindSourcesChecklist" class="d-flex flex-wrap gap-2" style="max-height: 150px; overflow-y: auto;"></div>
         </div>
       </div>
     </div>

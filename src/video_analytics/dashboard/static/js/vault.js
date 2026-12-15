@@ -31,6 +31,11 @@
       .replace(/'/g, "&#39;");
   }
 
+  function safeRelUrl(u) {
+    const s = String(u || "").trim();
+    return s.startsWith("/") && !s.startsWith("//") ? s : "";
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     const grid = document.getElementById("vaultGrid");
     const initEl = document.getElementById("vaultInitialData");
@@ -54,10 +59,12 @@
     function setMsg(msg, isErr) {
       if (!feedbackEl) return;
       feedbackEl.textContent = msg || "";
-      feedbackEl.style.color = isErr ? "#dc2626" : "";
+      feedbackEl.classList.toggle("cva-text-danger", Boolean(isErr));
     }
 
     function openPreview(title, kind, mediaUrl) {
+      const safeUrl = safeRelUrl(mediaUrl);
+      if (!safeUrl) return;
       const modalEl = document.getElementById("vaultPreviewModal");
       const titleEl = document.getElementById("vaultModalTitle");
       const bodyEl = document.getElementById("vaultModalBody");
@@ -66,12 +73,12 @@
       if (kind === "video") {
         bodyEl.innerHTML =
           '<video src="' +
-          escHtml(mediaUrl) +
-          '" controls autoplay style="width:100%;max-height:65vh;border-radius:10px;background:#0f172a;"></video>';
+          escHtml(safeUrl) +
+          '" controls preload="metadata" style="width:100%;max-height:65vh;border-radius:10px;background:#0f172a;"></video>';
       } else {
         bodyEl.innerHTML =
           '<img src="' +
-          escHtml(mediaUrl) +
+          escHtml(safeUrl) +
           '" alt="' +
           escHtml(title) +
           '" style="max-width:100%;max-height:65vh;border-radius:10px;">';
@@ -151,13 +158,15 @@
             const posterSrc = escHtml(it.thumb_url || it.media_url);
             return (
               '<div class="cva-thumb-card">' +
-              '<div class="cva-thumb-video-wrap" data-preview-kind="video" data-preview-url="' +
-              escHtml(it.media_url) +
+              '<div class="cva-thumb-video-wrap" role="button" tabindex="0" aria-label="Preview video ' +
+              name +
+              '" data-preview-kind="video" data-preview-url="' +
+              escHtml(safeRelUrl(it.media_url)) +
               '" data-preview-title="' +
               name +
-              '" title="Click to preview video">' +
+              '" title="Click or press Enter to preview video">' +
               '<img class="cva-thumb-media" loading="lazy" decoding="async" src="' +
-              posterSrc +
+              escHtml(safeRelUrl(it.thumb_url || it.media_url)) +
               '" alt="' +
               name +
               '">' +
@@ -208,18 +217,20 @@
                 ? it.is_hard_negative
                   ? '<span class="cva-soft-badge cva-icon-lavender" title="Hard-negative">Empty</span>'
                   : '<span class="cva-soft-badge cva-icon-mint" title="Bounding boxes">' +
-                    it.box_count +
+                    escHtml(it.box_count) +
                     " box</span>"
                 : "";
-            const thumbSrc = escHtml(it.thumb_url || it.media_url);
+            const thumbSrc = escHtml(safeRelUrl(it.thumb_url || it.media_url));
             return (
               '<div class="cva-thumb-card">' +
-              '<img class="cva-thumb-media" loading="lazy" decoding="async" src="' +
+              '<img class="cva-thumb-media" role="button" tabindex="0" aria-label="Preview image ' +
+              name +
+              '" loading="lazy" decoding="async" src="' +
               thumbSrc +
               '" alt="' +
               name +
               '" data-preview-kind="image" data-preview-url="' +
-              escHtml(it.media_url) +
+              escHtml(safeRelUrl(it.media_url)) +
               '" data-preview-title="' +
               name +
               '">' +
@@ -280,18 +291,28 @@
         .join("");
 
       grid.querySelectorAll("[data-preview-url]").forEach((el) => {
-        el.addEventListener("click", function () {
+        const triggerPreview = function () {
           openPreview(
             el.getAttribute("data-preview-title") || "",
             el.getAttribute("data-preview-kind") || "image",
             el.getAttribute("data-preview-url") || ""
           );
+        };
+        el.addEventListener("click", triggerPreview);
+        el.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            triggerPreview();
+          }
         });
       });
     }
 
+    let vaultAbortCtrl = null;
     async function loadVault(cat, page, q, tier) {
       const effTier = tier !== undefined ? tier : currentTier;
+      if (vaultAbortCtrl) vaultAbortCtrl.abort();
+      vaultAbortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const url =
         "/api/vault/assets?category=" +
         encodeURIComponent(cat) +
@@ -301,13 +322,36 @@
         encodeURIComponent(q || "") +
         "&tier=" +
         encodeURIComponent(effTier || "all");
-      const resp = await fetch(url, { headers: { Accept: "application/json" } });
-      if (!resp.ok) return;
-      state = await resp.json();
-      currentCat = state.category;
-      currentTier = state.tier || "all";
-      currentPage = state.page;
-      renderVault(state);
+      try {
+        const resp = await fetch(url, {
+          headers: { Accept: "application/json" },
+          signal: vaultAbortCtrl ? vaultAbortCtrl.signal : undefined,
+        });
+        if (!resp.ok) {
+          if (feedbackEl) {
+            feedbackEl.textContent = resp.status === 401
+              ? "Session expired (401). Sign in again to browse Data Vault."
+              : "Failed to load Data Vault assets (" + resp.status + ").";
+            feedbackEl.classList.add("cva-text-danger");
+          }
+          return;
+        }
+        if (feedbackEl) feedbackEl.classList.remove("cva-text-danger");
+        state = await resp.json();
+        currentCat = state.category;
+        currentTier = state.tier || "all";
+        currentPage = state.page;
+        document.querySelectorAll("[data-vault-cat]").forEach((b) => {
+          b.setAttribute("aria-pressed", String((b.getAttribute("data-vault-cat") || "") === currentCat));
+        });
+        renderVault(state);
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (feedbackEl) {
+          feedbackEl.textContent = "Network error loading Data Vault assets.";
+          feedbackEl.classList.add("cva-text-danger");
+        }
+      }
     }
 
     document.querySelectorAll("[data-vault-cat]").forEach((btn) => {
