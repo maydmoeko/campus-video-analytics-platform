@@ -131,9 +131,11 @@ class TestSpec015CoreLogic:
         assert by_path[clip_15]["extracted_frames_count"] >= 5
 
     def test_req_015_05_zero_box_auto_label_persists_label_file_and_missing_weights_clean_error(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """`[REQ-015-05]` 0-box COCO auto-label writes `.txt` (`has_label_file=True`) and missing custom weights fail cleanly."""
+        import sys
+
         ws = tmp_path / "ws"
         shutil.copytree(REPO_ROOT / "configs", ws / "configs")
         clip_rel = "data/raw/video_records/2026-11-21_am/empty_road.mp4"
@@ -159,10 +161,15 @@ class TestSpec015CoreLogic:
             assert item["box_count"] == 0
             assert item["is_hard_negative"] is True
 
-        # Missing custom fine-tuned weights path must raise actionable FileNotFoundError without CWD pollution
+        # Missing custom fine-tuned weights path must raise actionable FileNotFoundError
+        # both with and without optional `[ml]` (`ultralytics`) installed, without CWD pollution
         base_cfg = load_model_config(REPO_ROOT / "configs" / "model.yaml")
         missing_cfg = replace(base_cfg, weights_path="models/weights/nonexistent_custom_gateA.pt")
         det = YOLODetector(missing_cfg, repo_root=ws)
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "ultralytics", None)
+            with pytest.raises(FileNotFoundError, match="nonexistent_custom_gateA.pt"):
+                det.detect(np.zeros((160, 160, 3), dtype=np.uint8))
         with pytest.raises(FileNotFoundError, match="nonexistent_custom_gateA.pt"):
             det.detect(np.zeros((160, 160, 3), dtype=np.uint8))
 
