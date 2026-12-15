@@ -165,7 +165,10 @@ class PipelineLinesAndSourcesMixin(MonitorSourcesMixin):
         if line_name:
             primary.name = str(line_name).strip()[:64] or primary.name
         session.flush()
-        return [counting_line_row_to_spec(r) for r in lines]
+        return [
+            counting_line_row_to_spec(r, repo_root=self.ctx.repo_root)
+            for r in lines
+        ]
 
     def get_counting_line_for_source(
         self,
