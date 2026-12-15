@@ -32,7 +32,7 @@
    - `dataset/` (`preparation`, `curation`, `vault`, `annotator`, `cvat_bridge`, `weather_augment`), `training/` (`runner`), and `evaluation/` (`gate_runner`, `thesis_export`, `runner`).
    - `common/` (`config.py`, `paths.py`, `security.py`, `env_setup.py`, `hardware.py`, `process_lock.py`, `logging.py`) and `cli/` (`cva` unified CLI).
 2. **Encapsulated Persistence Boundary (`src/video_analytics/storage/`):**
-   - `models/{base,rbac,operations,datasets,experiments}.py`: Acyclic 4-domain 21-table SQLAlchemy 2.0 ORM definitions + `v_count_validations` view (`Alembic 0001..0005`).
+   - `models/{base,rbac,operations,datasets,experiments}.py`: Acyclic 4-domain 21-table SQLAlchemy 2.0 ORM definitions + `v_count_validations` view (`Alembic 0001..0006`, Admin-only RBAC per `ADR-0006`).
    - `repositories/{rbac_repo,operations_repo,dataset_repo,experiment_repo}.py`: Composed into `AnalyticsRepository`. Zero SQLAlchemy query builders (`select`, `delete`, `update`, `insert`, `func`, `text`) exist outside `storage/`.
 3. **Flask 3.x Web Tier (`src/video_analytics/dashboard/`):**
    - `app.py`, `config.py`, `extensions.py`, `errors.py`, `schemas.py`, `cli.py`, and hardened `wsgi.py` (`CVA_ENV=production` default on port `5050` + `/healthz`).

@@ -2,9 +2,9 @@ name: Campus Video Analytics CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, feat/second-seminar-core]
   pull_request:
-    branches: [master]
+    branches: [master, feat/second-seminar-core]
 
 permissions:
   contents: read

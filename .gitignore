@@ -29,6 +29,9 @@ data/datasets/**/counts/
 data/reports/lighting_inventory.csv
 data/datasets/**/freeze_manifest.json
 data/datasets/**/.snapshots/
+data/datasets.zip
+data/datasets/*.zip
+data/reports/icca2027/
 *.mp4
 *.mov
 *.avi
