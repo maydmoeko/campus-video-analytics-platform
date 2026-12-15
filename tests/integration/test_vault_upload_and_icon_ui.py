@@ -121,13 +121,6 @@ def vault_env(tmp_path: Path):
         )
         ensure_user(
             session,
-            username="viewer_test",
-            email="viewer@ucsy.local",
-            password_plaintext="SyntheticViewerPass!01",
-            role_name="Viewer",
-        )
-        ensure_user(
-            session,
             username="admin_test",
             email="admin@ucsy.local",
             password_plaintext="SyntheticAdminPass!03",
@@ -168,20 +161,18 @@ class TestVaultUploadAndIconMinimalistUI:
         """`[REQ-CVA-22]` Viewer blocked (`403`) on Vault/Upload; Admin browses categories & HTTP 206 media."""
         app, _tmp_repo, _mp4_bytes = vault_env
 
-        # 1. Viewer role: zero Vault / Upload / Stream-Capture access
+        # 1. ADR-0006 Admin-only RBAC: unauthenticated caller blocked on Vault / Upload / Stream-Capture
         v_client = app.test_client()
-        v_csrf = _login(v_client, "viewer_test", "SyntheticViewerPass!01")
-        v_home = v_client.get("/").get_data(as_text=True)
-        sidebar = _SIDEBAR_BLOCK_RE.search(v_home).group(1)
-        assert "Data Vault" not in sidebar
-
-        assert v_client.get("/vault").status_code == 403
-        assert v_client.get("/api/vault/assets").status_code == 403
+        v_csrf = _CSRF_META_RE.search(v_client.get("/login").get_data(as_text=True)).group(1)
+        v_vault = v_client.get("/vault")
+        assert v_vault.status_code == 302
+        assert "/login" in (v_vault.headers.get("Location") or "")
+        assert v_client.get("/api/vault/assets").status_code == 401
         assert (
             v_client.get(
                 "/api/vault/media?path=data/raw/video_records/2022-05-17_pm/cctv_gateA_01.mp4"
             ).status_code
-            == 403
+            == 401
         )
         assert (
             v_client.post(
@@ -190,7 +181,7 @@ class TestVaultUploadAndIconMinimalistUI:
                 headers={"X-CSRF-Token": v_csrf},
                 content_type="multipart/form-data",
             ).status_code
-            == 403
+            == 401
         )
         assert (
             v_client.post(
@@ -198,7 +189,7 @@ class TestVaultUploadAndIconMinimalistUI:
                 json={"source_uri": "webcam:0"},
                 headers={"X-CSRF-Token": v_csrf},
             ).status_code
-            == 403
+            == 401
         )
 
         # 2. Admin role: Vault HTML + paginated API + HTTP 206 Range video stream + path guard

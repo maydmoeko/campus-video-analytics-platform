@@ -56,16 +56,20 @@ class _StubMonitorDetector:
     def __init__(self) -> None:
         self._scripted = [
             [
-                Detection((300.0, 430.0, 400.0, 510.0), 0.92, 2, "car"),
-                Detection((700.0, 340.0, 760.0, 440.0), 0.89, 0, "person"),
+                Detection((300.0, 410.0, 400.0, 490.0), 0.92, 2, "car"),
+                Detection((700.0, 260.0, 760.0, 360.0), 0.89, 0, "person"),
             ],
             [
-                Detection((300.0, 405.0, 400.0, 485.0), 0.93, 2, "car"),
-                Detection((700.0, 360.0, 760.0, 460.0), 0.90, 0, "person"),
+                Detection((300.0, 380.0, 400.0, 460.0), 0.93, 2, "car"),
+                Detection((700.0, 290.0, 760.0, 390.0), 0.90, 0, "person"),
             ],
             [
-                Detection((300.0, 365.0, 400.0, 445.0), 0.95, 2, "car"),
-                Detection((700.0, 385.0, 760.0, 485.0), 0.91, 0, "person"),
+                Detection((300.0, 320.0, 400.0, 400.0), 0.95, 2, "car"),
+                Detection((700.0, 345.0, 760.0, 445.0), 0.91, 0, "person"),
+            ],
+            [
+                Detection((300.0, 295.0, 400.0, 375.0), 0.94, 2, "car"),
+                Detection((700.0, 375.0, 760.0, 475.0), 0.91, 0, "person"),
             ],
         ]
         self._idx = 0
@@ -106,20 +110,6 @@ def monitor_env(tmp_path: Path):
         )
         ensure_user(
             session,
-            username="mon_viewer",
-            email="mon_viewer@ucsy.local",
-            password_plaintext="MonViewerPass!08",
-            role_name="Viewer",
-        )
-        ensure_user(
-            session,
-            username="mon_operator",
-            email="mon_operator@ucsy.local",
-            password_plaintext="MonOperatorPass!08",
-            role_name="Operator",
-        )
-        ensure_user(
-            session,
             username="mon_admin",
             email="mon_admin@ucsy.local",
             password_plaintext="MonAdminPass!08",
@@ -134,7 +124,7 @@ def monitor_env(tmp_path: Path):
         }
     )
     runtime = app.extensions["dashboard_runtime"]
-    frames = [np.full((720, 1280, 3), 32, dtype=np.uint8) for _ in range(3)]
+    frames = [np.full((720, 1280, 3), 32, dtype=np.uint8) for _ in range(4)]
     runtime.orchestrator.run_source(
         IterableFrameSource(frames, fps=25.0),
         source_uri="data/raw/video_records/2022-05-17_pm/monitor_seed.mp4",
@@ -153,11 +143,16 @@ class TestSpec008MonitorUXAndPerf:
         """`[REQ-008-01]` Overview (`/`) and Live view (`/monitor/live`, `/live`) have distinct focused layouts while preserving RBAC."""
         app, _runtime, _factory = monitor_env
 
-        # Viewer sees distinct Overview vs Live Theater without Operator stream controls
-        v_client = app.test_client()
-        _login(v_client, "mon_viewer", "MonViewerPass!08")
+        # Unauthenticated caller blocked under ADR-0006 Admin-only RBAC
+        unauth_client = app.test_client()
+        assert unauth_client.get("/monitor/live").status_code == 302
+        assert unauth_client.get("/api/stats").status_code == 401
 
-        ov_html = v_client.get("/").get_data(as_text=True)
+        # Admin sees Live Monitor layout and stream controls cleanly
+        a_client = app.test_client()
+        _login(a_client, "mon_admin", "MonAdminPass!08")
+
+        ov_html = a_client.get("/").get_data(as_text=True)
         assert 'data-view-mode="live"' in ov_html
         assert "Live Monitor" in ov_html
         assert 'href="/events"' in ov_html or 'href="/monitor/events"' in ov_html
@@ -165,10 +160,10 @@ class TestSpec008MonitorUXAndPerf:
         assert "cva-bar-track" in ov_html
         assert "cva-page-subtitle" not in ov_html
         assert "→" not in ov_html
-        assert 'id="startStreamForm"' not in ov_html
+        assert 'id="startStreamForm"' in ov_html
 
         for live_url in ("/monitor/live", "/live"):
-            lv_html = v_client.get(live_url).get_data(as_text=True)
+            lv_html = a_client.get(live_url).get_data(as_text=True)
             assert 'data-view-mode="live"' in lv_html
             assert "Live Monitor" in lv_html
             assert 'id="toggleStreamPauseBtn"' in lv_html
@@ -176,12 +171,7 @@ class TestSpec008MonitorUXAndPerf:
             assert 'id="hudActiveTracks"' in lv_html
             assert 'id="hudFrameIndex"' in lv_html
             assert "cva-page-subtitle" not in lv_html
-            assert 'id="startStreamForm"' not in lv_html
-
-        # Operator sees stream controls on both Overview and Live Theater
-        o_client = app.test_client()
-        _login(o_client, "mon_operator", "MonOperatorPass!08")
-        assert 'id="startStreamForm"' in o_client.get("/monitor/live").get_data(as_text=True)
+            assert 'id="startStreamForm"' in lv_html
 
     def test_req_008_02_stats_include_hourly_flag_dynamic_standby_and_xss_escaping(
         self, monitor_env, monkeypatch
@@ -189,7 +179,7 @@ class TestSpec008MonitorUXAndPerf:
         """`[REQ-008-02]` `/api/stats?include_hourly=0` skips hourly DB query, standby JPEG is valid, and `dashboard.js` escapes HTML & pauses when hidden."""
         app, runtime, _factory = monitor_env
         v_client = app.test_client()
-        _login(v_client, "mon_viewer", "MonViewerPass!08")
+        _login(v_client, "mon_admin", "MonAdminPass!08")
 
         # Default /api/stats retains hourly_counts for full backward compatibility
         full_stats = v_client.get("/api/stats").get_json()
@@ -226,7 +216,7 @@ class TestSpec008MonitorUXAndPerf:
         """`[REQ-008-03]` Events page & API support parameterized filters, pagination, SQLi defense, no unused aggregates, and formula-safe filtered CSV."""
         app, _runtime, factory = monitor_env
         v_client = app.test_client()
-        _login(v_client, "mon_viewer", "MonViewerPass!08")
+        _login(v_client, "mon_admin", "MonAdminPass!08")
 
         # Filtered API queries
         car_in = v_client.get("/api/events?class_name=car&direction=IN").get_json()
@@ -289,7 +279,7 @@ class TestSpec008MonitorUXAndPerf:
         """`[REQ-008-04]` Reports view & `/api/reports/summary` support range filtering, KPIs, modal table, and skip unused `list_recent_events`."""
         app, _runtime, _factory = monitor_env
         v_client = app.test_client()
-        _login(v_client, "mon_viewer", "MonViewerPass!08")
+        _login(v_client, "mon_admin", "MonAdminPass!08")
 
         def _fail_recent(*_args, **_kwargs):
             raise AssertionError("Reports must not call unused list_recent_events()")

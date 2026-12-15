@@ -137,15 +137,34 @@ class TestEnvVideoRecordsAndSplitsIntegration:
 
         # Seed 3 frames across 3 distinct clips directly inside env-configured images/labels dirs
         p = ProjectPaths(ws)
+        import json
+
         p.dataset_images_dir.mkdir(parents=True, exist_ok=True)
         p.dataset_labels_dir.mkdir(parents=True, exist_ok=True)
-        for clip_idx in (1, 2, 3):
+        rng = np.random.default_rng(77)
+        meta_frames: dict[str, dict[str, object]] = {}
+        for clip_idx in range(1, 26):
             stem = f"gateA_20261205_c{clip_idx:02d}_f000001"
-            img = np.full((64, 64, 3), clip_idx * 60, dtype=np.uint8)
+            img = np.zeros((128, 128, 3), dtype=np.uint8)
+            for qx in range(0, 128, 32):
+                for qy in range(0, 128, 32):
+                    col = tuple(int(v) for v in rng.integers(15, 240, size=3))
+                    cv2.rectangle(img, (qx, qy), (qx + 32, qy + 32), col, -1)
             cv2.imwrite(str(p.dataset_images_dir / f"{stem}.jpg"), img)
             (p.dataset_labels_dir / f"{stem}.txt").write_text(
                 "2 0.500000 0.500000 0.250000 0.250000\n", encoding="utf-8"
             )
+            meta_frames[f"{stem}.jpg"] = {
+                "clip_id": f"clip_{clip_idx:016x}",
+                "t_sec": 0.0,
+                "label_source": "human",
+                "reviewed": True,
+                "condition": "day",
+                "lighting_bucket": "day",
+            }
+        (p.dataset_images_dir.parent / "annotations_meta.json").write_text(
+            json.dumps({"frames": meta_frames}), encoding="utf-8"
+        )
 
         db_url = f"sqlite:///{(tmp_path / 'spec013_splits.db').as_posix()}"
         engine = build_engine(db_url)
@@ -185,7 +204,7 @@ class TestEnvVideoRecordsAndSplitsIntegration:
                     headers={"X-CSRF-Token": csrf},
                 )
                 assert fin_resp.status_code == 200
-                assert fin_resp.get_json()["total_images"] == 3
+                assert fin_resp.get_json()["total_images"] == 25
 
                 assert p.train_split_path.is_file()
                 assert p.val_split_path.is_file()
@@ -200,7 +219,7 @@ class TestEnvVideoRecordsAndSplitsIntegration:
                 ctx = app.extensions["service_container"].datasets.load_dataset_studio_context()
                 assert ctx["dataset_path"] == "storage_data/datasets/campus_custom"
                 assert ctx["has_cached_report"] is True
-                assert ctx["profile"]["total_images"] == 3
+                assert ctx["profile"]["total_images"] == 25
             finally:
                 app.extensions["service_container"].shutdown()
         finally:

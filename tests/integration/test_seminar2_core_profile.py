@@ -207,16 +207,11 @@ class TestSecondSeminarCoreProfile:
         ):
             assert pruned_label not in sidebar_html
 
-        # Viewer RBAC sees strictly the 3 Monitor links
-        viewer_client = app.test_client()
-        _login_user(viewer_client, "synthetic_viewer", "SyntheticViewer!2026")
-        v_sidebar = _SIDEBAR_BLOCK_RE.search(
-            viewer_client.get("/").get_data(as_text=True)
-        ).group(1)
-        v_links = [
-            html.unescape(lbl.strip()) for lbl in _NAV_LINK_TEXT_RE.findall(v_sidebar)
-        ]
-        assert v_links == ["Live Monitor", "Crossing Events", "Traffic Reports"]
+        # ADR-0006 Admin-only RBAC: unauthenticated visitor is redirected to /login
+        unauth_client = app.test_client()
+        unauth_resp = unauth_client.get("/")
+        assert unauth_resp.status_code == 302
+        assert "/login" in (unauth_resp.headers.get("Location") or "")
 
     def test_req_012_03_and_06_zero_docker_cvat_or_cli_in_seminar2_pages_and_eval_exports(
         self, seminar2_app
@@ -276,13 +271,32 @@ class TestSecondSeminarCoreProfile:
         csrf = _login_user(client, "synthetic_admin", "SyntheticAdmin!2026")
         headers = {"X-CSRF-Token": csrf}
 
-        # 1. Sample frames in browser
+        # 1. Sample 25 distinct clips in browser (satisfies SPEC-016 64/20/16 segment split)
+        batch_clips: list[str] = []
+        rng = np.random.default_rng(4242)
+        for idx in range(25):
+            rel_c = f"data/raw/video_records/2026-11-20_am/gate_m_{idx + 1:02d}.mp4"
+            dst_c = ws / rel_c
+            dst_c.parent.mkdir(parents=True, exist_ok=True)
+            wr = cv2.VideoWriter(str(dst_c), cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (224, 160))
+            assert wr.isOpened()
+            try:
+                frm = np.zeros((160, 224, 3), dtype=np.uint8)
+                for qx in range(0, 224, 32):
+                    for qy in range(0, 160, 32):
+                        col = tuple(int(v) for v in rng.integers(15, 240, size=3))
+                        cv2.rectangle(frm, (qx, qy), (qx + 32, qy + 32), col, -1)
+                wr.write(frm)
+            finally:
+                wr.release()
+            batch_clips.append(rel_c)
+
         ext_resp = client.post(
             "/api/annotate/extract",
             json={
-                "video_path": clip_rel,
+                "video_paths": batch_clips,
                 "native_fps": 20.0,
-                "sample_fps": 10.0,
+                "sample_fps": 20.0,
                 "camera_prefix": "gateA",
                 "condition": "day",
             },
@@ -290,7 +304,7 @@ class TestSecondSeminarCoreProfile:
         )
         assert ext_resp.status_code == 200
         extracted = ext_resp.get_json()["extracted_images"]
-        assert len(extracted) >= 3
+        assert len(extracted) == 25
 
         # 2. Run Auto-Label with persist=True (zero Docker CVAT!)
         auto_resp = client.post(
@@ -318,7 +332,21 @@ class TestSecondSeminarCoreProfile:
         frames_list = frames_resp.get_json()["frames"]
         assert all(f["box_count"] == 2 for f in frames_list)
 
-        # 3. Build Splits -> Create Dataset Draft -> Freeze Snapshot -> Dry-Run Train (100% browser APIs!)
+        # 3. Individually human-review val/test (SPEC-016) -> Build Splits -> Create Dataset Draft -> Freeze Snapshot
+        for img_name in extracted:
+            save_resp = client.post(
+                "/api/annotate/save",
+                json={
+                    "image_name": img_name,
+                    "boxes": [
+                        {"class_id": 2, "xc": 0.30, "yc": 0.50, "w": 0.30, "h": 0.40},
+                        {"class_id": 0, "xc": 0.66, "yc": 0.55, "w": 0.12, "h": 0.40},
+                    ],
+                },
+                headers=headers,
+            )
+            assert save_resp.status_code == 200
+
         fin_resp = client.post("/api/annotate/finalize", json={}, headers=headers)
         assert fin_resp.status_code == 200
         assert fin_resp.get_json()["total_boxes"] == len(extracted) * 2
@@ -361,9 +389,9 @@ class TestSecondSeminarCoreProfile:
         stem0 = Path(extracted[0]).stem
         stem1 = Path(extracted[1]).stem
 
-        # Viewer is strictly blocked (403)
+        # Unauthenticated caller is strictly blocked (401 under ADR-0006 Admin-only RBAC)
         v_client = app.test_client()
-        v_csrf = _login_user(v_client, "synthetic_viewer", "SyntheticViewer!2026")
+        v_csrf = extract_csrf_token(v_client.get("/login").get_data(as_text=True))
         v_zip = io.BytesIO()
         with zipfile.ZipFile(v_zip, "w") as zf:
             zf.writestr(f"{stem0}.txt", "2 0.5 0.5 0.2 0.2\n")
@@ -375,7 +403,7 @@ class TestSecondSeminarCoreProfile:
                 headers={"X-CSRF-Token": v_csrf},
                 content_type="multipart/form-data",
             ).status_code
-            == 403
+            == 401
         )
 
         # Malicious Zip-Slip archive is rejected with 400

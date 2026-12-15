@@ -105,20 +105,6 @@ def rbac6_env(tmp_path: Path):
         )
         ensure_user(
             session,
-            username="viewer6",
-            email="viewer6@ucsy.local",
-            password_plaintext="SyntheticViewerPass!06",
-            role_name="Viewer",
-        )
-        ensure_user(
-            session,
-            username="operator6",
-            email="operator6@ucsy.local",
-            password_plaintext="SyntheticOperatorPass!06",
-            role_name="Operator",
-        )
-        ensure_user(
-            session,
             username="admin6",
             email="admin6@ucsy.local",
             password_plaintext="SyntheticAdminPass!06",
@@ -171,91 +157,16 @@ class TestSixGroupSidebarAndRBAC:
     def test_req_mlc_06_viewer_operator_admin_six_group_isolation(self, rbac6_env) -> None:
         app, _tmp_repo, _factory, _clip_rel = rbac6_env
 
-        # 1. VIEWER: strictly Monitor ONLY (`Overview`, `Live view`, `Events`, `Reports`)
-        v_client = app.test_client()
-        v_csrf = _login(v_client, "viewer6", "SyntheticViewerPass!06")
-        v_headers = {"X-CSRF-Token": v_csrf}
+        # 1. ADR-0006 Admin-only RBAC: unauthenticated caller redirected (302) on HTML and blocked (401) on APIs
+        unauth = app.test_client()
+        u_csrf = _extract_csrf(unauth.get("/login").get_data(as_text=True))
+        u_headers = {"X-CSRF-Token": u_csrf}
 
-        for monitor_url in ("/", "/monitor/live", "/monitor/events", "/reports"):
-            assert v_client.get(monitor_url).status_code == 200, f"Viewer blocked on {monitor_url}"
-
-        v_sidebar = _SIDEBAR_BLOCK_RE.search(v_client.get("/").get_data(as_text=True)).group(1)
-        for label in ("Overview", "Live view", "Events", "Reports"):
-            assert label in v_sidebar
-        for forbidden_label in ("Videos and frames", "Datasets", "Training", "Pipeline", "Experiments", "Users and roles", "Settings"):
-            assert forbidden_label not in v_sidebar
-
-        for blocked_get in (
-            "/data/sessions",
-            "/vault",
-            "/dataset",
-            "/annotate",
-            "/training",
-            "/models/evaluation",
-            "/models/registry",
-            "/pipeline/runs",
-            "/pipeline/lines",
-            "/pipeline/sources",
-            "/experiments",
-            "/admin/users",
-            "/admin/health",
-            "/settings",
-            "/api/dataset/profile",
-            "/api/datasets",
-            "/api/annotation-tasks",
-            "/api/training/jobs",
-            "/api/models/versions",
-            "/api/experiments",
-            "/api/experiments/export.csv",
-            "/api/experiments/export.tex",
-            "/api/pipeline/runs",
-            "/api/admin/health",
-        ):
-            assert v_client.get(blocked_get).status_code == 403, f"Expected 403 for Viewer on {blocked_get}"
-
-        assert (
-            v_client.post("/api/pipeline/start", json={"video_source": "webcam:0"}, headers=v_headers).status_code
-            == 403
-        )
-        assert (
-            v_client.post("/api/settings", json={"conf_threshold": 0.3}, headers=v_headers).status_code
-            == 403
-        )
-
-        # 2. OPERATOR: Monitor + Pipeline + read-only Experiments ONLY (403 on Data/Models/Admin)
-        o_client = app.test_client()
-        o_csrf = _login(o_client, "operator6", "SyntheticOperatorPass!06")
-        o_headers = {"X-CSRF-Token": o_csrf}
-
-        for allowed_get in (
+        for html_url in (
             "/",
             "/monitor/live",
             "/monitor/events",
             "/reports",
-            "/pipeline/runs",
-            "/pipeline/lines",
-            "/pipeline/sources",
-            "/experiments",
-            "/api/experiments",
-            "/api/experiments/export.csv",
-            "/api/experiments/export.tex",
-            "/api/pipeline/runs",
-        ):
-            assert o_client.get(allowed_get).status_code == 200, f"Operator blocked on {allowed_get}"
-
-        csv_resp = o_client.get("/api/experiments/export.csv")
-        assert "experiment_code" in csv_resp.get_data(as_text=True)
-        tex_resp = o_client.get("/api/experiments/export.tex")
-        assert r"\toprule" in tex_resp.get_data(as_text=True)
-
-        o_sidebar = _SIDEBAR_BLOCK_RE.search(o_client.get("/").get_data(as_text=True)).group(1)
-        assert "Pipeline" in o_sidebar
-        assert "Experiments" in o_sidebar
-        assert "Data Vault" not in o_sidebar
-        assert "Training" not in o_sidebar
-        assert "Users and roles" not in o_sidebar
-
-        for op_forbidden in (
             "/data/sessions",
             "/vault",
             "/dataset",
@@ -263,33 +174,52 @@ class TestSixGroupSidebarAndRBAC:
             "/training",
             "/models/evaluation",
             "/models/registry",
+            "/pipeline/runs",
+            "/pipeline/lines",
+            "/pipeline/sources",
+            "/experiments",
             "/admin/users",
             "/admin/health",
             "/settings",
+        ):
+            r = unauth.get(html_url)
+            assert r.status_code == 302, f"Expected 302 redirect for unauthenticated GET {html_url}"
+            assert "/login" in (r.headers.get("Location") or "")
+
+        for api_get in (
             "/api/dataset/profile",
             "/api/datasets",
             "/api/annotation-tasks",
             "/api/training/jobs",
             "/api/models/versions",
+            "/api/experiments",
+            "/api/experiments/export.csv",
+            "/api/experiments/export.tex",
+            "/api/pipeline/runs",
             "/api/admin/health",
         ):
-            assert o_client.get(op_forbidden).status_code == 403, f"Expected 403 for Operator on {op_forbidden}"
+            assert unauth.get(api_get).status_code == 401, f"Expected 401 for unauthenticated GET {api_get}"
 
-        for op_forbidden_post in (
+        for api_post in (
+            ("/api/pipeline/start", {"video_source": "webcam:0"}),
             ("/api/train", {"scale": "yolov8s", "dry_run": True}),
             ("/api/settings", {"conf_threshold": 0.35}),
             ("/api/datasets", {"name": "campus6", "version": "v2"}),
             ("/api/evaluate/run", {}),
         ):
-            resp = o_client.post(op_forbidden_post[0], json=op_forbidden_post[1], headers=o_headers)
-            assert resp.status_code == 403, f"Expected 403 for Operator POST {op_forbidden_post[0]}"
+            assert unauth.post(api_post[0], json=api_post[1], headers=u_headers).status_code == 401
 
-        # 3. ADMIN: All 6 sidebar groups + pages accessible
+        # 2. ADMIN: All 6 sidebar groups, all pages, and CSV/LaTeX exports accessible
         a_client = app.test_client()
         _login(a_client, "admin6", "SyntheticAdminPass!06")
         a_sidebar = _SIDEBAR_BLOCK_RE.search(a_client.get("/").get_data(as_text=True)).group(1)
         for group_label in ("Monitor", "Data", "Models", "Pipeline", "Experiments", "Admin"):
             assert group_label in a_sidebar
+
+        csv_resp = a_client.get("/api/experiments/export.csv")
+        assert csv_resp.status_code == 200 and "experiment_code" in csv_resp.get_data(as_text=True)
+        tex_resp = a_client.get("/api/experiments/export.tex")
+        assert tex_resp.status_code == 200 and r"\toprule" in tex_resp.get_data(as_text=True)
 
         for admin_page in (
             "/data/sessions",
@@ -435,10 +365,45 @@ class TestSixGroupSidebarAndRBAC:
         )
         assert split_resp.status_code == 200, f"split failed: {split_resp.get_json()}"
 
-        (tmp_repo / "data" / "datasets" / "campus6" / "data.yaml").write_text(
-            "path: .\ntrain: images\nval: images\nnames: ['person','bicycle','car','motorcycle','bus','truck']\n",
+        # Write real leakage-free train/val/test split files (distinct sessions) + human review metadata for SPEC-016 manifest verification
+        import cv2 as _cv2
+        import numpy as _np
+
+        ds_root = tmp_repo / "data" / "datasets" / "campus6"
+        (ds_root / "splits").mkdir(parents=True, exist_ok=True)
+        val_img_name = "gateA_20261116_clip02val_day_f000001.jpg"
+        val_arr = _np.zeros((128, 128, 3), dtype=_np.uint8)
+        yy, xx = _np.mgrid[0:128, 0:128]
+        cb = (((xx // 16) + (yy // 16)) % 2 * 220).astype(_np.uint8)
+        val_arr[:, :, 0] = cb
+        val_arr[:, :, 1] = 220 - cb
+        val_arr[:, :, 2] = cb
+        _cv2.imwrite(str(ds_root / "images" / val_img_name), val_arr)
+        (ds_root / "labels" / f"{Path(val_img_name).stem}.txt").write_text(
+            "2 0.325 0.500 0.250 0.300\n", encoding="utf-8"
+        )
+        (ds_root / "splits" / "train.txt").write_text(
+            f"data/datasets/campus6/images/{images[0]}\ndata/datasets/campus6/images/{images[1]}\n",
             encoding="utf-8",
         )
+        (ds_root / "splits" / "val.txt").write_text(
+            f"data/datasets/campus6/images/{val_img_name}\n", encoding="utf-8"
+        )
+        (ds_root / "splits" / "test.txt").write_text("", encoding="utf-8")
+        (ds_root / "data.yaml").write_text(
+            "path: data/datasets/campus6\ntrain: splits/train.txt\nval: splits/val.txt\n"
+            "test: splits/test.txt\nnames: ['person','bicycle','car','motorcycle','bus','truck']\n",
+            encoding="utf-8",
+        )
+        import json as _json
+
+        m_path = ds_root / "annotations_meta.json"
+        m_obj = _json.loads(m_path.read_text(encoding="utf-8")) if m_path.is_file() else {"frames": {}}
+        for img_nm in (*images[:2], val_img_name):
+            entry = m_obj.setdefault("frames", {}).setdefault(img_nm, {})
+            entry["label_source"] = "human"
+            entry["reviewed"] = True
+        m_path.write_text(_json.dumps(m_obj), encoding="utf-8")
         freeze_resp = a_client.post(f"/api/datasets/{dataset_id}/freeze", json={}, headers=headers)
         assert freeze_resp.status_code == 200, f"freeze failed: {freeze_resp.get_json()}"
         assert freeze_resp.get_json()["status"] == "frozen"
@@ -472,34 +437,25 @@ class TestSixGroupSidebarAndRBAC:
         """Verify SPEC-005 Sec. 6 URL/method aliases, Chart.js curves CDN, Admin User/Health UI, & JS gate contract."""
         app, _tmp_repo, _factory, _clip_rel = rbac6_env
 
-        v_client = app.test_client()
-        v_csrf = _login(v_client, "viewer6", "SyntheticViewerPass!06")
-        v_headers = {"X-CSRF-Token": v_csrf}
-        for url in ("/live", "/events"):
-            assert v_client.get(url).status_code == 200
-        for url in ("/data/videos", "/data/datasets", "/data/annotation", "/models/training", "/admin/settings"):
-            assert v_client.get(url).status_code == 403
-        assert v_client.put("/api/pipeline/lines", json={"in_direction": "negative"}, headers=v_headers).status_code == 403
-
-        o_client = app.test_client()
-        o_csrf = _login(o_client, "operator6", "SyntheticOperatorPass!06")
-        o_headers = {"X-CSRF-Token": o_csrf}
-        assert o_client.get("/live").status_code == 200
-        assert o_client.get("/events").status_code == 200
-        assert o_client.put("/api/pipeline/lines", json={"in_direction": "positive"}, headers=o_headers).status_code == 200
-        assert o_client.get("/api/experiments/summary").status_code == 200
-        tex_resp = o_client.get("/api/experiments/export?format=tex")
-        assert tex_resp.status_code == 200
-        assert r"\toprule" in tex_resp.get_data(as_text=True)
-        for url in ("/data/videos", "/data/datasets", "/data/annotation", "/models/training", "/admin/settings"):
-            assert o_client.get(url).status_code == 403
-        assert o_client.post("/api/training/jobs", json={"scale": "yolov8s"}, headers=o_headers).status_code == 403
-        assert o_client.post("/api/evaluations/run", json={}, headers=o_headers).status_code == 403
+        unauth = app.test_client()
+        u_csrf = _extract_csrf(unauth.get("/login").get_data(as_text=True))
+        u_headers = {"X-CSRF-Token": u_csrf}
+        for url in ("/live", "/events", "/data/videos", "/data/datasets", "/data/annotation", "/models/training", "/admin/settings"):
+            assert unauth.get(url).status_code == 302
+        assert unauth.put("/api/pipeline/lines", json={"in_direction": "negative"}, headers=u_headers).status_code == 401
+        assert unauth.post("/api/training/jobs", json={"scale": "yolov8s"}, headers=u_headers).status_code == 401
+        assert unauth.post("/api/evaluations/run", json={}, headers=u_headers).status_code == 401
 
         a_client = app.test_client()
-        _login(a_client, "admin6", "SyntheticAdminPass!06")
-        for url in ("/data/videos", "/data/datasets", "/data/annotation", "/models/training", "/admin/settings"):
+        a_csrf = _login(a_client, "admin6", "SyntheticAdminPass!06")
+        a_headers = {"X-CSRF-Token": a_csrf}
+        for url in ("/live", "/events", "/data/videos", "/data/datasets", "/data/annotation", "/models/training", "/admin/settings"):
             assert a_client.get(url).status_code == 200
+        assert a_client.put("/api/pipeline/lines", json={"in_direction": "positive"}, headers=a_headers).status_code == 200
+        assert a_client.get("/api/experiments/summary").status_code == 200
+        tex_resp = a_client.get("/api/experiments/export?format=tex")
+        assert tex_resp.status_code == 200
+        assert r"\toprule" in tex_resp.get_data(as_text=True)
 
         train_html = a_client.get("/models/training").get_data(as_text=True)
         assert "chart.umd.min.js" in train_html

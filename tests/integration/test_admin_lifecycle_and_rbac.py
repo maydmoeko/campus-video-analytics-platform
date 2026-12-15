@@ -92,7 +92,7 @@ def _login(client, username: str, password: str) -> str:
 
 def _moving_boxes_for_step(step: int) -> list[dict[str, float | int]]:
     yc_car = 0.72 - 0.03 * step
-    yc_per = 0.44 + 0.03 * step
+    yc_per = 0.38 + 0.035 * step
     return [
         {"class_id": 2, "xc": 0.35, "yc": yc_car, "w": 0.20, "h": 0.20},
         {"class_id": 0, "xc": 0.67, "yc": yc_per, "w": 0.10, "h": 0.22},
@@ -181,13 +181,6 @@ def lifecycle_env(tmp_path: Path):
         )
         ensure_user(
             session,
-            username="viewer_test",
-            email="viewer@ucsy.local",
-            password_plaintext="SyntheticViewerPass!01",
-            role_name="Viewer",
-        )
-        ensure_user(
-            session,
             username="admin_test",
             email="admin@ucsy.local",
             password_plaintext="SyntheticAdminPass!03",
@@ -223,27 +216,12 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         """`[REQ-CVA-16]` Viewer sees only live monitoring UI & gets 403 on all Admin lifecycle routes."""
         app, _tmp_repo, _factory, _seeded, clip_rel = lifecycle_env
 
-        # 1. Viewer role: Monitoring-only sidebar + zero stream/admin mutation access
-        viewer_client = app.test_client()
-        viewer_csrf = _login(
-            viewer_client, "viewer_test", "SyntheticViewerPass!01"
-        )
-
-        home_resp = viewer_client.get("/")
-        assert home_resp.status_code == 200
-        home_html = home_resp.get_data(as_text=True)
-        sidebar_match = _SIDEBAR_BLOCK_RE.search(home_html)
-        assert sidebar_match is not None
-        sidebar_html = sidebar_match.group(1)
-        assert "Live view" in sidebar_html
-        assert "Events" in sidebar_html
-        assert "Reports" in sidebar_html
-        assert "Annotation Studio" not in sidebar_html
-        assert 'id="startStreamForm"' not in home_html
-
-        assert viewer_client.get("/annotate").status_code == 403
-        assert viewer_client.get("/api/annotate/frames").status_code == 403
-        assert viewer_client.get("/api/models/routing").status_code == 403
+        # 1. ADR-0006 Admin-only RBAC: unauthenticated caller redirected/blocked on all lifecycle routes
+        unauth_client = app.test_client()
+        unauth_csrf = _CSRF_META_RE.search(unauth_client.get("/login").get_data(as_text=True)).group(1)
+        assert unauth_client.get("/annotate").status_code == 302
+        assert unauth_client.get("/api/annotate/frames").status_code == 401
+        assert unauth_client.get("/api/models/routing").status_code == 401
 
         admin_post_endpoints = (
             ("/api/annotate/extract", {"video_path": clip_rel, "native_fps": 20, "sample_fps": 5}),
@@ -254,12 +232,12 @@ class TestAdminLifecycleAndTwoRoleIsolation:
             ("/api/evaluate/run", {}),
         )
         for endpoint, body in admin_post_endpoints:
-            resp = viewer_client.post(
+            resp = unauth_client.post(
                 endpoint,
                 json=body,
-                headers={"X-CSRF-Token": viewer_csrf},
+                headers={"X-CSRF-Token": unauth_csrf},
             )
-            assert resp.status_code == 403, f"Expected 403 for Viewer on {endpoint}"
+            assert resp.status_code == 401, f"Expected 401 for unauthenticated POST on {endpoint}"
 
         # 2. Admin role: Full Annotation Studio & Content-Scroll Minimalist Shell
         admin_client = app.test_client()
@@ -384,13 +362,38 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         assert len(lbl_pos.strip().splitlines()) == 2
         assert lbl_neg == ""
 
-        # Step 4: Finalize leakage-free splits & 6-point health profile (excludes unlabeled 3rd frame per [REQ-015-06])
+        # Step 4: Seed 23 additional distinct-clip human-reviewed frames (25 total -> exact 64/20/16 segment split) then Finalize (still excluding unlabeled 3rd frame)
+        import json
+
+        meta_path = ds_dir / "annotations_meta.json"
+        meta_obj = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {"frames": {}}
+        meta_frames = meta_obj.setdefault("frames", {})
+        rng_extra = np.random.default_rng(1701)
+        for extra_idx in range(1, 24):
+            e_stem = f"gateA_20261112_extra{extra_idx:02d}_day_f000001"
+            e_img = np.zeros((128, 128, 3), dtype=np.uint8)
+            for qx in range(0, 128, 32):
+                for qy in range(0, 128, 32):
+                    col = tuple(int(v) for v in rng_extra.integers(15, 240, size=3))
+                    cv2.rectangle(e_img, (qx, qy), (qx + 32, qy + 32), col, -1)
+            cv2.imwrite(str(ds_dir / "images" / f"{e_stem}.jpg"), e_img)
+            (ds_dir / "labels" / f"{e_stem}.txt").write_text("2 0.35 0.52 0.20 0.24\n", encoding="utf-8")
+            meta_frames[f"{e_stem}.jpg"] = {
+                "clip_id": f"clip_{extra_idx:016x}",
+                "t_sec": 0.0,
+                "label_source": "human",
+                "reviewed": True,
+                "condition": "day",
+                "lighting_bucket": "day",
+            }
+        meta_path.write_text(json.dumps(meta_obj), encoding="utf-8")
+
         fin_resp = admin_client.post(
             "/api/annotate/finalize", json={}, headers=headers
         )
         assert fin_resp.status_code == 200
         fin_json = fin_resp.get_json()
-        assert fin_json["total_images"] == 2
+        assert fin_json["total_images"] == 25
         assert fin_json["excluded_unlabeled_count"] == 1
         assert fin_json["session_split_overlaps"] == 0
         assert (ds_dir / "data.yaml").is_file()
@@ -480,7 +483,41 @@ class TestAdminLifecycleAndTwoRoleIsolation:
             ).status_code
             == 200
         )
-        admin_client.post("/api/annotate/finalize", json={}, headers=headers)
+        # Seed 22 distinct-clip reviewed frames matching _MovingLifecycleDetector so 64/20/16 segment split & Gate T2 pass cleanly
+        import json
+
+        ds20_dir = tmp_repo / "data" / "datasets" / "campus6"
+        meta20_path = ds20_dir / "annotations_meta.json"
+        meta20 = json.loads(meta20_path.read_text(encoding="utf-8")) if meta20_path.is_file() else {"frames": {}}
+        mf20 = meta20.setdefault("frames", {})
+        rng20 = np.random.default_rng(2020)
+        for ex_i in range(1, 23):
+            step_val = ex_i % 12
+            e_stem = f"gateA_20261112_c{ex_i:02d}_day_f000001"
+            e_img = np.zeros((360, 640, 3), dtype=np.uint8)
+            for qx in range(0, 640, 80):
+                for qy in range(0, 360, 60):
+                    col = tuple(int(v) for v in rng20.integers(15, 240, size=3))
+                    cv2.rectangle(e_img, (qx, qy), (qx + 80, qy + 60), col, -1)
+            # Encode step marker in top-left 4:20, 4:20 so _MovingLifecycleDetector outputs exact matching boxes
+            e_img[4:20, 4:20] = int(20 + step_val * 18)
+            cv2.imwrite(str(ds20_dir / "images" / f"{e_stem}.jpg"), e_img)
+            box_lines = [
+                f"{b['class_id']} {b['xc']:.6f} {b['yc']:.6f} {b['w']:.6f} {b['h']:.6f}"
+                for b in _moving_boxes_for_step(step_val)
+            ]
+            (ds20_dir / "labels" / f"{e_stem}.txt").write_text("\n".join(box_lines) + "\n", encoding="utf-8")
+            mf20[f"{e_stem}.jpg"] = {
+                "clip_id": f"clip_{100 + ex_i:016x}",
+                "t_sec": 0.0,
+                "label_source": "human",
+                "reviewed": True,
+                "condition": "day",
+                "lighting_bucket": "day",
+            }
+        meta20_path.write_text(json.dumps(meta20), encoding="utf-8")
+        fin20 = admin_client.post("/api/annotate/finalize", json={}, headers=headers)
+        assert fin20.status_code == 200, f"Finalize failed: {fin20.get_json()}"
 
         # 1. Attempting to promote uncertified candidate without Gate T4 must be blocked (`400`)
         blocked_resp = admin_client.post(
@@ -528,7 +565,10 @@ class TestAdminLifecycleAndTwoRoleIsolation:
         )
         assert eval_resp.status_code == 200
         eval_json = eval_resp.get_json()
-        assert eval_json["overall_passed"] is True
+        assert eval_json["overall_passed"] is True, (
+            f"Gates failed: t1={eval_json['gate_t1']} t2={eval_json['gate_t2']['passed']} "
+            f"t3={eval_json['gate_t3']} t4={eval_json['gate_t4']}"
+        )
 
         # 3. Promote certified `candidate_id` to `active_live_detector` and persist 4-slot routing
         promote_resp = admin_client.post(

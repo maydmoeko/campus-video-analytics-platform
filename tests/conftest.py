@@ -182,7 +182,7 @@ def isolated_workspace(tmp_path: Path, repo_root: Path) -> Path:
 
 @pytest.fixture()
 def seeded_db(sqlite_db_url: str, repo_root: Path) -> str:
-    """Initialize SQLite schema + views, seed defaults, and create synthetic RBAC accounts."""
+    """Initialize SQLite schema + views, seed defaults, and create synthetic Admin account (ADR-0006)."""
     engine = build_engine(sqlite_db_url)
     ensure_sqlite_schema_and_views(engine)
     factory = build_session_factory(engine)
@@ -195,20 +195,6 @@ def seeded_db(sqlite_db_url: str, repo_root: Path) -> str:
                 email="synthetic_admin@ucsy.local",
                 password_plaintext="SyntheticAdmin!2026",
                 role_name="Admin",
-            )
-            ensure_user(
-                session,
-                username="synthetic_operator",
-                email="synthetic_operator@ucsy.local",
-                password_plaintext="SyntheticOperator!2026",
-                role_name="Operator",
-            )
-            ensure_user(
-                session,
-                username="synthetic_viewer",
-                email="synthetic_viewer@ucsy.local",
-                password_plaintext="SyntheticViewer!2026",
-                role_name="Viewer",
             )
     finally:
         engine.dispose()

@@ -146,20 +146,6 @@ def models_env(tmp_path: Path):
         )
         ensure_user(
             session,
-            username="mod_viewer",
-            email="mod_viewer@ucsy.local",
-            password_plaintext="ModViewerPass!09",
-            role_name="Viewer",
-        )
-        ensure_user(
-            session,
-            username="mod_operator",
-            email="mod_operator@ucsy.local",
-            password_plaintext="ModOperatorPass!09",
-            role_name="Operator",
-        )
-        ensure_user(
-            session,
             username="mod_admin",
             email="mod_admin@ucsy.local",
             password_plaintext="ModAdminPass!09",
@@ -271,10 +257,9 @@ class TestSpec009ModelsUXAndPerf:
             encoding="utf-8",
         )
 
-        # Non-Admin denied
-        op_client = app.test_client()
-        _login(op_client, "mod_operator", "ModOperatorPass!09")
-        assert op_client.get(f"/api/training/jobs/{good_id}/log").status_code == 403
+        # Unauthenticated denied (401 under ADR-0006 Admin-only RBAC)
+        unauth_client = app.test_client()
+        assert unauth_client.get(f"/api/training/jobs/{good_id}/log").status_code == 401
 
         # Admin gets exact bounded tail
         admin = app.test_client()
@@ -334,15 +319,15 @@ class TestSpec009ModelsUXAndPerf:
             runtime._training_state["status"] = "running"
             runtime._training_state["job_id"] = run_id
 
-        # Operator forbidden
-        op_client = app.test_client()
-        op_csrf = _login(op_client, "mod_operator", "ModOperatorPass!09")
+        # Unauthenticated denied (401 under ADR-0006 Admin-only RBAC)
+        unauth_client = app.test_client()
+        u_csrf = _CSRF_RE.search(unauth_client.get("/login").get_data(as_text=True)).group(1)
         assert (
-            op_client.post(
+            unauth_client.post(
                 f"/api/training/jobs/{run_id}/cancel",
-                headers={"X-CSRF-Token": op_csrf},
+                headers={"X-CSRF-Token": u_csrf},
             ).status_code
-            == 403
+            == 401
         )
 
         # Admin cancels running job cleanly
@@ -397,14 +382,51 @@ class TestSpec009ModelsUXAndPerf:
         )
         assert bad_resp.status_code == 400
 
-        # Seed a frozen dataset snapshot then trigger dry-run with all_weather + fp32
+        # Seed a real frozen v2 dataset manifest then trigger dry-run with all_weather + fp32
+        import cv2
+        import json
+        import numpy as np
+        from video_analytics.dataset.curation import freeze_dataset_version
+
+        ds_dir = _ws / "data" / "datasets" / "campus6"
+        for sub in ("images", "labels", "splits"):
+            (ds_dir / sub).mkdir(parents=True, exist_ok=True)
+        (ds_dir / "data.yaml").write_text(
+            "path: data/datasets/campus6\ntrain: splits/train.txt\nval: splits/val.txt\n"
+            "test: splits/test.txt\nnames: {0: person, 1: bicycle, 2: car, 3: motorcycle, 4: bus, 5: truck}\n",
+            encoding="utf-8",
+        )
+        img_tr = np.zeros((64, 64, 3), dtype=np.uint8)
+        img_tr[:, :, 0] = np.tile(np.linspace(0, 255, 64, dtype=np.uint8), (64, 1))
+        img_va = np.zeros((64, 64, 3), dtype=np.uint8)
+        img_va[:, :, 1] = np.tile(np.linspace(255, 0, 64, dtype=np.uint8)[:, None], (1, 64))
+        yy, xx = np.mgrid[0:64, 0:64]
+        cb = (((xx // 8) + (yy // 8)) % 2 * 220).astype(np.uint8)
+        img_te = np.stack([cb, 220 - cb, cb], axis=-1)
+        m_frames = {}
+        for sp_n, stem, arr in (
+            ("train", "gateA_s1_day_f000001", img_tr),
+            ("val", "gateA_s2_day_f000002", img_va),
+            ("test", "gateA_s3_day_f000003", img_te),
+        ):
+            cv2.imwrite(str(ds_dir / "images" / f"{stem}.jpg"), arr)
+            (ds_dir / "labels" / f"{stem}.txt").write_text("2 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+            (ds_dir / "splits" / f"{sp_n}.txt").write_text(
+                f"data/datasets/campus6/images/{stem}.jpg\n", encoding="utf-8"
+            )
+            m_frames[f"{stem}.jpg"] = {"label_source": "human", "reviewed": True}
+        (ds_dir / "annotations_meta.json").write_text(
+            json.dumps({"frames": m_frames}), encoding="utf-8"
+        )
+        frozen_meta = freeze_dataset_version(ds_dir, repo_root=_ws, max_hamming=4)
+
         with session_scope(factory) as session:
             ds = Dataset(
                 name="campus6",
                 version="v_prec",
                 status="frozen",
                 data_yaml_path="data/datasets/campus6/data.yaml",
-                manifest_sha256="f" * 64,
+                manifest_sha256=frozen_meta["manifest_sha256"],
             )
             session.add(ds)
             session.flush()

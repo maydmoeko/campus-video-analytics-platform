@@ -201,7 +201,12 @@ def api_annotate_extract() -> tuple[Response, int]:
     eff_native = float(native_fps) if native_fps is not None else None
     cam_prefix = str(payload.get("camera_prefix") or "gateA")
     cond = str(payload.get("condition") or "day")
-    lighting_bucket = str(payload.get("lighting_bucket") or cond)
+    raw_lighting = payload.get("lighting_bucket")
+    lighting_bucket = (
+        str(raw_lighting).strip()
+        if raw_lighting is not None and str(raw_lighting).strip()
+        else None
+    )
     time_of_day_subtag = str(payload.get("time_of_day_subtag") or "")
     raw_video_paths = payload.get("video_paths")
     try:
