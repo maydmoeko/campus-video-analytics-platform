@@ -97,40 +97,41 @@ class TestPipelineOrchestrator:
                 counting_lines_config_path=REPO_ROOT / "configs" / "counting_lines.yaml",
             )
 
-        # Seeded main_gate_line on 1280x720 is A=(150,420) -> B=(1130,420) with in_direction='negative':
-        #   - Moving upward from y > 420 to y < 420 => 'IN'
-        #   - Moving downward from y < 420 to y > 420 => 'OUT'
-        # Also include a stationary truck far from the line (y=200) to confirm non-crossing tracks
+        # Seeded main_gate_line on 1280x720 is A=(150,420) -> B=(1130,420) with in_direction='negative',
+        # anchor_mode='bottom_center', hysteresis_px=12.0, confirm_frames=2:
+        #   - Moving upward with bottom_center y2 > 432 -> y2 < 408 for 2 frames => 'IN'
+        #   - Moving downward with bottom_center y2 < 408 -> y2 > 432 for 2 frames => 'OUT'
+        # Also include a stationary truck far from the line (y2=240) to confirm non-crossing tracks
         # do not emit crossing events.
         scripted_detections: list[list[Detection]] = [
-            # Frame 0 (t=0.00s): car below line (y=470), person above line (y=390), stationary truck (y=200)
+            # Frame 0 (t=0.00s): car below line (y2=490), person above line (y2=360), stationary truck (y2=240)
             [
-                Detection((300.0, 430.0, 400.0, 510.0), 0.92, 2, "car"),
-                Detection((700.0, 340.0, 760.0, 440.0), 0.88, 0, "person"),
+                Detection((300.0, 410.0, 400.0, 490.0), 0.92, 2, "car"),
+                Detection((700.0, 260.0, 760.0, 360.0), 0.88, 0, "person"),
                 Detection((950.0, 160.0, 1070.0, 240.0), 0.85, 5, "truck"),
             ],
-            # Frame 1 (t=0.04s): car approaches line (y=445), person approaches line (y=410)
+            # Frame 1 (t=0.04s): car still outside hysteresis (y2=460), person still above (y2=390)
             [
-                Detection((300.0, 405.0, 400.0, 485.0), 0.94, 2, "car"),
-                Detection((700.0, 360.0, 760.0, 460.0), 0.89, 0, "person"),
+                Detection((300.0, 380.0, 400.0, 460.0), 0.94, 2, "car"),
+                Detection((700.0, 290.0, 760.0, 390.0), 0.89, 0, "person"),
                 Detection((950.0, 160.0, 1070.0, 240.0), 0.86, 5, "truck"),
             ],
-            # Frame 2 (t=0.08s): car crosses upward (y=405 -> IN), person crosses downward (y=435 -> OUT)
+            # Frame 2 (t=0.08s): car crosses above hysteresis (y2=400 < 408, confirm 1/2), person crosses below (y2=445 > 432, confirm 1/2)
             [
-                Detection((300.0, 365.0, 400.0, 445.0), 0.95, 2, "car"),
-                Detection((700.0, 385.0, 760.0, 485.0), 0.91, 0, "person"),
+                Detection((300.0, 320.0, 400.0, 400.0), 0.95, 2, "car"),
+                Detection((700.0, 345.0, 760.0, 445.0), 0.91, 0, "person"),
                 Detection((950.0, 160.0, 1070.0, 240.0), 0.84, 5, "truck"),
             ],
-            # Frame 3 (t=0.12s): car continues inside (y=380), person continues outside (y=460)
+            # Frame 3 (t=0.12s): car confirmed IN (y2=375 < 408, confirm 2/2), person confirmed OUT (y2=475 > 432, confirm 2/2)
             [
-                Detection((300.0, 340.0, 400.0, 420.0), 0.93, 2, "car"),
-                Detection((700.0, 410.0, 760.0, 510.0), 0.90, 0, "person"),
+                Detection((300.0, 295.0, 400.0, 375.0), 0.93, 2, "car"),
+                Detection((700.0, 375.0, 760.0, 475.0), 0.90, 0, "person"),
                 Detection((950.0, 160.0, 1070.0, 240.0), 0.85, 5, "truck"),
             ],
-            # Frame 4 (t=0.16s): car jitters back across y=420 (y=445) -> MUST NOT double-count!
+            # Frame 4 (t=0.16s): car jitters back across y=420 (y2=460) -> MUST NOT double-count!
             [
-                Detection((300.0, 405.0, 400.0, 485.0), 0.91, 2, "car"),
-                Detection((700.0, 430.0, 760.0, 530.0), 0.87, 0, "person"),
+                Detection((300.0, 380.0, 400.0, 460.0), 0.91, 2, "car"),
+                Detection((700.0, 405.0, 760.0, 505.0), 0.87, 0, "person"),
                 Detection((950.0, 160.0, 1070.0, 240.0), 0.85, 5, "truck"),
             ],
         ]
@@ -199,10 +200,10 @@ class TestPipelineOrchestrator:
                 select(DetectionEvent).order_by(DetectionEvent.event_id.asc())
             ).all()
             assert len(events) == 2
-            expected_crossing_ts = RECORDED_START_UTC + timedelta(seconds=2 / 25.0)
+            expected_crossing_ts = RECORDED_START_UTC + timedelta(seconds=3 / 25.0)
             for ev in events:
-                assert ev.frame_index == 2
-                assert pytest.approx(ev.video_time_s, rel=1e-4) == 0.08
+                assert ev.frame_index == 3
+                assert pytest.approx(ev.video_time_s, rel=1e-4) == 0.12
                 assert ev.event_timestamp == expected_crossing_ts
 
             repo = AnalyticsRepository(session)

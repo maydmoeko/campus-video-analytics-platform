@@ -17,7 +17,7 @@ make install
 # 2. Configure local PostgreSQL 18 connection in .env (owner-only 0600 permissions)
 make configure-env
 
-# 3. Create DB (if needed), apply Alembic 0001..0005 migrations, and seed defaults
+# 3. Create DB (if needed), apply Alembic 0001..0006 migrations, and seed defaults
 make db-setup
 
 # 4. Provision an Admin account and launch the dashboard on http://127.0.0.1:5050
@@ -38,7 +38,7 @@ campus-video-analytics-platform/
 ├── docker/                         # Non-root production Dockerfile.server (/healthz) & CPU-only CVAT stack
 ├── docs/                           # Diátaxis guides, ADRs, Specs, Mermaid ERD, and synced PostgreSQL DDL
 ├── experiments/E1..E4/             # Reproducible thesis experiment configurations
-├── migrations/versions/            # Reversible Alembic migrations 0001..0005
+├── migrations/versions/            # Reversible Alembic migrations 0001..0006
 ├── scripts/                        # Thin <=20-line backward-compatible shims delegating to `cva`
 ├── src/video_analytics/
 │   ├── capture/                    # RTSP/file/webcam OpenCV ingestion & LatestFrame ring buffer

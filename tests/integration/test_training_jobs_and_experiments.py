@@ -10,6 +10,8 @@ import shutil
 import sys
 from pathlib import Path
 
+import cv2
+import numpy as np
 import pytest
 from sqlalchemy import select, text
 
@@ -23,6 +25,7 @@ import train as train_cli  # noqa: E402
 from seed_db import seed_seminar2_defaults  # noqa: E402
 from video_analytics.common.config import ConfigValidationError  # noqa: E402
 from video_analytics.dashboard.services import DashboardRuntime  # noqa: E402
+from video_analytics.dataset.curation import freeze_dataset_version  # noqa: E402
 from video_analytics.evaluation.thesis_export import (  # noqa: E402
     export_experiments_csv,
     export_experiments_latex,
@@ -56,6 +59,33 @@ def _setup_workspace(tmp_path: Path) -> tuple[Path, str, object, object]:
         "test: splits/test.txt\nnames: {0: person, 1: bicycle, 2: car, 3: motorcycle, 4: bus, 5: truck}\n",
         encoding="utf-8",
     )
+    # Write 3 visually distinct human-reviewed frames across train/val/test and freeze real v2 manifest
+    h, w = 96, 128
+    img_tr = np.zeros((h, w, 3), dtype=np.uint8)
+    img_tr[:, :, 0] = np.tile(np.linspace(0, 255, w, dtype=np.uint8), (h, 1))
+    img_va = np.zeros((h, w, 3), dtype=np.uint8)
+    img_va[:, :, 1] = np.tile(np.linspace(255, 0, h, dtype=np.uint8)[:, None], (1, w))
+    yy, xx = np.mgrid[0:h, 0:w]
+    cb = (((xx // 12) + (yy // 12)) % 2 * 220).astype(np.uint8)
+    img_te = np.stack([cb, 220 - cb, cb], axis=-1)
+    meta_frames: dict[str, dict[str, object]] = {}
+    for sp_name, stem, arr in (
+        ("train", "gateA_20261201_c01_f000001", img_tr),
+        ("val", "gateA_20261202_c02_f000001", img_va),
+        ("test", "gateA_20261203_c03_f000001", img_te),
+    ):
+        cv2.imwrite(str(ds_dir / "images" / f"{stem}.jpg"), arr)
+        (ds_dir / "labels" / f"{stem}.txt").write_text("2 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+        (ds_dir / "splits" / f"{sp_name}.txt").write_text(
+            f"data/datasets/campus6/images/{stem}.jpg\n", encoding="utf-8"
+        )
+        meta_frames[f"{stem}.jpg"] = {"label_source": "human", "reviewed": True}
+    (ds_dir / "annotations_meta.json").write_text(
+        json.dumps({"frames": meta_frames}), encoding="utf-8"
+    )
+    manifest = freeze_dataset_version(ds_dir, repo_root=ws, max_hamming=4)
+    (ds_dir / ".test_manifest_sha").write_text(manifest["manifest_sha256"], encoding="utf-8")
+
     db_file = tmp_path / "m4.db"
     db_url = f"sqlite:///{db_file.as_posix()}"
     engine = build_engine(db_url)
@@ -94,7 +124,8 @@ class TestTrainingJobsAndExperiments:
                     data_yaml_path="data/datasets/campus6/data.yaml",
                     split_seed=42,
                 )
-                repo.freeze_dataset(frozen_ds.dataset_id, manifest_sha256="a" * 64)
+                real_sha = (ws / "data" / "datasets" / "campus6" / ".test_manifest_sha").read_text(encoding="utf-8").strip()
+                repo.freeze_dataset(frozen_ds.dataset_id, manifest_sha256=real_sha)
                 draft_id = int(draft_ds.dataset_id)
                 frozen_id = int(frozen_ds.dataset_id)
                 base_det_id = int(seeded.detector_model_id)
@@ -222,13 +253,16 @@ class TestTrainingJobsAndExperiments:
                     version="v5-eval",
                     data_yaml_path="data/datasets/campus6/data.yaml",
                 )
-                repo.freeze_dataset(ds.dataset_id, manifest_sha256="c" * 64)
+                real_sha = (ws / "data" / "datasets" / "campus6" / ".test_manifest_sha").read_text(encoding="utf-8").strip()
+                repo.freeze_dataset(ds.dataset_id, manifest_sha256=real_sha)
                 det_id = int(seeded.detector_model_id)
                 trk_id = int(seeded.tracker_model_id)
                 ds_id = int(ds.dataset_id)
 
             rc = evaluate_cli.main(
                 [
+                    "--repo-root",
+                    str(ws),
                     "--database-url",
                     db_url,
                     "--experiment",
@@ -330,7 +364,8 @@ class TestTrainingJobsAndExperiments:
                     version="v4-cli",
                     data_yaml_path="data/datasets/campus6/data.yaml",
                 )
-                repo.freeze_dataset(frozen_ds.dataset_id, manifest_sha256="b" * 64)
+                real_sha = (ws / "data" / "datasets" / "campus6" / ".test_manifest_sha").read_text(encoding="utf-8").strip()
+                repo.freeze_dataset(frozen_ds.dataset_id, manifest_sha256=real_sha)
                 job = repo.create_training_job(
                     dataset_id=int(frozen_ds.dataset_id),
                     base_model_id=int(seeded.detector_model_id),

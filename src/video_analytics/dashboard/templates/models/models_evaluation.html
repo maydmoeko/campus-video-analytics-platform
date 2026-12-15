@@ -82,6 +82,38 @@
                 value="{{ rctx.fps_profile.native_fps }}" class="form-control form-control-sm">
             </div>
           </div>
+          <div class="row g-2 mb-2">
+            <div class="col-5">
+              <label for="evalExperimentSelect" class="cva-field-label">Experiment Code</label>
+              <select id="evalExperimentSelect" class="form-select form-select-sm">
+                <option value="">Auto (E3 clip / E1 split)</option>
+                <option value="E1">E1 · Detection Scale</option>
+                <option value="E2">E2 · ByteTrack MOT</option>
+                <option value="E3">E3 · Line Counting</option>
+                <option value="E4">E4 · Real-Time FPS</option>
+              </select>
+            </div>
+            <div class="col-7">
+              <label for="evalCountCsvInput" class="cva-field-label">Count Events CSV (optional)</label>
+              <input id="evalCountCsvInput" list="evalCountCsvSuggestions" class="form-control form-control-sm"
+                placeholder="data/datasets/campus6/counts/clip_....csv" value="">
+              <datalist id="evalCountCsvSuggestions">
+                {% for csv_rel in eval_ctx.available_count_csvs or [] %}
+                <option value="{{ csv_rel }}"></option>
+                {% endfor %}
+              </datalist>
+            </div>
+          </div>
+          <div class="mb-3">
+            <label for="evalTrackingGtInput" class="cva-field-label">MOT 1.1 Tracking GT (optional)</label>
+            <input id="evalTrackingGtInput" list="evalTrackingGtSuggestions" class="form-control form-control-sm"
+              placeholder="data/tracking_gt/.../gt/gt.txt" value="">
+            <datalist id="evalTrackingGtSuggestions">
+              {% for mot_rel in eval_ctx.available_tracking_gts or [] %}
+              <option value="{{ mot_rel }}"></option>
+              {% endfor %}
+            </datalist>
+          </div>
           <button type="submit" id="gateEvalSubmitBtn" class="cva-btn-charcoal w-100 justify-content-center">{{ icon('shield', 14) }} <span>Run T1–T4</span></button>
         </form>
         <div id="gateEvalFeedback" class="small cva-muted mt-2" role="status" aria-live="polite"></div>
@@ -121,6 +153,8 @@
           <tbody id="evalRunsTableBody">
             {% for r in experiments %}
             {% set pass_map = (r.map_50 is not none and r.map_50 >= gates.min_map50) %}
+            {% set has_mota = (r.mota is not none and r.mota > 0) %}
+            {% set pass_mota = (r.mota is not none and r.mota >= gates.get('min_mota', 50.0)) %}
             {% set pass_cnt = (r.counting_accuracy_pct is not none and r.counting_accuracy_pct >= gates.min_counting_accuracy_pct) %}
             <tr data-exp-code="{{ (r.experiment_code or '')|upper }}">
               <td>#{{ r.run_id }}</td>
@@ -132,10 +166,12 @@
               <td>{{ "%.1f%%"|format(r.counting_accuracy_pct) if r.counting_accuracy_pct is not none else "—" }}</td>
               <td>{{ "%.1f"|format(r.avg_fps) if r.avg_fps is not none else "—" }}</td>
               <td>
-                {% if r.map_50 is none and r.counting_accuracy_pct is none %}
+                {% if r.map_50 is none and r.counting_accuracy_pct is none and r.mota is none %}
                   <span class="cva-soft-badge cva-icon-sky">LOGGED</span>
-                {% elif pass_map and (r.counting_accuracy_pct is none or pass_cnt) %}
+                {% elif pass_map and pass_cnt and (not has_mota or pass_mota) %}
                   <span class="cva-soft-badge cva-icon-mint">PASS</span>
+                {% elif pass_map and r.counting_accuracy_pct is none %}
+                  <span class="cva-soft-badge cva-icon-sky">PARTIAL</span>
                 {% else %}
                   <span class="cva-soft-badge cva-icon-peach">REVIEW</span>
                 {% endif %}

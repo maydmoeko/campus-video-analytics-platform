@@ -2351,6 +2351,12 @@
         const candId = parseInt(document.getElementById("evalCandidateSelect").value, 10);
         const clipVal = document.getElementById("evalClipInput").value.trim();
         const nFps = parseFloat(document.getElementById("evalNativeFpsInput").value) || 20.0;
+        const expSel = document.getElementById("evalExperimentSelect");
+        const expCode = expSel ? expSel.value.trim() : "";
+        const csvIn = document.getElementById("evalCountCsvInput");
+        const countCsv = csvIn ? csvIn.value.trim() : "";
+        const motIn = document.getElementById("evalTrackingGtInput");
+        const motPath = motIn ? motIn.value.trim() : "";
         if (gateMsg) {
           gateMsg.style.color = "";
           gateMsg.textContent = "Running Gates T1 (Hygiene), T2 (Stratified mAP), T3 (MOTA/FPS), T4 (IN/OUT Counts)...";
@@ -2362,6 +2368,9 @@
             detector_model_id: candId,
             clip_ref: clipVal || null,
             native_fps: nFps,
+            experiment_code: expCode || null,
+            count_events_csv: countCsv || null,
+            tracking_gt_path: motPath || null,
           });
           if (!res.ok) {
             if (gateMsg) {

@@ -22,7 +22,7 @@ import json
 import platform
 import time
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,7 @@ from video_analytics.common.config import (
     EXPECTED_CAMPUS_CLASSES,
     PromotionGateConfig,
 )
+from video_analytics.common.hardware import detect_host_hardware
 from video_analytics.common.math_utils import (
     compute_iou_matrix,
     linear_sum_assignment,
@@ -148,8 +149,10 @@ def load_mot11_gt_sequence(
 
 
 def _compute_prf1(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
-    prec = float(tp) / float(tp + fp) if (tp + fp) > 0 else (1.0 if fn == 0 else 0.0)
-    rec = float(tp) / float(tp + fn) if (tp + fn) > 0 else 1.0
+    if tp == 0 and fp == 0 and fn == 0:
+        return 0.0, 0.0, 0.0
+    prec = float(tp) / float(tp + fp) if (tp + fp) > 0 else 0.0
+    rec = float(tp) / float(tp + fn) if (tp + fn) > 0 else 0.0
     f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
     return round(prec, 4), round(rec, 4), round(f1, 4)
 
@@ -327,10 +330,12 @@ class GateEvaluationRunner:
             "unreviewed_eval_frames": unreviewed_eval,
         }
 
-    def _resolve_eval_split_entries(self) -> tuple[str, list[str]]:
+    def _resolve_eval_split_entries(
+        self, *, require_thesis_ready: bool = False
+    ) -> tuple[str, list[str]]:
         use_paths = self._uses_configured_active_dataset()
         splits_dir = self.dataset_dir / "splits"
-        for sp_name in ("test", "val", "train"):
+        for sp_name in ("test", "val"):
             sp_file = (
                 self.paths.split_path(sp_name)
                 if use_paths
@@ -344,14 +349,33 @@ class GateEvaluationRunner:
                 ]
                 if rows:
                     return sp_name, rows
+        if require_thesis_ready:
+            raise ValueError(
+                "Thesis evaluation requires non-empty val or test split entries; refusing silent train fallback."
+            )
+        train_file = (
+            self.paths.split_path("train") if use_paths else splits_dir / "train.txt"
+        )
+        if train_file.is_file():
+            rows = [
+                ln.strip()
+                for ln in train_file.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            if rows:
+                return "train_fallback", rows
         return "test", []
 
     def _run_gate_t2(
         self,
         detector: DetectorProtocol,
         meta_frames: dict[str, dict[str, Any]],
+        *,
+        require_thesis_ready: bool = False,
     ) -> tuple[dict[str, Any], list[dict[str, Any]], float]:
-        eval_split, rel_entries = self._resolve_eval_split_entries()
+        eval_split, rel_entries = self._resolve_eval_split_entries(
+            require_thesis_ready=require_thesis_ready
+        )
         labels_dir = (
             self.paths.dataset_labels_dir
             if self._uses_configured_active_dataset()
@@ -503,14 +527,18 @@ class GateEvaluationRunner:
                 ap50_list.append(c_ap50)
                 ap50_95_list.append(c_ap_95)
                 for b_name, a_min, a_max in _SIZE_BUCKETS:
-                    b_ap = _compute_ap_single_class(
-                        preds_by_cls[cid],
-                        gts_by_cls[cid],
-                        0.50,
-                        area_range=(a_min, a_max),
-                    )
-                    if b_ap is not None:
-                        size_bucket_vals[b_name].append(b_ap)
+                    b_thrs = [
+                        _compute_ap_single_class(
+                            preds_by_cls[cid],
+                            gts_by_cls[cid],
+                            float(thr),
+                            area_range=(a_min, a_max),
+                        )
+                        for thr in np.linspace(0.50, 0.95, 10)
+                    ]
+                    valid_b = [v for v in b_thrs if v is not None]
+                    if valid_b:
+                        size_bucket_vals[b_name].append(float(np.mean(valid_b)))
 
             ctp, cfp, cfn = cls_tp_fp_fn[cid]
             cp, cr, cf1 = _compute_prf1(ctp, cfp, cfn)
@@ -525,8 +553,20 @@ class GateEvaluationRunner:
                 }
             )
 
-        map_50 = round(float(np.mean(ap50_list)), 4) if ap50_list else (1.0 if overall_fp == 0 else 0.0)
-        map_50_95 = round(float(np.mean(ap50_95_list)), 4) if ap50_95_list else map_50
+        total_gt_boxes = sum(
+            len(boxes) for cls_map in gts_by_cls.values() for boxes in cls_map.values()
+        )
+        empty_gt = len(rel_entries) == 0 or total_gt_boxes == 0
+        map_50 = (
+            round(float(np.mean(ap50_list)), 4)
+            if (ap50_list and not empty_gt)
+            else 0.0
+        )
+        map_50_95 = (
+            round(float(np.mean(ap50_95_list)), 4)
+            if (ap50_95_list and not empty_gt)
+            else 0.0
+        )
 
         by_condition_out: dict[str, dict[str, Any]] = {}
         for cond_name, c_tot in sorted(cond_counts.items()):
@@ -553,10 +593,16 @@ class GateEvaluationRunner:
             overall_block[b_name] = round(float(np.mean(vals)), 4) if vals else None
 
         mean_lat = float(np.mean(latencies_ms)) if latencies_ms else 1.0
-        passed = bool(len(rel_entries) > 0 and map_50 >= self.thresholds.min_map50)
+        passed = bool(
+            not empty_gt
+            and len(rel_entries) > 0
+            and map_50 >= self.thresholds.min_map50
+        )
         return (
             {
                 "passed": passed,
+                "empty_gt": empty_gt,
+                "total_gt_boxes": int(total_gt_boxes),
                 "evaluated_split": eval_split,
                 "evaluated_images": len(rel_entries),
                 "hard_negative_false_positives": hard_neg_fp,
@@ -569,29 +615,49 @@ class GateEvaluationRunner:
             mean_lat,
         )
 
-    def _load_sequence_frames(
+    def _resolve_clip_source(
         self,
         sequence_frames: Sequence[np.ndarray] | None,
         clip_ref: str | None,
         native_fps: float,
-    ) -> tuple[list[np.ndarray], float]:
+    ) -> tuple[Path | None, float]:
         if sequence_frames is not None:
-            return list(sequence_frames), float(native_fps)
+            return None, float(native_fps)
         if clip_ref:
             clip_path = (self.repo_root / clip_ref).resolve()
             if clip_path.is_file():
                 with OpenCVVideoSource(
-                    clip_path, fallback_fps=native_fps, max_frames=60
-                ) as src:
-                    frames = [pkt.frame for pkt in src]
-                    return frames, float(src.fps)
-        return [], float(native_fps)
+                    clip_path, fallback_fps=native_fps, max_frames=1
+                ) as probe:
+                    return clip_path, float(probe.fps)
+        return None, float(native_fps)
+
+    @staticmethod
+    def _iter_sequence_frames(
+        sequence_frames: Sequence[np.ndarray] | None,
+        clip_path: Path | None,
+        native_fps: float,
+        *,
+        max_frames: int | None = None,
+    ) -> Iterator[tuple[int, np.ndarray]]:
+        """Yield `(frame_idx, frame)` lazily in O(1) RAM (`[REQ-018-01]`)."""
+        if sequence_frames is not None:
+            limit = len(sequence_frames) if max_frames is None else min(len(sequence_frames), int(max_frames))
+            for idx in range(limit):
+                yield idx, sequence_frames[idx]
+            return
+        if clip_path is not None and clip_path.is_file():
+            with OpenCVVideoSource(
+                clip_path, fallback_fps=native_fps, max_frames=max_frames
+            ) as src:
+                for idx, pkt in enumerate(src):
+                    yield idx, pkt.frame
 
     @staticmethod
     def _evaluate_tracking_stride(
         *,
         stride: int,
-        frames: Sequence[np.ndarray],
+        total_frames: int,
         per_frame_tracks: dict[int, list[Any]],
         sequence_gt_tracks: Sequence[
             Sequence[tuple[int, int, tuple[float, float, float, float]]]
@@ -608,7 +674,7 @@ class GateEvaluationRunner:
                 "gt_tracks": 0,
             }
 
-        sub_indices = list(range(0, min(len(frames), len(sequence_gt_tracks)), stride))
+        sub_indices = list(range(0, min(int(total_frames), len(sequence_gt_tracks)), stride))
         tot_gt_obs = sum(len(sequence_gt_tracks[i]) for i in sub_indices)
         if tot_gt_obs == 0:
             return {
@@ -695,8 +761,10 @@ class GateEvaluationRunner:
         *,
         detector: DetectorProtocol,
         camera_id: int,
-        frames: list[np.ndarray],
+        sequence_frames: Sequence[np.ndarray] | None,
+        clip_path: Path | None,
         native_fps: float,
+        max_frames: int | None = None,
         sequence_gt_tracks: Sequence[
             Sequence[tuple[int, int, tuple[float, float, float, float]]]
         ]
@@ -706,16 +774,33 @@ class GateEvaluationRunner:
         roi_polygon_norm: Sequence[tuple[float, float]] = (),
         min_box_area_px: float = 0.0,
         max_aspect_ratio: float = 0.0,
+        anchor_mode: str | None = None,
+        hysteresis_px: float | None = None,
+        confirm_frames: int | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
         with session_scope(self.session_factory) as session:
             repo = AnalyticsRepository(session)
             line_rows = repo.list_active_counting_lines(camera_id)
-            line_specs = [counting_line_row_to_spec(r) for r in line_rows]
+            line_specs = [
+                counting_line_row_to_spec(
+                    r,
+                    repo_root=self.repo_root,
+                    anchor_mode=anchor_mode,
+                    hysteresis_px=hysteresis_px,
+                    confirm_frames=confirm_frames,
+                )
+                for r in line_rows
+            ]
 
-        if not frames:
+        has_source = (
+            (sequence_frames is not None and len(sequence_frames) > 0)
+            or (clip_path is not None and clip_path.is_file())
+        )
+        if not has_source:
             return (
                 {
                     "passed": False,
+                    "frames_evaluated": 0,
                     "mota": 0.0,
                     "idf1": 0.0,
                     "id_switches": 0,
@@ -743,6 +828,7 @@ class GateEvaluationRunner:
         stride1_counts: dict[tuple[int, str], int] = defaultdict(int)
         stride2_counts: dict[tuple[int, str], int] = defaultdict(int)
         stride1_latencies_ms: list[float] = []
+        total_frames_s1 = 0
         stride1_eval: dict[str, Any] = {
             "has_gt": False,
             "mota": 0.0,
@@ -759,8 +845,13 @@ class GateEvaluationRunner:
             counter = VirtualLineCounter(line_specs, min_track_frames=2)
 
             per_frame_tracks: dict[int, list[Any]] = {}
-            for frame_idx in range(0, len(frames), stride):
-                frm = frames[frame_idx]
+            stream_total = 0
+            for frame_idx, frm in self._iter_sequence_frames(
+                sequence_frames, clip_path, native_fps, max_frames=max_frames
+            ):
+                stream_total = frame_idx + 1
+                if frame_idx % stride != 0:
+                    continue
                 h, w = frm.shape[:2]
                 t_start = time.perf_counter()
 
@@ -798,9 +889,12 @@ class GateEvaluationRunner:
                 if stride == 1:
                     stride1_latencies_ms.append(elapsed_ms)
 
+            if stride == 1:
+                total_frames_s1 = stream_total
+
             eval_res = self._evaluate_tracking_stride(
                 stride=stride,
-                frames=frames,
+                total_frames=stream_total,
                 per_frame_tracks=per_frame_tracks,
                 sequence_gt_tracks=sequence_gt_tracks,
             )
@@ -816,6 +910,31 @@ class GateEvaluationRunner:
                     "idf1": eval_res["idf1"],
                     "id_switches": eval_res["id_switches"],
                 }
+            )
+
+        if not stride1_latencies_ms:
+            return (
+                {
+                    "passed": False,
+                    "frames_evaluated": 0,
+                    "mota": 0.0,
+                    "idf1": 0.0,
+                    "id_switches": 0,
+                    "gt_tracks": 0,
+                    "id_switch_rate": 0.0,
+                    "avg_fps": 0.0,
+                    "latency_ms": 0.0,
+                    "latency_p50_ms": 0.0,
+                    "latency_p95_ms": 0.0,
+                    "latency_p99_ms": 0.0,
+                    "fps_stress": fps_stress_results,
+                },
+                {
+                    "passed": False,
+                    "counting_accuracy_pct": 0.0,
+                    "system_counts": {},
+                },
+                [],
             )
 
         total_s = max(1e-6, sum(stride1_latencies_ms) / 1000.0)
@@ -881,6 +1000,7 @@ class GateEvaluationRunner:
         return (
             {
                 "passed": t3_passed,
+                "frames_evaluated": int(total_frames_s1),
                 "mota": mota_val,
                 "idf1": idf1_val,
                 "id_switches": idsw_total,
@@ -919,11 +1039,16 @@ class GateEvaluationRunner:
         expected_counts: dict[tuple[int, str], int] | None = None,
         clip_ref: str | None = None,
         native_fps: float = 25.0,
-        gpu_name: str = "NVIDIA GeForce GTX 1080 (8 GB, Pascal GP104)",
+        max_frames: int | None = None,
+        experiment_code: str | None = None,
+        gpu_name: str | None = None,
         photometric: PhotometricPreconditioner | None = None,
         roi_polygon_norm: Sequence[tuple[float, float]] = (),
         min_box_area_px: float = 0.0,
         max_aspect_ratio: float = 0.0,
+        anchor_mode: str | None = None,
+        hysteresis_px: float | None = None,
+        confirm_frames: int | None = None,
         require_thesis_ready: bool = False,
         allow_legacy_v1: bool = False,
     ) -> dict[str, Any]:
@@ -944,16 +1069,6 @@ class GateEvaluationRunner:
                 elif require_thesis_ready:
                     raise ValueError("Thesis Gate evaluation requires a frozen dataset.")
 
-        use_paths_chk = self._uses_configured_active_dataset()
-        split_cands = (
-            [self.paths.split_path(sp) for sp in ("train", "val", "test")]
-            if use_paths_chk
-            else [self.dataset_dir / "splits" / f"{sp}.txt" for sp in ("train", "val", "test")]
-        )
-        has_disk_manifest_or_splits = (self.dataset_dir / "freeze_manifest.json").is_file() or any(
-            sp_f.is_file() and bool(sp_f.read_text(encoding="utf-8").strip())
-            for sp_f in split_cands
-        )
         if expected_frozen_sha is not None or (self.dataset_dir / "freeze_manifest.json").is_file():
             verify_dataset_manifest(
                 self.dataset_dir,
@@ -967,22 +1082,29 @@ class GateEvaluationRunner:
 
         meta_frames = self._load_annotations_meta()
         gate_t1 = self._run_gate_t1(meta_frames)
-        gate_t2, per_class_rows, det_lat_ms = self._run_gate_t2(detector, meta_frames)
+        gate_t2, per_class_rows, det_lat_ms = self._run_gate_t2(
+            detector, meta_frames, require_thesis_ready=require_thesis_ready
+        )
 
-        frames, eff_fps = self._load_sequence_frames(
+        clip_path, eff_fps = self._resolve_clip_source(
             sequence_frames, clip_ref, native_fps
         )
         gate_t3, gate_t4, count_rows = self._run_gate_t3_and_t4(
             detector=detector,
             camera_id=camera_id,
-            frames=frames,
+            sequence_frames=sequence_frames,
+            clip_path=clip_path,
             native_fps=eff_fps,
+            max_frames=max_frames,
             sequence_gt_tracks=sequence_gt_tracks,
             expected_counts=expected_counts,
             photometric=photometric,
             roi_polygon_norm=roi_polygon_norm,
             min_box_area_px=min_box_area_px,
             max_aspect_ratio=max_aspect_ratio,
+            anchor_mode=anchor_mode,
+            hysteresis_px=hysteresis_px,
+            confirm_frames=confirm_frames,
         )
 
         overall_passed = bool(
@@ -998,12 +1120,29 @@ class GateEvaluationRunner:
             if not raw_clip.startswith("/") and ":" not in raw_clip:
                 norm_clip = raw_clip
 
+        host_hw = detect_host_hardware()
+        eff_gpu = str(gpu_name).strip() if gpu_name else host_hw.gpu_name
+        eff_exp_code = str(experiment_code or ("E3" if norm_clip else "E1")).strip().upper()
+        if eff_exp_code not in {"E1", "E2", "E3", "E4"}:
+            eff_exp_code = "E3" if norm_clip else "E1"
+
         with session_scope(self.session_factory) as session:
-            os_label = f"{platform.system()} {platform.release()}".strip()
+            os_label = host_hw.os_name or f"{platform.system()} {platform.release()}".strip()
+            torch_ver: str | None = None
+            try:
+                import torch as _torch  # noqa: PLC0415
+
+                torch_ver = str(getattr(_torch, "__version__", "") or "") or None
+            except Exception:
+                torch_ver = None
             repo = AnalyticsRepository(session)
             hw = repo.get_or_create_hardware_config(
-                gpu=gpu_name,
+                gpu=eff_gpu,
+                cpu=host_hw.cpu_name,
+                ram_gb=int(round(host_hw.ram_installed_gb)) if host_hw.ram_installed_gb else None,
                 os=os_label,
+                cuda_version=host_hw.cuda_version,
+                pytorch_version=torch_ver,
                 opencv_version=cv2.__version__,
             )
 
@@ -1023,8 +1162,9 @@ class GateEvaluationRunner:
                 for k in ("ap_small", "ap_medium", "ap_large")
                 if gate_t2["overall"].get(k) is not None
             }
+            frames_eval_count = int(gate_t3.get("frames_evaluated", 0))
             ev_run = repo.record_evaluation_run(
-                experiment_code="E3" if norm_clip else "E1",
+                experiment_code=eff_exp_code,
                 dataset_id=ds_id,
                 split_name=persist_split,
                 clip_ref=norm_clip if norm_clip else ("eval/synthetic_gate.mp4" if ds_id is None else None),
@@ -1042,7 +1182,7 @@ class GateEvaluationRunner:
                 gt_tracks=gate_t3["gt_tracks"],
                 id_switch_rate=gate_t3["id_switch_rate"],
                 avg_fps=gate_t3["avg_fps"],
-                latency_ms=gate_t3["latency_ms"] if frames else round(det_lat_ms, 2),
+                latency_ms=gate_t3["latency_ms"] if frames_eval_count > 0 else round(det_lat_ms, 2),
                 latency_p50_ms=gate_t3.get("latency_p50_ms"),
                 latency_p95_ms=gate_t3.get("latency_p95_ms"),
                 latency_p99_ms=gate_t3.get("latency_p99_ms"),

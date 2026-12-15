@@ -23,7 +23,11 @@ import numpy as np
 from sqlalchemy.orm import Session, sessionmaker
 
 from video_analytics.capture.video_source import FramePacket
-from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES, CountingLineSpec
+from video_analytics.common.config import (
+    EXPECTED_CAMPUS_CLASSES,
+    CountingLineSpec,
+    load_counting_lines_config,
+)
 from video_analytics.common.paths import get_repo_root
 from video_analytics.counting.virtual_line import CrossingEvent, VirtualLineCounter
 from video_analytics.detection.photometric import (
@@ -115,12 +119,50 @@ def _parse_point(raw_pt: Any) -> tuple[int, int]:
     raise ValueError(f"Invalid counting line point specification: {raw_pt!r}")
 
 
-def counting_line_row_to_spec(row: CountingLine) -> CountingLineSpec:
-    """Convert an ORM `CountingLine` row into a `CountingLineSpec`."""
+def _resolve_yaml_line_params(
+    line_name: str,
+    repo_root: Path | None = None,
+) -> tuple[str, float, int]:
+    """Lookup `(anchor_mode, hysteresis_px, confirm_frames)` from `configs/counting_lines.yaml` (`[REQ-018-03]`)."""
+    eff_root = Path(repo_root).resolve() if repo_root is not None else get_repo_root()
+    yaml_path = eff_root / "configs" / "counting_lines.yaml"
+    if not yaml_path.is_file():
+        return ("centroid", 0.0, 1)
+    try:
+        cams = load_counting_lines_config(yaml_path)
+    except Exception:
+        return ("centroid", 0.0, 1)
+    fallback: tuple[str, float, int] | None = None
+    for cam_cfg in cams.values():
+        for spec in cam_cfg.lines:
+            params = (
+                str(spec.anchor_mode),
+                float(spec.hysteresis_px),
+                int(spec.confirm_frames),
+            )
+            if fallback is None:
+                fallback = params
+            if spec.name == line_name:
+                return params
+    return fallback if fallback is not None else ("centroid", 0.0, 1)
+
+
+def counting_line_row_to_spec(
+    row: CountingLine,
+    *,
+    repo_root: Path | None = None,
+    anchor_mode: str | None = None,
+    hysteresis_px: float | None = None,
+    confirm_frames: int | None = None,
+) -> CountingLineSpec:
+    """Convert an ORM `CountingLine` row into a `CountingLineSpec` with YAML counting params (`[REQ-018-03]`)."""
     if not row.coordinates or len(row.coordinates) != 2:
         raise ValueError(f"CountingLine {row.name!r} must define 2 endpoints.")
     p1 = _parse_point(row.coordinates[0])
     p2 = _parse_point(row.coordinates[1])
+    yaml_anchor, yaml_hyst, yaml_confirm = _resolve_yaml_line_params(
+        str(row.name), repo_root=repo_root
+    )
     return CountingLineSpec(
         line_id=row.line_id,
         name=row.name,
@@ -128,6 +170,9 @@ def counting_line_row_to_spec(row: CountingLine) -> CountingLineSpec:
         frame_height=int(row.frame_height),
         coordinates=(p1, p2),
         in_direction=str(row.in_direction),
+        anchor_mode=str(anchor_mode if anchor_mode is not None else yaml_anchor),
+        hysteresis_px=float(hysteresis_px if hysteresis_px is not None else yaml_hyst),
+        confirm_frames=int(confirm_frames if confirm_frames is not None else yaml_confirm),
     )
 
 
@@ -342,7 +387,10 @@ class PipelineOrchestrator:
             if cam is None:
                 raise ValueError(f"Active camera_id={camera_id} not found.")
             lines = repo.list_active_counting_lines(camera_id)
-            specs = [counting_line_row_to_spec(row) for row in lines]
+            specs = [
+                counting_line_row_to_spec(row, repo_root=self._repo_root)
+                for row in lines
+            ]
             return cam.name, specs
 
     def _summary_counts_dict(self) -> tuple[int, int, int, dict[str, dict[str, int]]]:

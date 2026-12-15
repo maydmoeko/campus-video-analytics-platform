@@ -113,13 +113,6 @@ def ui_app(tmp_path: Path):
             password_plaintext="UiAdminPass!99",
             role_name="Admin",
         )
-        ensure_user(
-            session,
-            username="ui_viewer",
-            email="ui_viewer@ucsy.edu.mm",
-            password_plaintext="UiViewerPass!99",
-            role_name="Viewer",
-        )
 
     app = create_app({"TESTING": True, "DATABASE_URL": db_url, "REPO_ROOT": str(ws)})
     yield app
@@ -263,18 +256,11 @@ class TestPhase3OfflineUIAndSeminarSidebar:
         for studio_url in ("/vault", "/dataset", "/annotate", "/training", "/models/evaluation", "/models/registry", "/pipeline/sources", "/settings"):
             assert client.get(studio_url).status_code == 200
 
-        # Viewer still sees only Monitor links (strict RBAC preserved)
+        # ADR-0006 Admin-only RBAC: unauthenticated visitor redirected to /login
         v_client = ui_app.test_client()
-        v_csrf = _CSRF_RE.search(v_client.get("/login").get_data(as_text=True)).group(1)
-        assert v_client.post(
-            "/login",
-            data={"username": "ui_viewer", "password": "UiViewerPass!99", "csrf_token": v_csrf},
-            follow_redirects=True,
-        ).status_code == 200
-        v_sidebar = _SIDEBAR_BLOCK_RE.search(v_client.get("/").get_data(as_text=True)).group(1)
-        assert "Live view" in v_sidebar
-        assert "Data Vault" not in v_sidebar
-        assert "Show all studios" not in v_sidebar
+        v_resp = v_client.get("/")
+        assert v_resp.status_code == 302
+        assert "/login" in (v_resp.headers.get("Location") or "")
 
     def test_req_rca_07_pipeline_views_return_200_when_pipeline_runs_populated(self, ui_app) -> None:
         """`[REQ-RCA-07]` Prevent HTTP 500 AttributeError on /pipeline/runs, /pipeline/lines, /pipeline/sources when PipelineRun rows exist."""

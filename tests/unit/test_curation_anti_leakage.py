@@ -169,6 +169,20 @@ class TestCurationAntiLeakage:
                 f"data/datasets/campus6/images/{stem}.jpg\n", encoding="utf-8"
             )
 
+        import json
+
+        (ds_dir / "annotations_meta.json").write_text(
+            json.dumps(
+                {
+                    "frames": {
+                        f"{stem}.jpg": {"label_source": "human", "reviewed": True}
+                        for _, stem, _ in files
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
         manifest = freeze_dataset_version(ds_dir, repo_root=ws, max_hamming=4)
         assert len(manifest["manifest_sha256"]) == 64
         assert manifest["splits"]["train"] == 1

@@ -75,20 +75,6 @@ def dashboard_env(tmp_path: Path):
         )
         ensure_user(
             session,
-            username="viewer_test",
-            email="viewer@ucsy.local",
-            password_plaintext="SyntheticViewerPass!01",
-            role_name="Viewer",
-        )
-        ensure_user(
-            session,
-            username="operator_test",
-            email="operator@ucsy.local",
-            password_plaintext="SyntheticOperatorPass!02",
-            role_name="Operator",
-        )
-        ensure_user(
-            session,
             username="admin_test",
             email="admin@ucsy.local",
             password_plaintext="SyntheticAdminPass!03",
@@ -97,16 +83,20 @@ def dashboard_env(tmp_path: Path):
 
     scripted = [
         [
-            Detection((300.0, 430.0, 400.0, 510.0), 0.92, 2, "car"),
-            Detection((700.0, 340.0, 760.0, 440.0), 0.89, 0, "person"),
+            Detection((300.0, 410.0, 400.0, 490.0), 0.92, 2, "car"),
+            Detection((700.0, 260.0, 760.0, 360.0), 0.89, 0, "person"),
         ],
         [
-            Detection((300.0, 405.0, 400.0, 485.0), 0.93, 2, "car"),
-            Detection((700.0, 360.0, 760.0, 460.0), 0.90, 0, "person"),
+            Detection((300.0, 380.0, 400.0, 460.0), 0.93, 2, "car"),
+            Detection((700.0, 290.0, 760.0, 390.0), 0.90, 0, "person"),
         ],
         [
-            Detection((300.0, 365.0, 400.0, 445.0), 0.95, 2, "car"),
-            Detection((700.0, 385.0, 760.0, 485.0), 0.91, 0, "person"),
+            Detection((300.0, 320.0, 400.0, 400.0), 0.95, 2, "car"),
+            Detection((700.0, 345.0, 760.0, 445.0), 0.91, 0, "person"),
+        ],
+        [
+            Detection((300.0, 295.0, 400.0, 375.0), 0.94, 2, "car"),
+            Detection((700.0, 375.0, 760.0, 475.0), 0.91, 0, "person"),
         ],
     ]
     detector = _StubDashboardDetector(scripted)
@@ -186,30 +176,49 @@ class TestDashboardRBACAndStreaming:
         runtime = app.extensions["dashboard_runtime"]
 
         # ------------------------------------------------------------------
-        # 1. VIEWER: Read-only access + Light/Dark theme + MJPEG + Stats + CSV
+        # 1. UNAUTHENTICATED: Blocked on mutating endpoints (401 under ADR-0006 Admin-only RBAC)
         # ------------------------------------------------------------------
-        viewer_client = app.test_client()
-        viewer_csrf = _login(
-            viewer_client, "viewer_test", "SyntheticViewerPass!01"
+        unauth_client = app.test_client()
+        unauth_csrf = _extract_csrf(unauth_client.get("/login").get_data(as_text=True))
+        assert (
+            unauth_client.post(
+                "/api/settings",
+                json={"conf_threshold": 0.30, "iou_threshold": 0.45, "half": False},
+                headers={"X-CSRF-Token": unauth_csrf},
+            ).status_code
+            == 401
+        )
+        assert (
+            unauth_client.post(
+                "/api/train",
+                json={"scale": "yolov8s", "epochs": 2, "dry_run": True},
+                headers={"X-CSRF-Token": unauth_csrf},
+            ).status_code
+            == 401
         )
 
-        # Viewer accesses Monitor routes (200) and receives 403 on Admin routes ([REQ-RCA-06])
-        for page in ("/", "/monitor/live", "/monitor/events", "/reports"):
-            r_page = viewer_client.get(page)
+        # ------------------------------------------------------------------
+        # 2. ADMIN: Theme + MJPEG + Stats + CSV + Counting Lines + FP32 guard + 409 GPU lock
+        # ------------------------------------------------------------------
+        admin_client = app.test_client()
+        admin_csrf = _login(
+            admin_client, "admin_test", "SyntheticAdminPass!03"
+        )
+
+        for page in ("/", "/monitor/live", "/monitor/events", "/reports", "/training", "/settings", "/dataset"):
+            r_page = admin_client.get(page)
             assert r_page.status_code == 200
             html = r_page.get_data(as_text=True)
             assert 'id="themeToggleBtn"' in html
             assert "data-bs-theme" in html
-        for admin_only_page in ("/training", "/settings", "/dataset"):
-            assert viewer_client.get(admin_only_page).status_code == 403
 
-        css_resp = viewer_client.get("/static/css/theme.css")
+        css_resp = admin_client.get("/static/css/theme.css")
         assert css_resp.status_code == 200
         css_text = css_resp.get_data(as_text=True)
         assert '[data-bs-theme="light"]' in css_text
         assert '[data-bs-theme="dark"]' in css_text
 
-        stats_resp = viewer_client.get("/api/stats")
+        stats_resp = admin_client.get("/api/stats")
         assert stats_resp.status_code == 200
         stats = stats_resp.get_json()
         assert stats["total_in"] == 1
@@ -220,7 +229,7 @@ class TestDashboardRBACAndStreaming:
         assert stats["fps"] > 0.0
 
         # MJPEG stream check (read single multipart frame cleanly)
-        mjpeg_resp = viewer_client.get("/video_feed?single=1")
+        mjpeg_resp = admin_client.get("/video_feed?single=1")
         assert mjpeg_resp.status_code == 200
         assert "multipart/x-mixed-replace" in mjpeg_resp.content_type
         raw_mjpeg = mjpeg_resp.data
@@ -228,7 +237,7 @@ class TestDashboardRBACAndStreaming:
         assert b"\xff\xd8" in raw_mjpeg and b"\xff\xd9" in raw_mjpeg
 
         # CSV export check
-        csv_resp = viewer_client.get("/api/reports/export.csv")
+        csv_resp = admin_client.get("/api/reports/export.csv")
         assert csv_resp.status_code == 200
         assert "text/csv" in csv_resp.content_type
         csv_body = csv_resp.get_data(as_text=True)
@@ -236,33 +245,7 @@ class TestDashboardRBACAndStreaming:
         assert "car,IN" in csv_body
         assert "person,OUT" in csv_body
 
-        # Viewer MUST receive 403 Forbidden on mutating Operator/Admin endpoints
-        assert (
-            viewer_client.post(
-                "/api/settings",
-                json={"conf_threshold": 0.30, "iou_threshold": 0.45, "half": False},
-                headers={"X-CSRF-Token": viewer_csrf},
-            ).status_code
-            == 403
-        )
-        assert (
-            viewer_client.post(
-                "/api/train",
-                json={"scale": "yolov8s", "epochs": 2, "dry_run": True},
-                headers={"X-CSRF-Token": viewer_csrf},
-            ).status_code
-            == 403
-        )
-
-        # ------------------------------------------------------------------
-        # 2. OPERATOR: Pipeline operational control allowed (200), Admin Settings & Training forbidden (403)
-        # ------------------------------------------------------------------
-        op_client = app.test_client()
-        op_csrf = _login(
-            op_client, "operator_test", "SyntheticOperatorPass!02"
-        )
-
-        op_line_resp = op_client.post(
+        line_resp = admin_client.post(
             "/api/pipeline/lines",
             json={
                 "lines": [
@@ -273,34 +256,9 @@ class TestDashboardRBACAndStreaming:
                     }
                 ]
             },
-            headers={"X-CSRF-Token": op_csrf},
+            headers={"X-CSRF-Token": admin_csrf},
         )
-        assert op_line_resp.status_code == 200
-
-        assert (
-            op_client.post(
-                "/api/settings",
-                json={"conf_threshold": 0.35, "iou_threshold": 0.50, "half": False},
-                headers={"X-CSRF-Token": op_csrf},
-            ).status_code
-            == 403
-        )
-        assert (
-            op_client.post(
-                "/api/train",
-                json={"scale": "yolov8s", "epochs": 2, "dry_run": True},
-                headers={"X-CSRF-Token": op_csrf},
-            ).status_code
-            == 403
-        )
-
-        # ------------------------------------------------------------------
-        # 3. ADMIN: GTX 1080 FP32 guard (400), dry-run train (202), & 409 GPU lock
-        # ------------------------------------------------------------------
-        admin_client = app.test_client()
-        admin_csrf = _login(
-            admin_client, "admin_test", "SyntheticAdminPass!03"
-        )
+        assert line_resp.status_code == 200
 
         fp16_resp = admin_client.post(
             "/api/settings",
@@ -341,11 +299,11 @@ class TestDashboardRBACAndStreaming:
         assert anon_client.get("/dataset").status_code == 302
         assert anon_client.get("/api/dataset/profile").status_code == 401
 
-        # 2. Authenticated Viewer inspects Bright-White Minimalist Sidebar Shell & Dataset Studio
-        viewer_client = app.test_client()
-        _login(viewer_client, "viewer_test", "SyntheticViewerPass!01")
+        # 2. Authenticated Admin inspects Bright-White Minimalist Sidebar Shell & Dataset Studio
+        admin_client = app.test_client()
+        _login(admin_client, "admin_test", "SyntheticAdminPass!03")
 
-        home_resp = viewer_client.get("/")
+        home_resp = admin_client.get("/")
         assert home_resp.status_code == 200
         home_html = home_resp.get_data(as_text=True)
         # Default primary theme MUST be Bright-White Light Mode (data-bs-theme="light")
@@ -356,18 +314,11 @@ class TestDashboardRBACAndStreaming:
         assert 'id="sidebarSearchInput"' in home_html
         assert "All OK" in home_html or "cva-status-pill" in home_html
 
-        shell_css = viewer_client.get("/static/css/theme.css").get_data(as_text=True)
+        shell_css = admin_client.get("/static/css/theme.css").get_data(as_text=True)
         assert "body.cva-app-body" in shell_css
         assert "overflow: hidden" in shell_css
         assert "overflow-y: auto" in shell_css
 
-        # Viewer receives 403 on Admin-only Dataset Studio ([REQ-RCA-06])
-        assert viewer_client.get("/dataset").status_code == 403
-        assert viewer_client.get("/api/dataset/profile").status_code == 403
-
-        # 3. Authenticated Admin inspects Dataset Studio & Version Freeze Gate
-        admin_client = app.test_client()
-        _login(admin_client, "admin_test", "SyntheticAdminPass!03")
         ds_resp = admin_client.get("/dataset")
         assert ds_resp.status_code == 200
         ds_html = ds_resp.get_data(as_text=True)

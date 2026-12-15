@@ -25,23 +25,17 @@ class _StubCocoDetector:
 
 def _write_distinct_clip(dst: Path, pattern_idx: int) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    h, w = 240, 320
+    h, w = 160, 224
     writer = cv2.VideoWriter(str(dst), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (w, h))
     assert writer.isOpened()
+    rng = np.random.default_rng(1000 + pattern_idx)
     try:
-        for f_idx in range(3):
-            if pattern_idx == 0:
-                img = np.zeros((h, w, 3), dtype=np.uint8)
-                img[:, :, 0] = np.tile(np.linspace(10, 245, w, dtype=np.uint8), (h, 1))
-            elif pattern_idx == 1:
-                img = np.zeros((h, w, 3), dtype=np.uint8)
-                img[:, :, 1] = np.tile(np.linspace(245, 10, h, dtype=np.uint8)[:, None], (1, w))
-            else:
-                yy, xx = np.mgrid[0:h, 0:w]
-                cb = (((xx // 24) + (yy // 24)) % 2 * 215 + 20).astype(np.uint8)
-                img = np.stack([cb, 235 - cb, cb], axis=-1)
-            cv2.rectangle(img, (20 + f_idx * 4, 30), (90 + f_idx * 4, 110), (220, 180, 50), -1)
-            writer.write(img)
+        img = np.zeros((h, w, 3), dtype=np.uint8)
+        for qx in range(0, w, 32):
+            for qy in range(0, h, 32):
+                col = tuple(int(v) for v in rng.integers(15, 240, size=3))
+                cv2.rectangle(img, (qx, qy), (qx + 32, qy + 32), col, -1)
+        writer.write(img)
     finally:
         writer.release()
 
@@ -64,10 +58,11 @@ class TestFreezeReviewAndVerifyE2E:
     def test_req_014_03_and_01_browser_auto_label_review_freeze_and_tamper_abort_e2e(
         self, seeded_db: str, isolated_workspace: Path
     ) -> None:
+        # 25 distinct clips (1 frame each) -> exact 64/20/16 segment split (16 train / 5 val / 4 test) across day/glare/night
+        cond_cycle = ("day", "glare", "night")
         clips = [
-            "data/datasets/video_records/2026-12-01_am/gate_c01.mp4",
-            "data/datasets/video_records/2026-12-02_pm/gate_c02.mp4",
-            "data/datasets/video_records/2026-12-03_night/gate_c03.mp4",
+            f"data/datasets/video_records/2026-12-0{(i % 3) + 1}_{cond_cycle[i % 3]}/gate_c{i + 1:02d}.mp4"
+            for i in range(25)
         ]
         for idx, rel in enumerate(clips):
             _write_distinct_clip(isolated_workspace / rel, idx)
@@ -93,13 +88,14 @@ class TestFreezeReviewAndVerifyE2E:
             assert "acceptFrameReviewBtn" in ann_html
 
             all_extracted: list[str] = []
-            for cond, rel in zip(("day", "glare", "night"), clips):
+            for idx, rel in enumerate(clips):
+                cond = cond_cycle[idx % 3]
                 r = client.post(
                     "/api/annotate/extract",
                     json={
                         "video_path": rel,
                         "native_fps": 10.0,
-                        "sample_fps": 5.0,
+                        "sample_fps": 10.0,
                         "camera_prefix": "gateA",
                         "condition": cond,
                     },
@@ -135,26 +131,32 @@ class TestFreezeReviewAndVerifyE2E:
             assert blocked_freeze.status_code == 400
             assert "review" in blocked_freeze.get_json()["error"].lower()
 
-            # 2. Viewer RBAC cannot mark frames reviewed (403)
-            v_client = app.test_client()
-            v_csrf = _login(v_client, "synthetic_viewer", "SyntheticViewer!2026")
+            # 2. Unauthenticated callers cannot mark frames reviewed (401 under ADR-0006 Admin-only RBAC)
+            unauth_client = app.test_client()
+            u_csrf = extract_csrf_token(unauth_client.get("/login").get_data(as_text=True))
             assert (
-                v_client.post(
+                unauth_client.post(
                     "/api/annotate/review",
                     json={"images": all_extracted, "reviewed": True},
-                    headers={"X-CSRF-Token": v_csrf},
+                    headers={"X-CSRF-Token": u_csrf},
                 ).status_code
-                == 403
+                == 401
             )
 
-            # 3. Admin marks frames reviewed via /api/annotate/review -> freeze succeeds!
-            rev_r = client.post(
-                "/api/annotate/review",
-                json={"images": all_extracted, "reviewed": True},
-                headers=headers,
-            )
-            assert rev_r.status_code == 200
-            assert rev_r.get_json()["reviewed_count"] == len(all_extracted)
+            # 3. Admin individually saves human-reviewed boxes via /api/annotate/save (SPEC-016: bulk review marks bulk_accepted, individual review satisfies thesis val/test freeze)
+            for fname in all_extracted:
+                save_r = client.post(
+                    "/api/annotate/save",
+                    json={
+                        "image_name": fname,
+                        "boxes": [
+                            {"class_id": 2, "xc": 0.30, "yc": 0.48, "w": 0.30, "h": 0.47},
+                            {"class_id": 0, "xc": 0.675, "yc": 0.54, "w": 0.15, "h": 0.48},
+                        ],
+                    },
+                    headers=headers,
+                )
+                assert save_r.status_code == 200
 
             ok_freeze = client.post(
                 f"/api/datasets/{ds_id}/freeze", json={}, headers=headers

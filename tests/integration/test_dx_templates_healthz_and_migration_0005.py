@@ -100,31 +100,22 @@ class TestDxTemplatesHealthzAndMigration0005:
         assert not_found.status_code == 404
         assert "404" in not_found.get_data(as_text=True)
 
-        # Render remaining domain templates: auth/login.html + errors/{403,413,500}.html
+        # Render remaining domain templates: auth/login.html + ADR-0006 unauth redirect + errors/{403,413,500}.html
         unauth_client = flask_app.test_client()
         login_resp = unauth_client.get("/login")
         assert login_resp.status_code == 200
-        csrf_tok = login_resp.get_data(as_text=True).split('name="csrf-token" content="', 1)[1].split('"', 1)[0]
-        viewer_login = unauth_client.post(
-            "/login",
-            data={
-                "username": "synthetic_viewer",
-                "password": "SyntheticViewer!2026",
-                "csrf_token": csrf_tok,
-            },
-            follow_redirects=True,
-        )
-        assert viewer_login.status_code == 200
-        forbidden_resp = unauth_client.get("/admin/users")
-        assert forbidden_resp.status_code == 403
-        assert "403" in forbidden_resp.get_data(as_text=True)
+        redir_resp = unauth_client.get("/admin/users")
+        assert redir_resp.status_code == 302
+        assert "/login" in (redir_resp.headers.get("Location") or "")
+        assert unauth_client.get("/api/admin/users").status_code == 401
 
         from flask import render_template
 
-        with flask_app.test_request_context("/vault"):
+        with flask_app.test_request_context("/admin/users"):
+            html_403 = render_template("errors/403.html", error_message="Admin access required")
             html_413 = render_template("errors/413.html", error_message="Payload too large")
             html_500 = render_template("errors/500.html", error_message="Internal error")
-            assert "413" in html_413 and "500" in html_500
+            assert "403" in html_403 and "413" in html_413 and "500" in html_500
 
         dataset_html = (templates_dir / "data_studio" / "dataset.html").read_text(encoding="utf-8")
         assert "cva dataset augment-weather" in dataset_html

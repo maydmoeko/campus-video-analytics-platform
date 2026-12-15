@@ -82,6 +82,9 @@ class ModelRoutingService:
             "promotion_gates": {
                 "require_passing_gate": lc.promotion_gates.require_passing_gate,
                 "min_map50": lc.promotion_gates.min_map50,
+                "min_mota": lc.promotion_gates.min_mota,
+                "min_idf1": lc.promotion_gates.min_idf1,
+                "max_id_switch_rate": lc.promotion_gates.max_id_switch_rate,
                 "min_counting_accuracy_pct": lc.promotion_gates.min_counting_accuracy_pct,
                 "min_live_fps": lc.promotion_gates.min_live_fps,
             },

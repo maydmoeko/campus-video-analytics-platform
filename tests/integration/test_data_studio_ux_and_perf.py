@@ -136,20 +136,6 @@ def data_ux_env(tmp_path: Path):
             password_plaintext="UxAdminPass!99",
             role_name="Admin",
         )
-        ensure_user(
-            session,
-            username="ux_operator",
-            email="ux_operator@ucsy.local",
-            password_plaintext="UxOperatorPass!99",
-            role_name="Operator",
-        )
-        ensure_user(
-            session,
-            username="ux_viewer",
-            email="ux_viewer@ucsy.local",
-            password_plaintext="UxViewerPass!99",
-            role_name="Viewer",
-        )
 
     app = create_app({"TESTING": True, "DATABASE_URL": db_url, "REPO_ROOT": str(ws)})
     yield app, ws, clip1_rel, c6_day
@@ -164,14 +150,13 @@ class TestSpec007DataStudioUXAndPerf:
         """`[REQ-007-01]` Bulk scan groups raw clips by folder idempotently under Admin RBAC and upgrades Videos UI."""
         app, _ws, clip1_rel, _c6_day = data_ux_env
 
-        # Non-admin roles blocked (403)
-        for uname, pwd in (("ux_viewer", "UxViewerPass!99"), ("ux_operator", "UxOperatorPass!99")):
-            c = app.test_client()
-            csrf = _login(c, uname, pwd)
-            assert (
-                c.post("/api/data/sessions/scan", json={}, headers={"X-CSRF-Token": csrf}).status_code
-                == 403
-            )
+        # Unauthenticated blocked (401 under ADR-0006 Admin-only RBAC)
+        unauth_c = app.test_client()
+        u_csrf = _CSRF_RE.search(unauth_c.get("/login").get_data(as_text=True)).group(1)
+        assert (
+            unauth_c.post("/api/data/sessions/scan", json={}, headers={"X-CSRF-Token": u_csrf}).status_code
+            == 401
+        )
 
         a_client = app.test_client()
         a_csrf = _login(a_client, "ux_admin", "UxAdminPass!99")
@@ -213,10 +198,9 @@ class TestSpec007DataStudioUXAndPerf:
         app, ws, clip1_rel, c6_day = data_ux_env
         runtime = app.extensions["dashboard_runtime"]
 
-        # Viewer blocked (403)
+        # Unauthenticated blocked (401 under ADR-0006 Admin-only RBAC)
         v_client = app.test_client()
-        _login(v_client, "ux_viewer", "UxViewerPass!99")
-        assert v_client.get(f"/api/vault/thumb?path={clip1_rel}").status_code == 403
+        assert v_client.get(f"/api/vault/thumb?path={clip1_rel}").status_code == 401
 
         a_client = app.test_client()
         _login(a_client, "ux_admin", "UxAdminPass!99")

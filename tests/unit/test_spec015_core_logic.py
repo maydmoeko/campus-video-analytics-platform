@@ -29,15 +29,23 @@ from video_analytics.storage.session import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _write_fps_clip(dst: Path, *, fps: float, frames: int = 12, size: tuple[int, int] = (640, 360)) -> None:
+def _write_fps_clip(dst: Path, *, fps: float, frames: int = 12, size: tuple[int, int] = (640, 360), seed: int = 1) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     w, h = size
     writer = cv2.VideoWriter(str(dst), cv2.VideoWriter_fourcc(*"mp4v"), float(fps), (w, h))
     assert writer.isOpened()
+    rng = np.random.default_rng(seed)
     try:
         for idx in range(frames):
             img = np.full((h, w, 3), 40 + (idx * 7) % 160, dtype=np.uint8)
-            cv2.rectangle(img, (40 + idx * 10, 80), (140 + idx * 10, 200), (80, 180, 240), -1)
+            bx = 40 + (idx * 37) % max(40, w - 160)
+            by = 40 + (idx * 53) % max(40, h - 140)
+            cv2.rectangle(img, (bx, by), (bx + 100, by + 90), (80, 180, 240), -1)
+            # Distinct low-freq quadrant tones so frames have unique dHash across long clips
+            for qx in range(0, w, w // 4):
+                for qy in range(0, h, h // 4):
+                    col = tuple(int(v) for v in rng.integers(20, 235, size=3))
+                    cv2.rectangle(img, (qx, qy), (qx + w // 8, qy + h // 8), col, -1)
             writer.write(img)
     finally:
         writer.release()
@@ -123,9 +131,11 @@ class TestSpec015CoreLogic:
         assert by_path[clip_15]["extracted_frames_count"] >= 5
 
     def test_req_015_05_zero_box_auto_label_persists_label_file_and_missing_weights_clean_error(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """`[REQ-015-05]` 0-box COCO auto-label writes `.txt` (`has_label_file=True`) and missing custom weights fail cleanly."""
+        import sys
+
         ws = tmp_path / "ws"
         shutil.copytree(REPO_ROOT / "configs", ws / "configs")
         clip_rel = "data/raw/video_records/2026-11-21_am/empty_road.mp4"
@@ -151,10 +161,15 @@ class TestSpec015CoreLogic:
             assert item["box_count"] == 0
             assert item["is_hard_negative"] is True
 
-        # Missing custom fine-tuned weights path must raise actionable FileNotFoundError without CWD pollution
+        # Missing custom fine-tuned weights path must raise actionable FileNotFoundError
+        # both with and without optional `[ml]` (`ultralytics`) installed, without CWD pollution
         base_cfg = load_model_config(REPO_ROOT / "configs" / "model.yaml")
         missing_cfg = replace(base_cfg, weights_path="models/weights/nonexistent_custom_gateA.pt")
         det = YOLODetector(missing_cfg, repo_root=ws)
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "ultralytics", None)
+            with pytest.raises(FileNotFoundError, match="nonexistent_custom_gateA.pt"):
+                det.detect(np.zeros((160, 160, 3), dtype=np.uint8))
         with pytest.raises(FileNotFoundError, match="nonexistent_custom_gateA.pt"):
             det.detect(np.zeros((160, 160, 3), dtype=np.uint8))
 
@@ -207,6 +222,20 @@ class TestSpec015CoreLogic:
         for sp_name, rows in splits.items():
             (ds_dir / "splits" / f"{sp_name}.txt").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
+        import json
+
+        (ds_dir / "annotations_meta.json").write_text(
+            json.dumps(
+                {
+                    "frames": {
+                        p.name: {"label_source": "human", "reviewed": True}
+                        for p in (p_tr, p_va, p_te)
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
         # Stationary-CCTV with distinct local traffic MUST pass anti-leakage & freeze cleanly!
         check_ok = validate_split_anti_leakage(splits, repo_root=ws, max_hamming=4)
         assert check_ok["cross_split_dhash_pairs"] == []
@@ -226,34 +255,36 @@ class TestSpec015CoreLogic:
         shutil.copytree(REPO_ROOT / "configs", ws / "configs")
         clip_a = "data/raw/video_records/2026-11-22_pm/clip_night_01.mp4"
         clip_b = "data/raw/video_records/2026-11-22_pm/clip_glare_02.mp4"
-        _write_fps_clip(ws / clip_a, fps=10.0, frames=4)
-        _write_fps_clip(ws / clip_b, fps=10.0, frames=4)
+        # 16 segments in clip_a + 10 segments in clip_b spaced >= 12s apart (satisfies >=10s split boundary gap & exact 64/20/16 across 25 labeled frames)
+        _write_fps_clip(ws / clip_a, fps=1.0, frames=16 * 12, seed=101)
+        _write_fps_clip(ws / clip_b, fps=1.0, frames=10 * 12, seed=202)
 
         svc = AnnotationStudioService(repo_root=ws)
-        ext_a = svc.extract_clip_batch(clip_a, native_fps=10.0, sample_fps=5.0, condition="night")
-        ext_b = svc.extract_clip_batch(clip_b, native_fps=10.0, sample_fps=5.0, condition="glare")
+        ext_a = svc.extract_clip_batch(clip_a, native_fps=1.0, sample_fps=1.0 / 12.0, condition="night")
+        ext_b = svc.extract_clip_batch(clip_b, native_fps=1.0, sample_fps=1.0 / 12.0, condition="glare")
 
-        # Label 2 frames from clip_a and 1 frame from clip_b; leave 2nd frame of clip_b unlabeled!
+        # Label all 16 frames from clip_a and 9 frames from clip_b (25 labeled across 25 12s segments -> exact 64/20/16); leave last frame of clip_b unlabeled!
         for fname in ext_a["extracted_images"]:
             svc.save_frame_annotations(
                 fname,
                 boxes=[{"class_id": 2, "xc": 0.5, "yc": 0.5, "w": 0.2, "h": 0.2}],
                 condition="night",
             )
-        svc.save_frame_annotations(
-            ext_b["extracted_images"][0],
-            boxes=[{"class_id": 0, "xc": 0.4, "yc": 0.6, "w": 0.1, "h": 0.25}],
-            condition="glare",
-        )
-        unlabeled_fname = ext_b["extracted_images"][1]
+        for fname in ext_b["extracted_images"][:-1]:
+            svc.save_frame_annotations(
+                fname,
+                boxes=[{"class_id": 0, "xc": 0.4, "yc": 0.6, "w": 0.1, "h": 0.25}],
+                condition="glare",
+            )
+        unlabeled_fname = ext_b["extracted_images"][-1]
 
-        res = svc.finalize_splits_and_profile()
-        assert res["total_images"] == 3
+        res = svc.finalize_splits_and_profile(segment_seconds=12, boundary_trim_seconds=0)
+        assert res["total_images"] == 25
         assert res["excluded_unlabeled_count"] == 1
         assert unlabeled_fname in res["unlabeled_images"]
         assert res["clip_group_count"] == 2
         assert res["split_guidance"] is not None
-        assert "3" in res["split_guidance"]
+        assert "10 sampled time segments" in res["split_guidance"]
 
         # Verify condition tags are preserved in profile_report.json (never 'unspecified')
         prof = svc.dataset_dir / "profile_report.json"
@@ -298,6 +329,22 @@ class TestSpec015CoreLogic:
         (ds_dir / "data.yaml").write_text(
             "path: data/datasets/campus6\ntrain: splits/train.txt\nval: splits/val.txt\ntest: splits/test.txt\n"
             "names: {0: person, 1: bicycle, 2: car, 3: motorcycle, 4: bus, 5: truck}\n",
+            encoding="utf-8",
+        )
+        import json
+
+        (ds_dir / "annotations_meta.json").write_text(
+            json.dumps(
+                {
+                    "frames": {
+                        f"gateA_20220517_c0{idx}_day_f000001.jpg": {
+                            "label_source": "human",
+                            "reviewed": True,
+                        }
+                        for idx in (1, 2, 3)
+                    }
+                }
+            ),
             encoding="utf-8",
         )
         freeze_dataset_version(ds_dir, repo_root=ws, snapshot_on_freeze=True)

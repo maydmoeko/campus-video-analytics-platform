@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from video_analytics.common.config import (
@@ -10,11 +11,16 @@ from video_analytics.common.config import (
     ConfigValidationError,
     load_model_config,
 )
+from video_analytics.common.hardware import detect_host_hardware
 from video_analytics.dashboard.services.context import ServiceContext
 from video_analytics.dashboard.services.routing_service import ModelRoutingService
 from video_analytics.dashboard.services.session_service import VideoSessionService
+from video_analytics.dataset.count_events import load_expected_counts_from_csv
 from video_analytics.detection.yolo_detector import DetectorProtocol, YOLODetector
-from video_analytics.evaluation.gate_runner import GateEvaluationRunner
+from video_analytics.evaluation.gate_runner import (
+    GateEvaluationRunner,
+    load_mot11_gt_sequence,
+)
 from video_analytics.evaluation.thesis_export import summarize_experiment_runs
 from video_analytics.storage.repositories import AnalyticsRepository
 
@@ -76,11 +82,38 @@ class EvaluationService:
             "available_clips": self.sessions.list_available_clips(),
         }
 
+    def _list_repo_gt_files(self) -> tuple[list[str], list[str]]:
+        """Discover local MOT 1.1 `gt.txt` files and `counts/*.csv` sidecars inside `repo_root`."""
+        root = self.ctx.repo_root.resolve()
+        mot_dir = root / "data" / "tracking_gt"
+        mot_files: list[str] = []
+        if mot_dir.is_dir():
+            for p in sorted(mot_dir.rglob("*.txt")):
+                if p.is_file():
+                    mot_files.append(p.relative_to(root).as_posix())
+        counts_dir = self.ctx.paths.campus6_dir / "counts"
+        csv_files: list[str] = []
+        if counts_dir.is_dir():
+            for p in sorted(counts_dir.glob("*.csv")):
+                if p.is_file():
+                    csv_files.append(p.relative_to(root).as_posix())
+        return mot_files, csv_files
+
+    def _resolve_confined_repo_file(self, rel_path: str, *, label: str) -> Path:
+        root = self.ctx.repo_root.resolve()
+        cand = (root / str(rel_path).strip()).resolve()
+        if root not in cand.parents or not cand.is_file():
+            raise ConfigValidationError(f"{label} must be an existing file inside the workspace.")
+        return cand
+
     def load_evaluation_context(self) -> dict[str, Any]:
         """Lightweight evaluation context omitting unused `eval_runs` queries."""
+        mot_files, csv_files = self._list_repo_gt_files()
         return {
             "routing_ctx": self.routing.get_model_routing_context(),
             "available_clips": self.sessions.list_available_clips(),
+            "available_tracking_gts": mot_files,
+            "available_count_csvs": csv_files,
         }
 
     def run_testing_gates(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -118,8 +151,15 @@ class EvaluationService:
         )
         raw_expected = payload.get("expected_counts") or []
         expected_map: dict[tuple[int, str], int] | None = None
+        raw_count_csv = str(payload.get("count_events_csv") or "").strip()
+        if raw_count_csv:
+            csv_abs = self._resolve_confined_repo_file(raw_count_csv, label="count_events_csv")
+            try:
+                expected_map = load_expected_counts_from_csv(csv_abs)
+            except ValueError as exc:
+                raise ConfigValidationError(str(exc)) from exc
         if isinstance(raw_expected, list) and raw_expected:
-            expected_map = {}
+            expected_map = dict(expected_map or {})
             for item in raw_expected:
                 cid = int(item["class_id"])
                 direction = str(item["direction"]).upper()
@@ -127,7 +167,11 @@ class EvaluationService:
 
         raw_seq_gt = payload.get("sequence_gt_tracks")
         seq_gt_tracks: list[list[tuple[int, int, tuple[float, float, float, float]]]] | None = None
-        if isinstance(raw_seq_gt, list) and raw_seq_gt:
+        raw_mot_path = str(payload.get("tracking_gt_path") or "").strip()
+        if raw_mot_path:
+            mot_abs = self._resolve_confined_repo_file(raw_mot_path, label="tracking_gt_path")
+            seq_gt_tracks = load_mot11_gt_sequence(mot_abs)
+        elif isinstance(raw_seq_gt, list) and raw_seq_gt:
             seq_gt_tracks = [
                 [
                     (
@@ -145,6 +189,16 @@ class EvaluationService:
                 for frame_items in raw_seq_gt
             ]
 
+        raw_max_frames = payload.get("max_frames")
+        max_frames_val: int | None = None
+        if raw_max_frames not in (None, ""):
+            try:
+                max_frames_val = max(1, int(raw_max_frames))
+            except (TypeError, ValueError) as exc:
+                raise ConfigValidationError("max_frames must be a positive integer.") from exc
+
+        exp_code_raw = str(payload.get("experiment_code") or "").strip().upper() or None
+        host_hw = detect_host_hardware()
         runner = GateEvaluationRunner(
             session_factory=self.ctx.session_factory,
             repo_root=self.ctx.repo_root,
@@ -159,6 +213,9 @@ class EvaluationService:
             expected_counts=expected_map,
             clip_ref=clip_ref,
             native_fps=native_fps,
+            max_frames=max_frames_val,
+            experiment_code=exp_code_raw,
+            gpu_name=host_hw.gpu_name,
             photometric=self.ctx.orchestrator.photometric,
             roi_polygon_norm=self.ctx.orchestrator.roi_polygon_norm,
             min_box_area_px=self.ctx.orchestrator.min_box_area_px,

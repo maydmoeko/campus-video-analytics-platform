@@ -823,6 +823,23 @@ class TestCleanArchitectureAndDxUnit:
             assert prof["total_images"] == 3
             assert prof["total_boxes"] == 3
 
+            # SPEC-016 requires individual human review metadata on val/test frames prior to freeze
+            (ds_target / "annotations_meta.json").write_text(
+                json.dumps(
+                    {
+                        "frames": {
+                            f"{stem}.jpg": {"label_source": "human", "reviewed": True}
+                            for stem in (
+                                "gateA_20220517_c01_f000001",
+                                "gateA_20220518_c02_f000001",
+                                "gateA_20220519_c03_f000001",
+                            )
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
             frozen = freeze_dataset_version(ds_target)  # repo_root omitted!
             assert frozen["dataset_dir"] == expected_rel
             assert frozen["total_images"] == 3
@@ -844,6 +861,21 @@ class TestCleanArchitectureAndDxUnit:
         assert resolve_dataset_repo_root(bare_ds) == bare_ws.resolve()
         ingest_yolo_export(export_dir, bare_ds)
         assert profile_dataset(bare_ds)["total_images"] == 3
+        (bare_ds / "annotations_meta.json").write_text(
+            json.dumps(
+                {
+                    "frames": {
+                        f"{stem}.jpg": {"label_source": "human", "reviewed": True}
+                        for stem in (
+                            "gateA_20220517_c01_f000001",
+                            "gateA_20220518_c02_f000001",
+                            "gateA_20220519_c03_f000001",
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
         assert freeze_dataset_version(bare_ds)["dataset_dir"] == "data/datasets/campus6"
         assert augment_train_split_all_weather(bare_ds, conditions=("rain",))["generated_images"] >= 1
 
@@ -893,6 +925,21 @@ class TestCleanArchitectureAndDxUnit:
             assert resolve_dataset_repo_root(sym_ds) == sym_ws.resolve()
             ingest_yolo_export(export_dir, sym_ds, repo_root=sym_ws)
             assert profile_dataset(sym_ds)["total_images"] == 3
+            (sym_ds / "annotations_meta.json").write_text(
+                json.dumps(
+                    {
+                        "frames": {
+                            f"{stem}.jpg": {"label_source": "human", "reviewed": True}
+                            for stem in (
+                                "gateA_20220517_c01_f000001",
+                                "gateA_20220518_c02_f000001",
+                                "gateA_20220519_c03_f000001",
+                            )
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
             assert freeze_dataset_version(sym_ds)["dataset_dir"] == "data/datasets/campus6"
             assert (
                 augment_train_split_all_weather(sym_ds, conditions=("fog",))["generated_images"]

@@ -198,3 +198,30 @@ def count_sidecar_manifest(counts_dir: Path) -> list[dict[str, Any]]:
                 }
             )
     return rows
+
+
+def load_expected_counts_from_csv(csv_path: Path) -> dict[tuple[int, str], int]:
+    """Aggregate manual directional ground-truth counts `{(class_id, direction): count}` from a sidecar CSV (`[REQ-018-05]`)."""
+    from video_analytics.common.config import EXPECTED_CAMPUS_CLASSES
+
+    path = Path(csv_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Count-events CSV not found: {path}")
+    name_to_id = {name.lower(): int(cid) for cid, name in EXPECTED_CAMPUS_CLASSES.items()}
+    raw = path.read_text(encoding="utf-8-sig")
+    reader = csv.DictReader(io.StringIO(raw, newline=""), strict=True)
+    if reader.fieldnames is None or tuple(reader.fieldnames) != CSV_FIELDS:
+        raise ValueError(f"Count-events CSV header must be exactly: {','.join(CSV_FIELDS)}")
+    totals: dict[tuple[int, str], int] = {}
+    for row_no, row in enumerate(reader, start=2):
+        if None in row or any(row.get(field) is None for field in CSV_FIELDS):
+            raise ValueError(f"Count-events CSV row {row_no} has invalid columns.")
+        cname = str(row["class"]).strip().lower()
+        if cname not in name_to_id:
+            raise ValueError(f"Count-events CSV row {row_no} has unknown class {cname!r}.")
+        direction = str(row["direction"]).strip().upper()
+        if direction not in VALID_DIRECTIONS:
+            raise ValueError(f"Count-events CSV row {row_no} direction must be IN or OUT.")
+        key = (name_to_id[cname], direction)
+        totals[key] = totals.get(key, 0) + 1
+    return totals

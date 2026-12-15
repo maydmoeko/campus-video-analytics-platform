@@ -108,6 +108,20 @@ class YOLODetector:
     def _ensure_loaded(self) -> None:
         if self._model is not None:
             return
+
+        weights_file = self._repo_root / self.config.weights_path
+        is_official_scale = (
+            self.config.scale in VALID_YOLO_SCALES
+            and weights_file.name == f"{self.config.scale}.pt"
+        )
+        if weights_file.is_file() or is_official_scale:
+            target_weights = str(weights_file)
+        else:
+            raise FileNotFoundError(
+                f"Detector weights file not found at {self.config.weights_path!r}. "
+                "Place the .pt checkpoint under models/weights/ or select a cached model."
+            )
+
         try:
             from ultralytics import YOLO
         except ModuleNotFoundError as exc:
@@ -116,21 +130,8 @@ class YOLODetector:
                 "Install GPU/ML extras via `make install-ml` or `pip install -e '.[ml]'`."
             ) from exc
 
-        weights_file = self._repo_root / self.config.weights_path
-        is_official_scale = (
-            self.config.scale in VALID_YOLO_SCALES
-            and weights_file.name == f"{self.config.scale}.pt"
-        )
-        if weights_file.is_file():
-            target_weights = str(weights_file)
-        elif is_official_scale:
+        if is_official_scale and not weights_file.is_file():
             weights_file.parent.mkdir(parents=True, exist_ok=True)
-            target_weights = str(weights_file)
-        else:
-            raise FileNotFoundError(
-                f"Detector weights file not found at {self.config.weights_path!r}. "
-                "Place the .pt checkpoint under models/weights/ or select a cached model."
-            )
 
         try:
             self._model = YOLO(target_weights)
