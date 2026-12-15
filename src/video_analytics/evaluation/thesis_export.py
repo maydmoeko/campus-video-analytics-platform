@@ -176,24 +176,40 @@ def _fmt_num(val: Any, decimals: int = 3) -> str:
         return _latex_escape(val)
 
 
+def _infer_hardware_caption(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Derive a truthful hardware caption from recorded rows instead of hardcoding a GPU (`[REQ-018-06]`)."""
+    gpus = []
+    for r in rows:
+        g = str(r.get("gpu") or "").strip()
+        if g and g not in gpus:
+            gpus.append(g)
+    if len(gpus) == 1:
+        return f"E1--E4 Quantitative Evaluation Summary ({gpus[0]})"
+    if len(gpus) > 1:
+        return f"E1--E4 Quantitative Evaluation Summary ({'; '.join(gpus[:2])})"
+    return "E1--E4 Quantitative Evaluation Summary"
+
+
 def export_experiments_latex(
     rows: Sequence[Mapping[str, Any]],
     *,
-    caption: str = "E1--E4 Quantitative Evaluation Summary (NVIDIA GTX 1080 FP32)",
+    caption: str | None = None,
     label: str = "tab:experiments_summary",
 ) -> str:
-    """Render DB-backed E1-E4 rows into a publication-ready `booktabs` LaTeX table."""
+    """Render DB-backed E1-E4 rows into a publication-ready IEEE `booktabs` LaTeX table (`[REQ-018-06]`)."""
+    eff_caption = caption if caption is not None else _infer_hardware_caption(rows)
     lines: list[str] = [
         r"\begin{table}[t]",
         r"\centering",
-        f"\\caption{{{_latex_escape(caption)}}}",
+        f"\\caption{{{_latex_escape(eff_caption)}}}",
         f"\\label{{{label}}}",
         r"\resizebox{\textwidth}{!}{%",
-        r"\begin{tabular}{llllrrrrrrrrl}",
+        r"\begin{tabular}{llllrrrrrrrrrrrrrrl}",
         r"\toprule",
         (
-            r"Exp & Detector & Split & Runtime & mAP@0.5 & $\mathrm{AP}_S$ & $\mathrm{AP}_L$ "
-            r"& MOTA (\%) & IDF1 (\%) & Count Acc (\%) & FPS & p50/p95/p99 (ms) & Hash \\"
+            r"Exp & Detector & Split & Runtime & P & R & F1 & mAP@0.5 & mAP@0.5:0.95 "
+            r"& $\mathrm{AP}_S$ & $\mathrm{AP}_M$ & $\mathrm{AP}_L$ "
+            r"& MOTA (\%) & IDF1 (\%) & IDSW (\%) & Count Acc (\%) & FPS & p50/p95/p99 (ms) & Hash \\"
         ),
         r"\midrule",
     ]
@@ -209,16 +225,96 @@ def export_experiments_latex(
             _latex_escape(f"{r.get('model_name', '-')} ({r.get('model_version', '-')})"),
             _latex_escape(r.get("split_name", "-")),
             _latex_escape(r.get("runtime_backend", "pytorch")),
+            _fmt_num(r.get("precision"), 3),
+            _fmt_num(r.get("recall"), 3),
+            _fmt_num(r.get("f1_score"), 3),
             _fmt_num(r.get("map_50"), 3),
+            _fmt_num(r.get("map_50_95"), 3),
             _fmt_num(r.get("ap_small"), 3),
+            _fmt_num(r.get("ap_medium"), 3),
             _fmt_num(r.get("ap_large"), 3),
             _fmt_num(r.get("mota"), 2),
             _fmt_num(r.get("idf1"), 2),
+            _fmt_num(r.get("id_switch_rate"), 2),
             _fmt_num(r.get("counting_accuracy_pct"), 2),
             _fmt_num(r.get("avg_fps"), 1),
             lat_bundle,
             _latex_escape(short_hash),
         ]
+        lines.append(" & ".join(cells) + r" \\")
+    lines.extend(
+        [
+            r"\bottomrule",
+            r"\end{tabular}%",
+            r"}",
+            r"\end{table}",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def export_per_class_latex(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    caption: str = "Per-Class Detection Performance on UCSY Gate A Test Split",
+    label: str = "tab:per_class_detection",
+) -> str:
+    """Render per-class detection metrics (`evaluation_metrics_by_class`) into IEEE `booktabs` LaTeX (`[REQ-018-06]`)."""
+    lines: list[str] = [
+        r"\begin{table}[t]",
+        r"\centering",
+        f"\\caption{{{_latex_escape(caption)}}}",
+        f"\\label{{{label}}}",
+        r"\begin{tabular}{lrrrrr}",
+        r"\toprule",
+        r"Class & Precision & Recall & F1 & mAP@0.5 & mAP@0.5:0.95 \\",
+        r"\midrule",
+    ]
+    for r in rows:
+        cname = str(r.get("class_name") or r.get("class_id") or "-")
+        cells = [
+            _latex_escape(cname),
+            _fmt_num(r.get("precision"), 3),
+            _fmt_num(r.get("recall"), 3),
+            _fmt_num(r.get("f1_score"), 3),
+            _fmt_num(r.get("map_50"), 3),
+            _fmt_num(r.get("map_50_95"), 3),
+        ]
+        lines.append(" & ".join(cells) + r" \\")
+    lines.extend(
+        [
+            r"\bottomrule",
+            r"\end{tabular}",
+            r"\end{table}",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def export_confusion_matrix_latex(
+    labels: Sequence[str],
+    matrix: Sequence[Sequence[int]],
+    *,
+    caption: str = "Detection Confusion Matrix (Rows: Ground Truth, Columns: Predicted)",
+    label: str = "tab:confusion_matrix",
+) -> str:
+    """Render a `C+1 x C+1` confusion matrix into IEEE `booktabs` LaTeX (`[REQ-018-06]`)."""
+    col_spec = "l" + ("r" * len(labels))
+    header = "GT \\textbackslash\\ Pred & " + " & ".join(_latex_escape(lb) for lb in labels) + r" \\"
+    lines: list[str] = [
+        r"\begin{table}[t]",
+        r"\centering",
+        f"\\caption{{{_latex_escape(caption)}}}",
+        f"\\label{{{label}}}",
+        r"\resizebox{\textwidth}{!}{%",
+        f"\\begin{{tabular}}{{{col_spec}}}",
+        r"\toprule",
+        header,
+        r"\midrule",
+    ]
+    for idx, row_label in enumerate(labels):
+        row_vals = matrix[idx] if idx < len(matrix) else [0] * len(labels)
+        cells = [_latex_escape(row_label)] + [str(int(v)) for v in row_vals]
         lines.append(" & ".join(cells) + r" \\")
     lines.extend(
         [

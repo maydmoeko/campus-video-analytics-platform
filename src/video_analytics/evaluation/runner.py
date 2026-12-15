@@ -314,6 +314,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config-hash", default=None)
     parser.add_argument("--gpu", default=None)
     parser.add_argument("--tracking-gt", default=None)
+    parser.add_argument("--count-events-csv", default=None)
+    parser.add_argument("--max-frames", type=int, default=None)
+    parser.add_argument("--anchor-mode", choices=["centroid", "bottom_center"], default=None)
+    parser.add_argument("--hysteresis-px", type=float, default=None)
+    parser.add_argument("--confirm-frames", type=int, default=None)
     parser.add_argument("--precision", type=float, default=None)
     parser.add_argument("--recall", type=float, default=None)
     parser.add_argument("--f1", type=float, default=None)
@@ -401,7 +406,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         if args.auto_eval:
+            from video_analytics.dataset.count_events import load_expected_counts_from_csv
             from video_analytics.detection import YOLODetector
+            from video_analytics.detection.photometric import PhotometricPreconditioner
             from video_analytics.evaluation.gate_runner import (
                 GateEvaluationRunner,
                 load_mot11_gt_sequence,
@@ -417,14 +424,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 replace(base_mcfg, scale=det_scale, weights_path=det_weights, half=False),
                 repo_root=eff_root,
             )
-            expected_map = {
-                (cc.class_id, cc.direction): cc.manual_ground_truth_count
-                for cc in count_checks
-            } or None
+            expected_map: dict[tuple[int, str], int] = {}
+            if args.count_events_csv:
+                expected_map.update(load_expected_counts_from_csv(Path(args.count_events_csv)))
+            for cc in count_checks:
+                expected_map[(cc.class_id, cc.direction)] = cc.manual_ground_truth_count
+
             seq_gt_tracks = (
                 load_mot11_gt_sequence(args.tracking_gt) if args.tracking_gt else None
             )
             resolved_gpu = args.gpu or detect_host_hardware().gpu_name
+            photometric = PhotometricPreconditioner.from_config(lc_cfg.photometric)
             runner = GateEvaluationRunner(
                 session_factory=factory,
                 repo_root=eff_root,
@@ -436,98 +446,107 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tracker_model_id=trk_id,
                 camera_id=cam_id,
                 sequence_gt_tracks=seq_gt_tracks,
-                expected_counts=expected_map,
+                expected_counts=expected_map or None,
                 clip_ref=args.clip_ref,
                 native_fps=args.native_fps,
+                max_frames=args.max_frames,
+                experiment_code=args.experiment,
                 gpu_name=resolved_gpu,
+                photometric=photometric,
+                roi_polygon_norm=lc_cfg.photometric.roi_polygon_normalized,
+                min_box_area_px=lc_cfg.photometric.min_box_area_px,
+                max_aspect_ratio=lc_cfg.photometric.max_aspect_ratio,
+                anchor_mode=args.anchor_mode,
+                hysteresis_px=args.hysteresis_px,
+                confirm_frames=args.confirm_frames,
                 require_thesis_ready=bool(args.thesis_evaluation),
                 allow_legacy_v1=bool(args.allow_legacy_v1),
             )
             logger.info(
-                "4-Gate Evaluation overall_passed=%s (run_id=%s, mAP50=%.4f, MOTA=%.2f%%, CountAcc=%.2f%%)",
+                "4-Gate Evaluation [%s] overall_passed=%s (run_id=%s, mAP50=%.4f, MOTA=%.2f%%, CountAcc=%.2f%%)",
+                args.experiment,
                 report["overall_passed"],
                 report["evaluation_run_id"],
                 report["gate_t2"]["overall"]["map_50"],
                 report["gate_t3"]["mota"],
                 report["gate_t4"]["counting_accuracy_pct"],
             )
-            return 0
+        else:
+            with session_scope(factory) as session:
+                repo = AnalyticsRepository(session)
+                dataset_id: int | None = None
+                if args.dataset_yaml:
+                    ds = repo.get_or_create_dataset_by_yaml(str(args.dataset_yaml))
+                    dataset_id = int(ds.dataset_id)
+                    if ds.status == "frozen":
+                        ds_yaml_abs = (eff_root / str(args.dataset_yaml)).resolve()
+                        ds_dir = ds_yaml_abs.parent
+                        if not ds.manifest_sha256:
+                            raise ValueError(f"Frozen dataset_id={ds.dataset_id} has no manifest_sha256.")
+                        verify_dataset_manifest(
+                            ds_dir,
+                            expected_sha256=str(ds.manifest_sha256),
+                            repo_root=eff_root,
+                            require_thesis_grade=bool(args.thesis_evaluation),
+                            allow_legacy_v1=bool(args.allow_legacy_v1),
+                        )
+                    elif args.thesis_evaluation:
+                        raise ValueError("Thesis evaluation requires a frozen dataset.")
+                    elif args.verify_manifest:
+                        ds_dir = (eff_root / str(args.dataset_yaml)).resolve().parent
+                        verify_dataset_manifest(
+                            ds_dir,
+                            repo_root=eff_root,
+                            allow_legacy_v1=bool(args.allow_legacy_v1),
+                        )
 
-        with session_scope(factory) as session:
-            repo = AnalyticsRepository(session)
-            dataset_id: int | None = None
-            if args.dataset_yaml:
-                ds = repo.get_or_create_dataset_by_yaml(str(args.dataset_yaml))
-                dataset_id = int(ds.dataset_id)
-                if ds.status == "frozen":
-                    ds_yaml_abs = (eff_root / str(args.dataset_yaml)).resolve()
-                    ds_dir = ds_yaml_abs.parent
-                    if not ds.manifest_sha256:
-                        raise ValueError(f"Frozen dataset_id={ds.dataset_id} has no manifest_sha256.")
-                    verify_dataset_manifest(
-                        ds_dir,
-                        expected_sha256=str(ds.manifest_sha256),
-                        repo_root=eff_root,
-                        require_thesis_grade=bool(args.thesis_evaluation),
-                        allow_legacy_v1=bool(args.allow_legacy_v1),
-                    )
-                elif args.thesis_evaluation:
-                    raise ValueError("Thesis evaluation requires a frozen dataset.")
-                elif args.verify_manifest:
-                    ds_dir = (eff_root / str(args.dataset_yaml)).resolve().parent
-                    verify_dataset_manifest(
-                        ds_dir,
-                        repo_root=eff_root,
-                        allow_legacy_v1=bool(args.allow_legacy_v1),
-                    )
-
-            ev_run = record_evaluation_run(
-                session,
-                experiment_code=args.experiment,
-                detector_model_id=det_id,
-                tracker_model_id=trk_id,
-                clip_ref=args.clip_ref,
-                clip_id=args.clip_id,
-                dataset_id=dataset_id,
-                split_name=args.split_name,
-                training_job_id=args.training_job_id,
-                gpu_name=args.gpu,
-                precision=args.precision,
-                recall=args.recall,
-                f1_score=args.f1,
-                map_50=args.map50,
-                map_50_95=args.map50_95,
-                ap_small=args.ap_small,
-                ap_medium=args.ap_medium,
-                ap_large=args.ap_large,
-                mota=args.mota,
-                mota_fp=args.mota_fp,
-                mota_fn=args.mota_fn,
-                id_switches=args.id_switches,
-                gt_tracks=args.gt_tracks,
-                idf1=args.idf1,
-                idtp=args.idtp,
-                idfp=args.idfp,
-                idfn=args.idfn,
-                avg_fps=args.fps,
-                latency_ms=args.latency_ms,
-                latency_p50_ms=args.p50_ms,
-                latency_p95_ms=args.p95_ms,
-                latency_p99_ms=args.p99_ms,
-                runtime_backend=args.runtime_backend,
-                config_hash=args.config_hash,
-                class_metrics=class_metrics,
-                count_checks=count_checks,
-            )
-            logger.info(
-                "Recorded %s EvaluationRun run_id=%d (MOTA=%s, IDF1=%s, IDSW_rate=%s, FPS=%s)",
-                ev_run.experiment_code,
-                ev_run.run_id,
-                ev_run.mota,
-                ev_run.idf1,
-                ev_run.id_switch_rate,
-                ev_run.avg_fps,
-            )
+                ev_run = record_evaluation_run(
+                    session,
+                    experiment_code=args.experiment,
+                    detector_model_id=det_id,
+                    tracker_model_id=trk_id,
+                    clip_ref=args.clip_ref,
+                    clip_id=args.clip_id,
+                    dataset_id=dataset_id,
+                    split_name=args.split_name,
+                    training_job_id=args.training_job_id,
+                    gpu_name=args.gpu,
+                    precision=args.precision,
+                    recall=args.recall,
+                    f1_score=args.f1,
+                    map_50=args.map50,
+                    map_50_95=args.map50_95,
+                    ap_small=args.ap_small,
+                    ap_medium=args.ap_medium,
+                    ap_large=args.ap_large,
+                    mota=args.mota,
+                    mota_fp=args.mota_fp,
+                    mota_fn=args.mota_fn,
+                    id_switches=args.id_switches,
+                    gt_tracks=args.gt_tracks,
+                    idf1=args.idf1,
+                    idtp=args.idtp,
+                    idfp=args.idfp,
+                    idfn=args.idfn,
+                    avg_fps=args.fps,
+                    latency_ms=args.latency_ms,
+                    latency_p50_ms=args.p50_ms,
+                    latency_p95_ms=args.p95_ms,
+                    latency_p99_ms=args.p99_ms,
+                    runtime_backend=args.runtime_backend,
+                    config_hash=args.config_hash,
+                    class_metrics=class_metrics,
+                    count_checks=count_checks,
+                )
+                logger.info(
+                    "Recorded %s EvaluationRun run_id=%d (MOTA=%s, IDF1=%s, IDSW_rate=%s, FPS=%s)",
+                    ev_run.experiment_code,
+                    ev_run.run_id,
+                    ev_run.mota,
+                    ev_run.idf1,
+                    ev_run.id_switch_rate,
+                    ev_run.avg_fps,
+                )
 
         if args.export_csv or args.export_latex:
             with session_scope(factory) as session:
