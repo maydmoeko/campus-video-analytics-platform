@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+import hashlib
+import json
 from pathlib import Path
 import platform
 from typing import Any
@@ -14,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from video_analytics.common.config import (
     EXPECTED_CAMPUS_CLASSES,
+    VALID_YOLO_SCALES,
     load_lifecycle_config,
     load_model_config,
 )
@@ -22,6 +25,7 @@ from video_analytics.common.logging import configure_logging, get_logger
 from video_analytics.common.paths import get_repo_root
 from video_analytics.dataset.curation import verify_dataset_manifest
 from video_analytics.evaluation import (
+    compute_aggregate_counting_metrics,
     compute_counting_accuracy,
     compute_id_switch_rate,
     compute_idf1,
@@ -29,6 +33,7 @@ from video_analytics.evaluation import (
     export_experiments_csv,
     export_experiments_latex,
     summarize_experiment_runs,
+    write_latex_export_bundle,
 )
 from video_analytics.storage.models import EvaluationRun
 from video_analytics.storage.repositories import AnalyticsRepository
@@ -138,6 +143,7 @@ def record_evaluation_run(
     mota: float | None = None,
     mota_fp: int | None = None,
     mota_fn: int | None = None,
+    mota_gt: int | None = None,
     id_switches: int | None = None,
     gt_tracks: int | None = None,
     idf1: float | None = None,
@@ -165,15 +171,24 @@ def record_evaluation_run(
         raise ValueError("Provide at least one of dataset_id, clip_id, or relative clip_ref.")
 
     resolved_mota = mota
+    mota_denom: int | None = None
+    mota_denom_kind: str | None = None
+    if mota_gt is not None and mota_gt > 0:
+        mota_denom = int(mota_gt)
+        mota_denom_kind = "gt_detections"
+    elif gt_tracks is not None and gt_tracks > 0:
+        mota_denom = int(gt_tracks)
+        mota_denom_kind = "gt_tracks_fallback"
+
     if (
         resolved_mota is None
         and mota_fp is not None
         and mota_fn is not None
         and id_switches is not None
-        and gt_tracks is not None
-        and gt_tracks > 0
+        and mota_denom is not None
+        and mota_denom > 0
     ):
-        resolved_mota = compute_mota(mota_fp, mota_fn, id_switches, gt_tracks)
+        resolved_mota = compute_mota(mota_fp, mota_fn, id_switches, mota_denom)
 
     resolved_idsw_rate: float | None = None
     if id_switches is not None and gt_tracks is not None and gt_tracks > 0:
@@ -212,6 +227,50 @@ def record_evaluation_run(
 
     merged_eval_params: dict[str, Any] = dict(eval_params_json or {})
     merged_eval_params.setdefault("runtime_backend", runtime_backend)
+    if mota_denom is not None or gt_tracks is not None:
+        merged_eval_params.setdefault(
+            "tracking_denominators",
+            {
+                "mota_denominator": mota_denom_kind,
+                "mota_gt_detections": mota_denom,
+                "idsw_denominator": "gt_tracks",
+                "gt_tracks": int(gt_tracks) if gt_tracks is not None else None,
+            },
+        )
+    if count_checks:
+        exp_cnt_map: dict[tuple[int, str], int] = {}
+        sys_cnt_map: dict[tuple[int, str], int] = {}
+        for cc in count_checks:
+            ck = (int(cc.class_id), str(cc.direction).strip().upper())
+            exp_cnt_map[ck] = exp_cnt_map.get(ck, 0) + max(0, int(cc.manual_ground_truth_count))
+            sys_cnt_map[ck] = sys_cnt_map.get(ck, 0) + max(0, int(cc.system_output_count))
+        merged_eval_params.setdefault(
+            "counting_summary",
+            compute_aggregate_counting_metrics(exp_cnt_map, sys_cnt_map),
+        )
+
+    resolved_config_hash = (
+        str(config_hash).strip()[:64]
+        if config_hash and str(config_hash).strip()
+        else hashlib.sha256(
+            json.dumps(
+                {
+                    "experiment_code": experiment_code,
+                    "detector_model_id": int(detector_model_id),
+                    "tracker_model_id": int(tracker_model_id) if tracker_model_id is not None else None,
+                    "dataset_id": int(dataset_id) if dataset_id is not None else None,
+                    "split_name": split_name,
+                    "clip_id": int(clip_id) if clip_id is not None else None,
+                    "clip_ref": clip_ref,
+                    "training_job_id": int(training_job_id) if training_job_id is not None else None,
+                    "eval_params": merged_eval_params,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+    )
 
     ev_run = repo.record_evaluation_run(
         experiment_code=experiment_code,
@@ -242,7 +301,7 @@ def record_evaluation_run(
         eval_params_json=merged_eval_params,
         per_condition_metrics_json=per_condition_metrics_json,
         confusion_matrix_json=confusion_matrix_json,
-        config_hash=config_hash,
+        config_hash=resolved_config_hash,
     )
 
     repo.add_evaluation_class_metrics(
@@ -305,6 +364,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--detector-model-id", type=int, default=None)
     parser.add_argument("--detector-name", default="yolov8s")
     parser.add_argument("--detector-version", default=None)
+    parser.add_argument(
+        "--weight-variant",
+        choices=["auto", "pretrained", "finetuned"],
+        default="auto",
+        help="Select COCO-pretrained, fine-tuned, or latest valid detector weights (`[REQ-018.1-04]`).",
+    )
+    parser.add_argument(
+        "--weights-path",
+        default=None,
+        help="Optional relative .pt checkpoint override under repo_root.",
+    )
+    parser.add_argument(
+        "--register-pretrained",
+        action="store_true",
+        help="Auto-register missing official COCO-pretrained yolov8n/s/m ModelVersion rows.",
+    )
     parser.add_argument("--tracker-model-id", type=int, default=None)
     parser.add_argument("--tracker-name", default="bytetrack")
     parser.add_argument("--split-name", default=None)
@@ -319,6 +394,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--anchor-mode", choices=["centroid", "bottom_center"], default=None)
     parser.add_argument("--hysteresis-px", type=float, default=None)
     parser.add_argument("--confirm-frames", type=int, default=None)
+    parser.add_argument(
+        "--synthetic-low-light-gamma",
+        type=float,
+        default=None,
+        help="Optional gamma > 1.0 (e.g. 2.5) darkening bright frames before LAB-CLAHE (`[REQ-018.1-06]`).",
+    )
+    parser.add_argument(
+        "--disable-clahe",
+        action="store_true",
+        help="Disable LAB-CLAHE during --auto-eval for low-light ablation comparisons.",
+    )
+    parser.add_argument(
+        "--skip-t2",
+        action="store_true",
+        help="Skip Gate T2 image split sweep (useful for tracking/counting/FPS-only runs).",
+    )
+    parser.add_argument(
+        "--warmup-frames",
+        type=int,
+        default=None,
+        help="Override detector warmup frame count excluded from E4/T3 latency timing.",
+    )
     parser.add_argument("--precision", type=float, default=None)
     parser.add_argument("--recall", type=float, default=None)
     parser.add_argument("--f1", type=float, default=None)
@@ -330,6 +427,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mota", type=float, default=None)
     parser.add_argument("--mota-fp", type=int, default=None)
     parser.add_argument("--mota-fn", type=int, default=None)
+    parser.add_argument(
+        "--mota-gt",
+        type=int,
+        default=None,
+        help="Total frame-level GT object observations (sum_t g_t) for CLEAR MOTA denominator (`[REQ-018.1-05]`).",
+    )
     parser.add_argument("--id-switches", type=int, default=None)
     parser.add_argument("--gt-tracks", type=int, default=None)
     parser.add_argument("--idf1", type=float, default=None)
@@ -370,6 +473,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.thesis_evaluation and not args.dataset_yaml and not args.auto_eval:
         raise ValueError("--thesis-evaluation requires --dataset-yaml or --auto-eval.")
 
+    if args.weights_path:
+        raw_wp = str(args.weights_path).strip().replace("\\", "/")
+        if raw_wp.startswith("/") or ":" in raw_wp:
+            raise ValueError(f"--weights-path must be a repo-relative path, got {args.weights_path!r}.")
+        resolved_wp = (eff_root / raw_wp).resolve()
+        if eff_root not in resolved_wp.parents and resolved_wp != eff_root:
+            raise ValueError(
+                f"--weights-path must stay inside repo_root ({eff_root}), got {args.weights_path!r}."
+            )
+        official_pt_names = {f"{sc}.pt" for sc in VALID_YOLO_SCALES}
+        if args.auto_eval and resolved_wp.name not in official_pt_names and not resolved_wp.is_file():
+            raise FileNotFoundError(
+                f"Explicit --weights-path checkpoint not found: {args.weights_path} (resolved: {resolved_wp})."
+            )
+
     class_metrics = [parse_class_metric_arg(item) for item in args.class_metric]
     count_checks = [parse_count_check_arg(item) for item in args.count_check]
 
@@ -385,12 +503,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"Detector ModelVersion model_id={args.detector_model_id} not found in database."
                     )
             else:
-                det_row = repo.find_latest_detector_by_name(
-                    args.detector_name, version=args.detector_version
+                variant_filter = (
+                    None if args.weight_variant == "auto" else str(args.weight_variant)
                 )
+                det_row = repo.find_latest_detector_by_name(
+                    args.detector_name,
+                    version=args.detector_version,
+                    exclude_dry_run=True,
+                    repo_root=(None if args.weights_path else (eff_root if args.auto_eval else None)),
+                    weight_variant=variant_filter,
+                )
+                if (
+                    det_row is None
+                    and args.detector_name in VALID_YOLO_SCALES
+                    and (args.register_pretrained or args.weight_variant == "pretrained")
+                    and args.weight_variant != "finetuned"
+                ):
+                    det_row = repo.ensure_pretrained_detector_model(
+                        args.detector_name,
+                        weights_path=args.weights_path
+                        or f"models/weights/{args.detector_name}.pt",
+                    )
                 if det_row is None:
                     raise ValueError(
-                        f"Detector ModelVersion {args.detector_name!r} not found in database."
+                        f"Detector ModelVersion {args.detector_name!r} "
+                        f"(variant={args.weight_variant}) not found in database or missing weights on disk. "
+                        "Pass --register-pretrained for COCO baselines, --detector-model-id, or complete training first."
                     )
 
             if args.tracker_model_id is not None:
@@ -400,19 +538,82 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             det_id = int(det_row.model_id)
             trk_id = int(trk_row.model_id) if trk_row is not None else None
-            det_weights = det_row.weights_path or f"models/weights/{det_row.name}.pt"
+            det_weights = (
+                str(args.weights_path).strip()
+                if args.weights_path
+                else (det_row.weights_path or f"models/weights/{det_row.name}.pt")
+            )
             det_scale = (
-                det_row.name if det_row.name in {"yolov8n", "yolov8s", "yolov8m"} else "yolov8s"
+                det_row.name if det_row.name in VALID_YOLO_SCALES else "yolov8s"
             )
 
+        recorded_run_id: int | None = None
         if args.auto_eval:
             from video_analytics.dataset.count_events import load_expected_counts_from_csv
             from video_analytics.detection import YOLODetector
-            from video_analytics.detection.photometric import PhotometricPreconditioner
+            from video_analytics.detection.photometric import (
+                PhotometricPreconditioner,
+                validate_synthetic_low_light_gamma,
+            )
             from video_analytics.evaluation.gate_runner import (
                 GateEvaluationRunner,
                 load_mot11_gt_sequence,
             )
+
+            eff_gamma = validate_synthetic_low_light_gamma(args.synthetic_low_light_gamma)
+
+            # Honor --dataset-yaml explicitly (`[REQ-018.1-04]`)
+            dataset_yaml_rel: str | None = None
+            if args.dataset_yaml:
+                raw_yaml = Path(args.dataset_yaml)
+                abs_yaml = (
+                    raw_yaml.resolve()
+                    if raw_yaml.is_absolute()
+                    else (eff_root / raw_yaml).resolve()
+                )
+                if not abs_yaml.is_file():
+                    raise FileNotFoundError(
+                        f"Dataset YAML not found: {args.dataset_yaml} (resolved: {abs_yaml})"
+                    )
+                try:
+                    dataset_yaml_rel = abs_yaml.relative_to(eff_root).as_posix()
+                except ValueError as exc:
+                    raise ValueError(
+                        f"--dataset-yaml must reside inside repo_root ({eff_root}): {args.dataset_yaml}"
+                    ) from exc
+
+            # Fail fast on missing clip or required thesis GT inputs (`[REQ-018.1-04]`)
+            if args.clip_ref:
+                raw_clip = str(args.clip_ref).strip().replace("\\", "/")
+                if raw_clip.startswith("/") or ":" in raw_clip:
+                    raise ValueError(
+                        f"--clip-ref must be a repo-relative path under {eff_root}, got {args.clip_ref!r}."
+                    )
+                clip_abs = (eff_root / raw_clip).resolve()
+                if eff_root not in clip_abs.parents and clip_abs != eff_root:
+                    raise ValueError(
+                        f"--clip-ref must stay inside repo_root ({eff_root}), got {args.clip_ref!r}."
+                    )
+                if not clip_abs.is_file():
+                    raise FileNotFoundError(
+                        f"Evaluation clip not found: {args.clip_ref}. "
+                        "Provide a valid repo-relative clip path under data/raw/."
+                    )
+            if args.thesis_evaluation:
+                if args.experiment == "E2" and (not args.clip_ref or not args.tracking_gt):
+                    raise ValueError(
+                        "Thesis E2 tracking evaluation requires both --clip-ref and --tracking-gt (MOT 1.1 gt.txt)."
+                    )
+                if args.experiment == "E3" and (
+                    not args.clip_ref or (not args.count_events_csv and not count_checks)
+                ):
+                    raise ValueError(
+                        "Thesis E3 counting evaluation requires --clip-ref and --count-events-csv (or --count-check)."
+                    )
+                if args.experiment == "E4" and not args.clip_ref:
+                    raise ValueError(
+                        "Thesis E4 real-time evaluation requires --clip-ref."
+                    )
 
             with session_scope(factory) as session:
                 cam_row = AnalyticsRepository(session).get_first_active_camera()
@@ -424,20 +625,45 @@ def main(argv: Sequence[str] | None = None) -> int:
                 replace(base_mcfg, scale=det_scale, weights_path=det_weights, half=False),
                 repo_root=eff_root,
             )
+            def _resolve_input_sidecar(raw_path: str) -> Path:
+                p = Path(raw_path)
+                if p.is_absolute():
+                    return p.resolve()
+                repo_cand = (eff_root / p).resolve()
+                if repo_cand.exists():
+                    return repo_cand
+                return p.resolve()
+
             expected_map: dict[tuple[int, str], int] = {}
             if args.count_events_csv:
-                expected_map.update(load_expected_counts_from_csv(Path(args.count_events_csv)))
+                csv_p = _resolve_input_sidecar(args.count_events_csv)
+                if not csv_p.is_file():
+                    raise FileNotFoundError(
+                        f"Count-events CSV not found: {args.count_events_csv}. "
+                        "Provide a valid counts/*.csv sidecar file."
+                    )
+                expected_map.update(load_expected_counts_from_csv(csv_p))
             for cc in count_checks:
                 expected_map[(cc.class_id, cc.direction)] = cc.manual_ground_truth_count
 
             seq_gt_tracks = (
-                load_mot11_gt_sequence(args.tracking_gt) if args.tracking_gt else None
+                load_mot11_gt_sequence(_resolve_input_sidecar(args.tracking_gt))
+                if args.tracking_gt
+                else None
             )
             resolved_gpu = args.gpu or detect_host_hardware().gpu_name
-            photometric = PhotometricPreconditioner.from_config(lc_cfg.photometric)
+            if args.disable_clahe:
+                photometric = PhotometricPreconditioner(
+                    enable_low_light_clahe=False,
+                    clahe_luma_threshold=lc_cfg.photometric.clahe_luma_threshold,
+                    clahe_clip_limit=lc_cfg.photometric.clahe_clip_limit,
+                )
+            else:
+                photometric = PhotometricPreconditioner.from_config(lc_cfg.photometric)
             runner = GateEvaluationRunner(
                 session_factory=factory,
                 repo_root=eff_root,
+                dataset_yaml_rel=dataset_yaml_rel,
                 promotion_thresholds=lc_cfg.promotion_gates,
             )
             report = runner.run_all_gates(
@@ -461,15 +687,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 confirm_frames=args.confirm_frames,
                 require_thesis_ready=bool(args.thesis_evaluation),
                 allow_legacy_v1=bool(args.allow_legacy_v1),
+                runtime_backend=args.runtime_backend,
+                config_hash=args.config_hash,
+                run_t2=(False if args.skip_t2 else None),
+                warmup_frames=args.warmup_frames,
+                synthetic_low_light_gamma=eff_gamma,
             )
+            recorded_run_id = int(report["evaluation_run_id"])
+            map50_val = report["gate_t2"]["overall"].get("map_50")
+            mota_val = report["gate_t3"].get("mota")
+            cnt_val = report["gate_t4"].get("counting_accuracy_pct")
+            agg_cnt_val = report["gate_t4"].get("aggregate_counting_accuracy_pct")
+            zero_fp_tot = int(report["gate_t4"].get("zero_gt_false_positive_total", 0))
             logger.info(
-                "4-Gate Evaluation [%s] overall_passed=%s (run_id=%s, mAP50=%.4f, MOTA=%.2f%%, CountAcc=%.2f%%)",
+                "4-Gate Evaluation [%s] overall_passed=%s (run_id=%s, mAP50=%s, MOTA=%s, CountAcc=%s, AggCountAcc=%s, ZeroGT_FP=%d)",
                 args.experiment,
                 report["overall_passed"],
-                report["evaluation_run_id"],
-                report["gate_t2"]["overall"]["map_50"],
-                report["gate_t3"]["mota"],
-                report["gate_t4"]["counting_accuracy_pct"],
+                recorded_run_id,
+                f"{float(map50_val):.4f}" if map50_val is not None else "N/A",
+                f"{float(mota_val):.2f}%" if mota_val is not None else "N/A",
+                f"{float(cnt_val):.2f}%" if cnt_val is not None else "N/A",
+                f"{float(agg_cnt_val):.2f}%" if agg_cnt_val is not None else "N/A",
+                zero_fp_tot,
             )
         else:
             with session_scope(factory) as session:
@@ -522,6 +761,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     mota=args.mota,
                     mota_fp=args.mota_fp,
                     mota_fn=args.mota_fn,
+                    mota_gt=args.mota_gt,
                     id_switches=args.id_switches,
                     gt_tracks=args.gt_tracks,
                     idf1=args.idf1,
@@ -538,6 +778,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     class_metrics=class_metrics,
                     count_checks=count_checks,
                 )
+                recorded_run_id = int(ev_run.run_id)
                 logger.info(
                     "Recorded %s EvaluationRun run_id=%d (MOTA=%s, IDF1=%s, IDSW_rate=%s, FPS=%s)",
                     ev_run.experiment_code,
@@ -551,14 +792,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.export_csv or args.export_latex:
             with session_scope(factory) as session:
                 summary_rows = summarize_experiment_runs(session)
-            if args.export_csv:
-                csv_path = Path(args.export_csv)
-                csv_path.parent.mkdir(parents=True, exist_ok=True)
-                csv_path.write_text(export_experiments_csv(summary_rows), encoding="utf-8")
-            if args.export_latex:
-                tex_path = Path(args.export_latex)
-                tex_path.parent.mkdir(parents=True, exist_ok=True)
-                tex_path.write_text(export_experiments_latex(summary_rows), encoding="utf-8")
+                if args.export_csv:
+                    csv_path = Path(args.export_csv)
+                    csv_path.parent.mkdir(parents=True, exist_ok=True)
+                    csv_path.write_text(export_experiments_csv(summary_rows), encoding="utf-8")
+                if args.export_latex:
+                    write_latex_export_bundle(
+                        session,
+                        Path(args.export_latex),
+                        summary_rows,
+                        preferred_run_id=recorded_run_id,
+                    )
         return 0
     finally:
         engine.dispose()
