@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from datetime import datetime
+import hashlib
 
 from sqlalchemy import delete, func, select
 
@@ -186,9 +187,33 @@ class DatasetRepository(BaseRepository):
             )
         )
         if ds is None:
+            eff_version = default_version
+            collision = self.session.scalar(
+                select(Dataset.dataset_id).where(
+                    Dataset.name == default_name,
+                    Dataset.version == eff_version,
+                    Dataset.not_deleted(),
+                )
+            )
+            if collision is not None:
+                yaml_tag = hashlib.sha256(rel_yaml.encode("utf-8")).hexdigest()[:8]
+                eff_version = f"{default_version}-{yaml_tag}"
+                idx = 1
+                while (
+                    self.session.scalar(
+                        select(Dataset.dataset_id).where(
+                            Dataset.name == default_name,
+                            Dataset.version == eff_version,
+                            Dataset.not_deleted(),
+                        )
+                    )
+                    is not None
+                ):
+                    idx += 1
+                    eff_version = f"{default_version}-{yaml_tag}-{idx}"
             ds = Dataset(
                 name=default_name,
-                version=default_version,
+                version=eff_version,
                 data_yaml_path=rel_yaml,
             )
             self.session.add(ds)

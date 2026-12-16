@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from sqlalchemy import select, text
@@ -403,6 +403,202 @@ class ExperimentRepository(BaseRepository):
                 select(EvaluationRun).order_by(EvaluationRun.run_id.desc()).limit(limit)
             ).all()
         )
+
+    def get_evaluation_run(self, run_id: int) -> EvaluationRun | None:
+        """Fetch an `EvaluationRun` by primary key."""
+        return self.session.get(EvaluationRun, int(run_id))
+
+    def list_evaluation_class_metrics(
+        self, run_id: int
+    ) -> list[EvaluationMetricByClass]:
+        """List per-class detection metrics for `run_id` ordered by `class_id ASC`."""
+        return list(
+            self.session.scalars(
+                select(EvaluationMetricByClass)
+                .where(EvaluationMetricByClass.run_id == int(run_id))
+                .order_by(EvaluationMetricByClass.class_id.asc())
+            ).all()
+        )
+
+    def load_latest_detection_latex_artifacts(
+        self,
+        *,
+        preferred_run_id: int | None = None,
+        candidate_run_ids: Sequence[int] | None = None,
+    ) -> tuple[list[EvaluationMetricByClass], dict[str, Any] | None]:
+        """Load per-class rows and confusion matrix JSON for `--export-latex` sidecar tables.
+
+        Checks `preferred_run_id` first (if supplied), then prefers the newest run (scoped to
+        `candidate_run_ids` when provided) that contains BOTH per-class metrics and a valid
+        confusion matrix so both sidecar `.tex` files describe the same detection run, before
+        falling back independently to the newest available per-class / confusion-matrix runs.
+        """
+        class_rows: list[EvaluationMetricByClass] = []
+        cm_payload: dict[str, Any] | None = None
+
+        def _valid_cm(raw: Any) -> dict[str, Any] | None:
+            if (
+                isinstance(raw, dict)
+                and isinstance(raw.get("labels"), list)
+                and raw["labels"]
+                and isinstance(raw.get("matrix"), list)
+                and raw["matrix"]
+            ):
+                return raw
+            return None
+
+        if preferred_run_id is not None:
+            pref_run = self.get_evaluation_run(int(preferred_run_id))
+            if pref_run is not None:
+                class_rows = self.list_evaluation_class_metrics(int(pref_run.run_id))
+                cm_payload = _valid_cm(pref_run.confusion_matrix_json)
+
+        if class_rows and cm_payload is not None:
+            return class_rows, cm_payload
+
+        scoped_ids = (
+            sorted({int(rid) for rid in candidate_run_ids}, reverse=True)
+            if candidate_run_ids
+            else []
+        )
+
+        # Prefer a coherent single run that carries BOTH per-class metrics and confusion matrix
+        if not class_rows and cm_payload is None:
+            search_sets: list[list[EvaluationRun]] = []
+            if scoped_ids:
+                search_sets.append(
+                    list(
+                        self.session.scalars(
+                            select(EvaluationRun)
+                            .where(
+                                EvaluationRun.run_id.in_(scoped_ids),
+                                EvaluationRun.confusion_matrix_json.is_not(None),
+                            )
+                            .order_by(EvaluationRun.run_id.desc())
+                        ).all()
+                    )
+                )
+            search_sets.append(
+                list(
+                    self.session.scalars(
+                        select(EvaluationRun)
+                        .where(EvaluationRun.confusion_matrix_json.is_not(None))
+                        .order_by(EvaluationRun.run_id.desc())
+                        .limit(50)
+                    ).all()
+                )
+            )
+            for runs_batch in search_sets:
+                for run in runs_batch:
+                    cand_cm = _valid_cm(run.confusion_matrix_json)
+                    if cand_cm is None:
+                        continue
+                    cand_cls = self.list_evaluation_class_metrics(int(run.run_id))
+                    if cand_cls:
+                        return cand_cls, cand_cm
+
+        if not class_rows:
+            if scoped_ids:
+                latest_cls_run_id = self.session.scalar(
+                    select(EvaluationMetricByClass.run_id)
+                    .where(EvaluationMetricByClass.run_id.in_(scoped_ids))
+                    .order_by(EvaluationMetricByClass.run_id.desc())
+                    .limit(1)
+                )
+            else:
+                latest_cls_run_id = None
+            if latest_cls_run_id is None:
+                latest_cls_run_id = self.session.scalar(
+                    select(EvaluationMetricByClass.run_id)
+                    .order_by(EvaluationMetricByClass.run_id.desc())
+                    .limit(1)
+                )
+            if latest_cls_run_id is not None:
+                class_rows = self.list_evaluation_class_metrics(int(latest_cls_run_id))
+
+        if cm_payload is None:
+            cm_stmt = (
+                select(EvaluationRun)
+                .where(EvaluationRun.confusion_matrix_json.is_not(None))
+                .order_by(EvaluationRun.run_id.desc())
+            )
+            candidates = (
+                list(self.session.scalars(cm_stmt.where(EvaluationRun.run_id.in_(scoped_ids))).all())
+                if scoped_ids
+                else []
+            )
+            if not candidates:
+                candidates = list(self.session.scalars(cm_stmt.limit(50)).all())
+            for run in candidates:
+                cand_cm = _valid_cm(run.confusion_matrix_json)
+                if cand_cm is not None:
+                    cm_payload = cand_cm
+                    break
+
+        return class_rows, cm_payload
+
+    def list_all_hardware_configs(self) -> list[HardwareConfig]:
+        """List all persisted `HardwareConfig` rows (`ADR-0005`, `[REQ-018.1-08]`)."""
+        return list(
+            self.session.scalars(
+                select(HardwareConfig).order_by(HardwareConfig.config_id.asc())
+            ).all()
+        )
+
+    def list_all_evaluation_runs_ascending(self) -> list[EvaluationRun]:
+        """List all `EvaluationRun` rows ordered by `run_id ASC` (`ADR-0005`, `[REQ-018.1-08]`)."""
+        return list(
+            self.session.scalars(
+                select(EvaluationRun).order_by(EvaluationRun.run_id.asc())
+            ).all()
+        )
+
+    def delete_evaluation_runs_cascade(self, run_ids: Sequence[int]) -> int:
+        """Delete `EvaluationRun` rows and child `EvaluationMetricByClass` / `CountValidation` rows (`[REQ-018.1-08]`)."""
+        clean_ids = [int(rid) for rid in run_ids]
+        if not clean_ids:
+            return 0
+        for cls_row in self.session.scalars(
+            select(EvaluationMetricByClass).where(
+                EvaluationMetricByClass.run_id.in_(clean_ids)
+            )
+        ).all():
+            self.session.delete(cls_row)
+        for cnt_row in self.session.scalars(
+            select(CountValidation).where(CountValidation.run_id.in_(clean_ids))
+        ).all():
+            self.session.delete(cnt_row)
+        deleted_runs = 0
+        for run_row in self.session.scalars(
+            select(EvaluationRun).where(EvaluationRun.run_id.in_(clean_ids))
+        ).all():
+            self.session.delete(run_row)
+            deleted_runs += 1
+        self.session.flush()
+        return deleted_runs
+
+    def delete_unused_hardware_configs(
+        self,
+        config_ids: Sequence[int],
+        *,
+        predicate: Callable[[HardwareConfig], bool] | None = None,
+    ) -> int:
+        """Delete orphaned `HardwareConfig` rows in `config_ids` matching optional `predicate` (`[REQ-018.1-08]`)."""
+        deleted_hw = 0
+        for hw_id in sorted({int(cid) for cid in config_ids}):
+            still_used = self.session.scalar(
+                select(EvaluationRun.run_id)
+                .where(EvaluationRun.config_id == hw_id)
+                .limit(1)
+            )
+            hw_row = self.session.get(HardwareConfig, hw_id)
+            if still_used is None and hw_row is not None:
+                if predicate is None or predicate(hw_row):
+                    self.session.delete(hw_row)
+                    deleted_hw += 1
+        if deleted_hw:
+            self.session.flush()
+        return deleted_hw
 
     def list_recent_count_validations_view(
         self, *, limit: int = 30

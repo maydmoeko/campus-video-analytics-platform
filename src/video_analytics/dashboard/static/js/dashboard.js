@@ -2389,42 +2389,51 @@
           }
           if (gateResBox) {
             gateResBox.classList.remove("d-none");
-            const badge = (ok) =>
-              ok
+            const badge = (ok, skipped) => {
+              if (skipped) {
+                return '<span class="cva-soft-badge cva-icon-sky">SKIPPED</span>';
+              }
+              return ok
                 ? '<span class="cva-soft-badge cva-icon-mint">PASS</span>'
                 : '<span class="cva-soft-badge cva-icon-peach">FAIL</span>';
+            };
             const t1 = d.gate_t1 || g.T1_dataset_hygiene || {};
             const t2 = d.gate_t2 || g.T2_detection_and_illumination || {};
             const t3 = d.gate_t3 || g.T3_tracking_and_fps_stress || {};
             const t4 = d.gate_t4 || g.T4_counting_and_latency || {};
-            const map50Val = (t2.overall || {}).map_50 ?? (t2.overall || {}).map50 ?? 0;
+            const map50Val = (t2.overall || {}).map_50 ?? (t2.overall || {}).map50 ?? null;
             const hardNegFp = t2.hard_negative_false_positives ?? (t2.hard_negative_audit || {}).false_positive_boxes ?? 0;
-            const countAcc = t4.counting_accuracy_pct ?? t4.overall_counting_accuracy_pct ?? 0;
-            const fpsVal = t3.avg_fps ?? t4.avg_fps ?? 0;
+            const countAcc = t4.counting_accuracy_pct ?? t4.overall_counting_accuracy_pct ?? null;
+            const fpsVal = t3.avg_fps ?? t4.avg_fps ?? null;
+            const fmtOpt = (val, digits, suffix) => {
+              if (val === null || val === undefined || val === "") return "—";
+              const num = Number(val);
+              return Number.isFinite(num) ? num.toFixed(digits) + (suffix || "") : "—";
+            };
             gateResBox.innerHTML =
               '<div class="cva-gate-row"><span><strong>T1</strong> · Dataset Hygiene &amp; Split Leakage (' +
               escHtml(t1.session_split_overlaps || 0) +
               ")</span>" +
-              badge(t1.passed) +
+              badge(t1.passed, t1.skipped) +
               "</div>" +
               '<div class="cva-gate-row"><span><strong>T2</strong> · Stratified mAP@0.5 (' +
-              escHtml(Number(map50Val).toFixed(3)) +
+              escHtml(fmtOpt(map50Val, 3, "")) +
               ") · Hard-Neg FP (" +
               escHtml(hardNegFp) +
               ")</span>" +
-              badge(t2.passed) +
+              badge(t2.passed, t2.skipped) +
               "</div>" +
               '<div class="cva-gate-row"><span><strong>T3</strong> · ByteTrack MOTA (' +
-              escHtml(Number(t3.mota || 0).toFixed(1)) +
-              "%) · IDF1 (" +
-              escHtml(Number(t3.idf1 || 0).toFixed(1)) +
-              "%)</span>" +
+              escHtml(fmtOpt(t3.mota, 1, "%")) +
+              ") · IDF1 (" +
+              escHtml(fmtOpt(t3.idf1, 1, "%")) +
+              ")</span>" +
               badge(t3.passed) +
               "</div>" +
               '<div class="cva-gate-row"><span><strong>T4</strong> · Gate Count Acc (' +
-              escHtml(Number(countAcc).toFixed(1)) +
-              "%) · " +
-              escHtml(Number(fpsVal).toFixed(1)) +
+              escHtml(fmtOpt(countAcc, 1, "%")) +
+              ") · " +
+              escHtml(fmtOpt(fpsVal, 1, "")) +
               " FPS</span>" +
               badge(t4.passed) +
               "</div>" +

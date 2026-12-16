@@ -337,7 +337,7 @@ class TestTrainingJobsAndExperiments:
                 tex_text = export_experiments_latex(
                     rows, caption="GTX 1080 E1 Benchmark", label="tab:e1_bench"
                 )
-                assert r"\begin{table}" in tex_text
+                assert r"\begin{table*}" in tex_text  # [REQ-018.1-03] wide IEEE summary table uses table*
                 assert r"\toprule" in tex_text
                 assert r"\midrule" in tex_text
                 assert r"\bottomrule" in tex_text

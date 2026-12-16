@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, or_, select
@@ -161,16 +162,138 @@ class OperationsRepository(BaseRepository):
         )
 
     def find_latest_detector_by_name(
-        self, name: str, *, version: str | None = None
+        self,
+        name: str,
+        *,
+        version: str | None = None,
+        exclude_dry_run: bool = False,
+        repo_root: Path | None = None,
+        weight_variant: str | None = None,
     ) -> ModelVersion | None:
-        """Fetch newest detector `ModelVersion` matching `name` (and optional `version`)."""
+        """Fetch newest valid detector `ModelVersion` matching `name` (`[REQ-018.1-04]`).
+
+        When `exclude_dry_run=True`, skips `config.dry_run=True` placeholder checkpoints.
+        When `repo_root` is provided, skips custom/fine-tuned checkpoints whose `.pt` file is
+        missing on disk (official pretrained `yolov8{n,s,m}.pt` rows remain eligible).
+        When `weight_variant` is `'pretrained'` or `'finetuned'`, filters accordingly.
+        """
         stmt = select(ModelVersion).where(
             ModelVersion.kind == "detector",
             ModelVersion.name == name,
         )
         if version:
             stmt = stmt.where(ModelVersion.version == version)
-        return self.session.scalar(stmt.order_by(ModelVersion.model_id.desc()))
+        candidates = list(self.session.scalars(stmt.order_by(ModelVersion.model_id.desc())).all())
+        if not candidates:
+            return None
+
+        variant = (weight_variant or "").strip().lower() or None
+        official_scales = {"yolov8n", "yolov8s", "yolov8m"}
+        root_path = Path(repo_root).resolve() if repo_root is not None else None
+
+        def _is_dry_run_cfg(cfg_dict: dict[str, Any]) -> bool:
+            raw_dr = cfg_dict.get("dry_run", False)
+            if isinstance(raw_dr, str):
+                return raw_dr.strip().lower() in {"1", "true", "yes"}
+            return bool(raw_dr)
+
+        def _is_pretrained_row(mv: ModelVersion, cfg_dict: dict[str, Any]) -> bool:
+            if mv.status != "pretrained":
+                return False
+            has_training_provenance = (
+                mv.training_job_id is not None
+                or mv.dataset_id is not None
+                or mv.parent_model_id is not None
+                or bool(cfg_dict.get("epochs"))
+                or bool(cfg_dict.get("data_yaml"))
+                or bool(cfg_dict.get("run_dir"))
+                or (cfg_dict.get("dry_run") is not None)
+            )
+            return not has_training_provenance
+
+        for row in candidates:
+            cfg = row.config if isinstance(row.config, dict) else {}
+            if exclude_dry_run and not version and _is_dry_run_cfg(cfg):
+                continue
+            is_pretrained = _is_pretrained_row(row, cfg)
+            if variant == "pretrained" and not is_pretrained:
+                continue
+            if variant == "finetuned" and is_pretrained:
+                continue
+            if root_path is not None and row.weights_path:
+                w_rel = str(row.weights_path).strip().replace("\\", "/")
+                is_official_pretrained = (
+                    is_pretrained
+                    and row.name in official_scales
+                    and Path(w_rel).name == f"{row.name}.pt"
+                )
+                if not is_official_pretrained:
+                    w_abs = (root_path / w_rel).resolve()
+                    if (
+                        (root_path not in w_abs.parents and w_abs != root_path)
+                        or not w_abs.is_file()
+                    ):
+                        continue
+            return row
+        return None
+
+    def ensure_pretrained_detector_model(
+        self,
+        name: str,
+        *,
+        weights_path: str | None = None,
+        version: str = "8.1-coco-fp32",
+        config: dict[str, Any] | None = None,
+    ) -> ModelVersion:
+        """Return an existing COCO-pretrained detector row for `name` or register one cleanly (`[REQ-018.1-04]`)."""
+        existing = self.find_latest_detector_by_name(
+            name, exclude_dry_run=True, weight_variant="pretrained"
+        )
+        if existing is not None:
+            return existing
+
+        eff_weights = weights_path or f"models/weights/{name}.pt"
+        eff_version = version
+        suffix_idx = 0
+        while (
+            self.session.scalar(
+                select(ModelVersion.model_id).where(
+                    ModelVersion.name == name, ModelVersion.version == eff_version
+                )
+            )
+            is not None
+        ):
+            suffix_idx += 1
+            eff_version = (
+                f"{version}-pretrained"
+                if suffix_idx == 1
+                else f"{version}-pretrained-{suffix_idx}"
+            )
+
+        meta = {
+            "imgsz": 640,
+            "conf_threshold": 0.25,
+            "iou_threshold": 0.45,
+            "device": "auto",
+            "half": False,
+            "source": "coco_pretrained",
+        }
+        if config:
+            meta.update(config)
+        meta["half"] = False
+
+        row = ModelVersion(
+            name=name,
+            version=eff_version,
+            kind="detector",
+            framework="ultralytics",
+            weights_path=eff_weights,
+            config=meta,
+            status="pretrained",
+        )
+        self.session.add(row)
+        self.session.flush()
+        return row
 
     def find_latest_tracker_by_name(self, name: str) -> ModelVersion | None:
         """Fetch newest tracker `ModelVersion` matching `name`."""

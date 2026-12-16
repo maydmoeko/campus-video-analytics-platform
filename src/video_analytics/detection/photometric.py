@@ -10,12 +10,42 @@ Addresses campus CCTV environmental challenges (`အလင်း၊ အမှေ
 from __future__ import annotations
 
 from collections.abc import Sequence
+import math
 
 import cv2
 import numpy as np
 
 from video_analytics.common.config import PhotometricConfig
 from video_analytics.detection.yolo_detector import Detection
+
+
+def validate_synthetic_low_light_gamma(gamma: float | None) -> float | None:
+    """Validate optional gamma darkening parameter (`gamma > 1.0`, `[REQ-018.1-06]`)."""
+    if gamma is None:
+        return None
+    val = float(gamma)
+    if not math.isfinite(val) or val <= 1.0:
+        raise ValueError(
+            f"synthetic_low_light_gamma must be a finite float > 1.0 (e.g. 2.5), got {gamma!r}."
+        )
+    return val
+
+
+def apply_synthetic_low_light(frame_bgr: np.ndarray, gamma: float) -> np.ndarray:
+    """Deterministically darken a BGR frame via gamma transform (`x -> x^gamma`, `gamma > 1.0`).
+
+    Used strictly as an explicit opt-in low-light stress-test hook (`[REQ-018.1-06]`) to push
+    bright daylight frames (`bt601_luma ~ 115-123`) below `clahe_luma_threshold` prior to
+    `PhotometricPreconditioner`.
+    """
+    eff_gamma = validate_synthetic_low_light_gamma(gamma)
+    assert eff_gamma is not None
+    lut = np.clip(
+        np.round(((np.arange(256, dtype=np.float32) / 255.0) ** eff_gamma) * 255.0),
+        0,
+        255,
+    ).astype(np.uint8)
+    return cv2.LUT(frame_bgr, lut)
 
 
 class PhotometricPreconditioner:
