@@ -25,7 +25,7 @@ make db-setup
 make start
 ```
 
-For NVIDIA GPU fine-tuning and 4-Gate MOT evaluation (`ultralytics`, `scipy`, `motmetrics`, `cvat-sdk`), install CUDA PyTorch first, then run `make install-ml`.
+For NVIDIA GPU fine-tuning and 4-Gate MOT evaluation (`ultralytics`, `scipy`, `motmetrics`, `cvat-sdk`), install a Pascal `sm_61`-compatible CUDA PyTorch wheel per [`requirements-gpu.txt`](requirements-gpu.txt) (`cu121` on Python `3.10–3.12` or `cu126` on Python `3.13`; avoid `cu128+` on GTX 1080), run `make install-ml`, and verify GPU readiness with `python scripts/preflight_cuda_sm61.py`.
 
 ---
 
@@ -39,7 +39,7 @@ campus-video-analytics-platform/
 ├── docs/                           # Diátaxis guides, ADRs, Specs, Mermaid ERD, and synced PostgreSQL DDL
 ├── experiments/E1..E4/             # Reproducible thesis experiment configurations
 ├── migrations/versions/            # Reversible Alembic migrations 0001..0006
-├── scripts/                        # Thin <=20-line backward-compatible shims delegating to `cva`
+├── scripts/                        # Thin <=20-line `cva` compatibility shims + ops/benchmark utilities (`run_icca_experiments.py`, `purge_invalid_eval_runs.py`, `preflight_cuda_sm61.py`)
 ├── src/video_analytics/
 │   ├── capture/                    # RTSP/file/webcam OpenCV ingestion & LatestFrame ring buffer
 │   ├── cli/                        # Unified `cva` CLI dispatcher
