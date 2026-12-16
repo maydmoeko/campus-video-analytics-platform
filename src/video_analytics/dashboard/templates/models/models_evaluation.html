@@ -152,10 +152,13 @@
           </thead>
           <tbody id="evalRunsTableBody">
             {% for r in experiments %}
-            {% set pass_map = (r.map_50 is not none and r.map_50 >= gates.min_map50) %}
-            {% set has_mota = (r.mota is not none and r.mota > 0) %}
-            {% set pass_mota = (r.mota is not none and r.mota >= gates.get('min_mota', 50.0)) %}
-            {% set pass_cnt = (r.counting_accuracy_pct is not none and r.counting_accuracy_pct >= gates.min_counting_accuracy_pct) %}
+            {% set has_map = (r.map_50 is not none) %}
+            {% set pass_map = (has_map and r.map_50 >= gates.min_map50) %}
+            {% set has_mota = (r.mota is not none) %}
+            {% set pass_mota = (has_mota and r.mota > 0 and r.mota >= gates.get('min_mota', 50.0)) %}
+            {% set has_cnt = (r.counting_accuracy_pct is not none or r.aggregate_counting_accuracy_pct is not none) %}
+            {% set pass_cnt = (r.counting_accuracy_pct is not none and r.counting_accuracy_pct >= gates.min_counting_accuracy_pct and (r.aggregate_counting_accuracy_pct is none or r.aggregate_counting_accuracy_pct >= gates.min_counting_accuracy_pct)) %}
+            {% set any_failed = (has_map and not pass_map) or (has_mota and not pass_mota) or (has_cnt and not pass_cnt) %}
             <tr data-exp-code="{{ (r.experiment_code or '')|upper }}">
               <td>#{{ r.run_id }}</td>
               <td><span class="cva-soft-badge cva-icon-lavender">{{ r.experiment_code }}</span></td>
@@ -166,11 +169,11 @@
               <td>{{ "%.1f%%"|format(r.counting_accuracy_pct) if r.counting_accuracy_pct is not none else "—" }}</td>
               <td>{{ "%.1f"|format(r.avg_fps) if r.avg_fps is not none else "—" }}</td>
               <td>
-                {% if r.map_50 is none and r.counting_accuracy_pct is none and r.mota is none %}
+                {% if not has_map and not has_mota and not has_cnt %}
                   <span class="cva-soft-badge cva-icon-sky">LOGGED</span>
-                {% elif pass_map and pass_cnt and (not has_mota or pass_mota) %}
+                {% elif pass_map and pass_mota and pass_cnt %}
                   <span class="cva-soft-badge cva-icon-mint">PASS</span>
-                {% elif pass_map and r.counting_accuracy_pct is none %}
+                {% elif not any_failed %}
                   <span class="cva-soft-badge cva-icon-sky">PARTIAL</span>
                 {% else %}
                   <span class="cva-soft-badge cva-icon-peach">REVIEW</span>

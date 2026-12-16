@@ -406,3 +406,95 @@ def detect_host_hardware(*, force_refresh: bool = False) -> HostHardwareProfile:
     )
     _CACHED_PROFILE = profile
     return profile
+
+
+def _import_nvml() -> Any | None:
+    """Import `pynvml` lazily without failing on CPU-only or non-NVML hosts (`[REQ-018.1-05]`)."""
+    try:
+        import pynvml  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        return pynvml
+    except Exception:
+        return None
+
+
+class NvmlTelemetrySampler:
+    """Optional NVML GPU utilization & VRAM sampler for `E4` real-time benchmarks (`[REQ-018.1-05]`).
+
+    Gracefully becomes a no-op when CUDA or `pynvml` / `nvidia-ml-py` is absent.
+    """
+
+    def __init__(self, device_index: int = 0) -> None:
+        self.device_index = int(device_index)
+        self._nvml: Any | None = None
+        self._handle: Any | None = None
+        self._initialized = False
+        self._gpu_utils: list[float] = []
+        self._vram_used_mb: list[float] = []
+        self._vram_total_mb: float | None = None
+
+    def __enter__(self) -> NvmlTelemetrySampler:
+        nvml = _import_nvml()
+        if nvml is None:
+            return self
+        try:
+            nvml.nvmlInit()
+            self._initialized = True
+            self._handle = nvml.nvmlDeviceGetHandleByIndex(self.device_index)
+            self._nvml = nvml
+        except Exception:
+            if self._initialized:
+                try:
+                    nvml.nvmlShutdown()
+                except Exception:
+                    pass
+            self._initialized = False
+            self._nvml = None
+            self._handle = None
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._initialized and self._nvml is not None:
+            try:
+                self._nvml.nvmlShutdown()
+            except Exception:
+                pass
+        self._initialized = False
+        self._nvml = None
+        self._handle = None
+
+    def sample(self) -> None:
+        """Capture one GPU utilization and VRAM sample if NVML is active."""
+        if self._nvml is None or self._handle is None:
+            return
+        try:
+            util = self._nvml.nvmlDeviceGetUtilizationRates(self._handle)
+            mem = self._nvml.nvmlDeviceGetMemoryInfo(self._handle)
+            self._gpu_utils.append(float(util.gpu))
+            self._vram_used_mb.append(float(mem.used) / (1024.0**2))
+            self._vram_total_mb = float(mem.total) / (1024.0**2)
+        except Exception:
+            return
+
+    def summarize(self) -> dict[str, Any] | None:
+        """Return aggregated NVML GPU utilization & VRAM stats, or `None` if unavailable."""
+        if not self._gpu_utils:
+            return None
+        sorted_u = sorted(self._gpu_utils)
+        p95_idx = min(len(sorted_u) - 1, int(round(0.95 * (len(sorted_u) - 1))))
+        return {
+            "backend": "nvml",
+            "samples": len(self._gpu_utils),
+            "gpu_util_mean_pct": round(sum(self._gpu_utils) / len(self._gpu_utils), 2),
+            "gpu_util_p95_pct": round(sorted_u[p95_idx], 2),
+            "gpu_util_max_pct": round(max(self._gpu_utils), 2),
+            "vram_used_max_mb": round(max(self._vram_used_mb), 1) if self._vram_used_mb else None,
+            "vram_total_mb": round(self._vram_total_mb, 1) if self._vram_total_mb is not None else None,
+        }
+
+
+def sample_gpu_utilization_nvml(device_index: int = 0) -> dict[str, Any] | None:
+    """Capture a single NVML GPU utilization / VRAM snapshot, returning `None` if unavailable."""
+    with NvmlTelemetrySampler(device_index=device_index) as sampler:
+        sampler.sample()
+        return sampler.summarize()

@@ -1,17 +1,30 @@
-# GPU & Full ML Training / Evaluation Overlay Dependencies (`[REQ-006-03]`)
-# Install on the NVIDIA GPU workstation (minimum GTX 1080 8 GB, or RTX 30xx/40xx)
-# AFTER installing base pinned dependencies from `requirements.lock`:
+# GPU & Full ML Training / Evaluation Overlay Dependencies (`[REQ-006-03]`, `[REQ-018.1-07]`)
+# Target Minimum GPU: NVIDIA GeForce GTX 1080 (8 GB, Pascal GP104, Compute Capability 6.1 / sm_61)
+# Install AFTER base pinned dependencies from `requirements.lock`:
 #
-#   1) Install CUDA-enabled PyTorch matching your NVIDIA driver:
-#      pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-#   2) Install the ML training, tracking, and CVAT SDK overlay:
-#      pip install -r requirements-gpu.txt
+#   WARNING (Pascal sm_61 / GTX 1080):
+#     PyTorch CUDA 12.8+ wheels (cu128 / torch>=2.8.0) DROPPED prebuilt Pascal sm_61 kernels
+#     and fail at runtime with `CUDA error: no kernel image is available for execution on the device`.
+#     Use one of the two verified sm_61-compatible PyTorch profiles below:
+#
+#   1A) Profile A — Python 3.10–3.12 (Recommended on UCSY Lab GTX 1080, CUDA 12.1):
+#       pip install "torch>=2.2.0,<2.6.0" "torchvision>=0.17.0,<0.21.0" --index-url https://download.pytorch.org/whl/cu121
+#
+#   1B) Profile B — Python 3.13 (CUDA 12.6, last PyTorch wheel series retaining Pascal sm_61):
+#       pip install "torch>=2.6.0,<2.8.0" "torchvision>=0.21.0,<0.23.0" --index-url https://download.pytorch.org/whl/cu126
+#
+#   2) Install the ML training, tracking, NVML telemetry, and CVAT SDK overlay:
+#       pip install -r requirements-gpu.txt
+#
+#   3) Verify CUDA sm_61 visibility, FP32 matmul kernel execution, and NVML telemetry:
+#       python scripts/preflight_cuda_sm61.py
 #
 # Kept separate from `requirements.lock` so CPU-only GitHub Actions CI stays fast and clean.
 
-torch>=2.2.0,<3.0.0
-torchvision>=0.17.0,<1.0.0
+torch>=2.2.0,<2.8.0
+torchvision>=0.17.0,<0.23.0
 ultralytics>=8.1.0,<9.0.0
 scipy>=1.11.0,<2.0.0
 motmetrics>=1.4.0,<2.0.0
 cvat-sdk>=2.14.0,<3.0.0
+nvidia-ml-py>=12.535.0,<13.0.0

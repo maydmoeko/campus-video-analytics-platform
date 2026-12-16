@@ -16,6 +16,7 @@ from video_analytics.dashboard.services.context import ServiceContext
 from video_analytics.dashboard.services.routing_service import ModelRoutingService
 from video_analytics.dashboard.services.session_service import VideoSessionService
 from video_analytics.dataset.count_events import load_expected_counts_from_csv
+from video_analytics.detection.photometric import validate_synthetic_low_light_gamma
 from video_analytics.detection.yolo_detector import DetectorProtocol, YOLODetector
 from video_analytics.evaluation.gate_runner import (
     GateEvaluationRunner,
@@ -197,6 +198,14 @@ class EvaluationService:
             except (TypeError, ValueError) as exc:
                 raise ConfigValidationError("max_frames must be a positive integer.") from exc
 
+        raw_gamma = payload.get("synthetic_low_light_gamma")
+        synth_gamma: float | None = None
+        if raw_gamma not in (None, ""):
+            try:
+                synth_gamma = validate_synthetic_low_light_gamma(float(raw_gamma))
+            except (TypeError, ValueError) as exc:
+                raise ConfigValidationError(str(exc)) from exc
+
         exp_code_raw = str(payload.get("experiment_code") or "").strip().upper() or None
         host_hw = detect_host_hardware()
         runner = GateEvaluationRunner(
@@ -220,6 +229,7 @@ class EvaluationService:
             roi_polygon_norm=self.ctx.orchestrator.roi_polygon_norm,
             min_box_area_px=self.ctx.orchestrator.min_box_area_px,
             max_aspect_ratio=self.ctx.orchestrator.max_aspect_ratio,
+            synthetic_low_light_gamma=synth_gamma,
         )
 
     def list_experiments_summary(

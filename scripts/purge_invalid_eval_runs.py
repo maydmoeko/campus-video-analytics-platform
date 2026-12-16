@@ -1,9 +1,10 @@
-"""Safe DB Maintenance Utility to Inspect & Purge Invalid Evaluation Runs (`[REQ-018-02]`).
+"""Safe DB Maintenance Utility to Inspect & Purge Invalid Evaluation Runs (`[REQ-018-02]`, `[REQ-018.1-08]`).
 
 Identifies objectively invalid `EvaluationRun` rows polluted by pre-SPEC-018 bugs:
   1. Hardware OS/GPU mismatch (e.g., `Darwin` macOS stamped with `NVIDIA` / `GTX` / `RTX` GPU).
   2. Empty-GT `1.0` metric inflation (`confusion_matrix_json` sum == 0 while `map_50 >= 0.999` or `precision >= 0.999`).
 
+Routes 100% of database queries and deletes through `AnalyticsRepository` (`ADR-0005`).
 Defaults to `--dry-run` (read-only). Pass `--apply` explicitly to delete flagged runs and
 orphaned invalid `HardwareConfig` rows inside a single DB transaction.
 """
@@ -14,15 +15,10 @@ import argparse
 import json
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from video_analytics.storage.models import (
-    CountValidation,
-    EvaluationMetricByClass,
-    EvaluationRun,
-    HardwareConfig,
-)
+from video_analytics.storage.models import EvaluationRun, HardwareConfig
+from video_analytics.storage.repositories import AnalyticsRepository
 from video_analytics.storage.session import (
     build_engine,
     build_session_factory,
@@ -67,12 +63,11 @@ def _is_empty_gt_inflated(run: EvaluationRun) -> bool:
 
 
 def find_invalid_evaluation_runs(session: Session) -> list[dict[str, Any]]:
-    """Return metadata for all invalid `EvaluationRun` rows without mutating the DB."""
-    hw_map = {
-        int(h.config_id): h for h in session.scalars(select(HardwareConfig))
-    }
+    """Return metadata for all invalid `EvaluationRun` rows via `AnalyticsRepository` (`ADR-0005`)."""
+    repo = AnalyticsRepository(session)
+    hw_map = {int(h.config_id): h for h in repo.list_all_hardware_configs()}
     flagged: list[dict[str, Any]] = []
-    for run in session.scalars(select(EvaluationRun).order_by(EvaluationRun.run_id.asc())):
+    for run in repo.list_all_evaluation_runs_ascending():
         hw = hw_map.get(int(run.config_id)) if run.config_id is not None else None
         reasons: list[str] = []
         if _is_mismatched_hardware(hw):
@@ -99,6 +94,7 @@ def purge_invalid_evaluation_runs(
 ) -> dict[str, Any]:
     """Dry-run or apply cleanup of invalid evaluation runs and orphaned bogus hardware configs."""
     with session_scope(session_factory) as session:
+        repo = AnalyticsRepository(session)
         candidates = find_invalid_evaluation_runs(session)
         cand_run_ids = [c["run_id"] for c in candidates]
         cand_hw_ids = sorted(
@@ -108,33 +104,10 @@ def purge_invalid_evaluation_runs(
         deleted_hw = 0
 
         if apply and cand_run_ids:
-            for cls_row in session.scalars(
-                select(EvaluationMetricByClass).where(
-                    EvaluationMetricByClass.run_id.in_(cand_run_ids)
-                )
-            ):
-                session.delete(cls_row)
-            for cnt_row in session.scalars(
-                select(CountValidation).where(CountValidation.run_id.in_(cand_run_ids))
-            ):
-                session.delete(cnt_row)
-            for run_row in session.scalars(
-                select(EvaluationRun).where(EvaluationRun.run_id.in_(cand_run_ids))
-            ):
-                session.delete(run_row)
-                deleted_runs += 1
-            session.flush()
-
-            for hw_id in cand_hw_ids:
-                still_used = session.scalar(
-                    select(EvaluationRun.run_id)
-                    .where(EvaluationRun.config_id == hw_id)
-                    .limit(1)
-                )
-                hw_row = session.get(HardwareConfig, hw_id)
-                if still_used is None and hw_row is not None and _is_mismatched_hardware(hw_row):
-                    session.delete(hw_row)
-                    deleted_hw += 1
+            deleted_runs = repo.delete_evaluation_runs_cascade(cand_run_ids)
+            deleted_hw = repo.delete_unused_hardware_configs(
+                cand_hw_ids, predicate=_is_mismatched_hardware
+            )
 
         return {
             "apply": bool(apply),
