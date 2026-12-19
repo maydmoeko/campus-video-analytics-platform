@@ -24,6 +24,7 @@ from video_analytics.dataset.count_events import (
     list_count_event_summaries,
     validate_and_import_count_events,
 )
+from video_analytics.dataset.explorer import ExplorerMediaDecodeError
 
 data_studio_bp = Blueprint("data_studio", __name__)
 
@@ -700,7 +701,15 @@ def api_import_annotation_task_cvat(task_id: int) -> tuple[Response, int]:
 def api_dataset_explorer_tree() -> Response:
     """Return Dataset Studio file-explorer folder hierarchy across all 6 project data/model roots (`[REQ-015-08]`)."""
     container = get_container()
-    return jsonify(container.datasets.build_dataset_explorer_tree())
+    raw_fo = request.args.get("folders_only")
+    folders_only = (
+        True
+        if raw_fo is None or not raw_fo.strip()
+        else raw_fo.strip().lower() not in {"0", "false", "no", "off"}
+    )
+    return jsonify(
+        container.datasets.build_dataset_explorer_tree(folders_only=folders_only)
+    )
 
 
 @data_studio_bp.get("/api/dataset/explorer/inspect")
@@ -715,6 +724,7 @@ def api_dataset_explorer_inspect() -> tuple[Response, int]:
     page = query_int("page", 1, minimum=1)
     per_page = query_int("per_page", 60, minimum=1, maximum=200)
     q = (request.args.get("q") or "").strip()
+    sort = (request.args.get("sort") or "name_asc").strip()
     try:
         info = container.datasets.inspect_dataset_explorer_node(
             node_path,
@@ -722,12 +732,43 @@ def api_dataset_explorer_inspect() -> tuple[Response, int]:
             page=page,
             per_page=per_page,
             q=q,
+            sort=sort,
         )
     except ConfigValidationError as exc:
         return jsonify({"error": sanitize_error_message(str(exc))}), 400
     except FileNotFoundError as exc:
         raise ResourceNotFoundError(str(exc)) from exc
     return jsonify(info), 200
+
+
+@data_studio_bp.get("/api/dataset/explorer/thumb")
+@roles_required("Admin")
+def api_dataset_explorer_thumb() -> tuple[Response, int] | Response:
+    """Serve disk-cached JPEG video/image thumbnail (or sandboxed SVG) across all Explorer roots."""
+    container = get_container()
+    rel_path = (request.args.get("path") or request.args.get("rel_path") or "").strip()
+    max_w = query_int("w", 320, minimum=64, maximum=640)
+    try:
+        thumb_path = container.datasets.resolve_explorer_thumb_file(
+            rel_path, max_width=max_w
+        )
+    except ConfigValidationError as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 400
+    except FileNotFoundError as exc:
+        raise ResourceNotFoundError(str(exc)) from exc
+    except ExplorerMediaDecodeError as exc:
+        return jsonify({"error": sanitize_error_message(str(exc))}), 422
+
+    if thumb_path.suffix.lower() == ".svg":
+        resp = send_file(thumb_path, mimetype="image/svg+xml", conditional=True)
+        resp.headers["Content-Security-Policy"] = "sandbox"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "private, max-age=86400"
+        return resp
+
+    resp = send_file(thumb_path, mimetype="image/jpeg", conditional=True)
+    resp.headers["Cache-Control"] = "private, max-age=86400"
+    return resp
 
 
 @data_studio_bp.get("/api/dataset/explorer/media")
@@ -742,7 +783,14 @@ def api_dataset_explorer_media() -> tuple[Response, int] | Response:
         return jsonify({"error": sanitize_error_message(str(exc))}), 400
     except FileNotFoundError as exc:
         raise ResourceNotFoundError(str(exc)) from exc
+    ext = media_path.suffix.lower()
+    if ext == ".svg":
+        resp = send_file(media_path, mimetype="image/svg+xml", conditional=True)
+        resp.headers["Content-Security-Policy"] = "sandbox"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "private, max-age=300"
+        return resp
     resp = send_file(media_path, conditional=True)
-    if media_path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".svg"}:
+    if ext in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}:
         resp.headers["Cache-Control"] = "private, max-age=300"
     return resp

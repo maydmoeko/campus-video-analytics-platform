@@ -2,6 +2,10 @@
 {% from "layout/_icons.html" import icon %}
 {% block title %}Dataset Studio · UCSY Campus Video Analytics{% endblock %}
 
+{% block extra_head %}
+<link href="{{ url_for('static', filename='css/explorer.css') }}" rel="stylesheet">
+{% endblock %}
+
 {% block content %}
 {% set prof = studio.profile %}
 {% set cls_dist = prof.class_distribution %}
@@ -303,29 +307,101 @@
 <!-- TAB 2: Dataset Explorer (Aligned with visual tab order: Overview -> Explorer -> Versions -> Weather -> Workflow) -->
 <section id="panel-explorer" class="d-none" role="tabpanel" aria-labelledby="tab-explorer">
   <div class="row g-3 cva-explorer-layout">
-    <div class="col-12 col-lg-4">
-      <div class="cva-card h-100 d-flex flex-column">
-        <div class="cva-card-header d-flex justify-content-between align-items-center py-2">
-          <span class="d-inline-flex align-items-center gap-2">{{ icon('vault', 15) }} <span>Project Data &amp; Model Tree</span></span>
-          <button type="button" id="refreshDatasetExplorerBtn" class="cva-action-pill" aria-label="Refresh Dataset Explorer tree">Refresh</button>
+    <div class="col-12 col-lg-4 col-xl-3">
+      <div class="cva-card h-100 d-flex flex-column cva-exp-sidebar-card">
+        <div class="cva-card-header d-flex justify-content-between align-items-center py-2 px-3">
+          <span class="d-inline-flex align-items-center gap-2 text-truncate">{{ icon('vault', 15) }} <span>Project Folders &amp; Splits</span></span>
+          <button type="button" id="refreshDatasetExplorerBtn" class="cva-action-pill flex-shrink-0" aria-label="Refresh Dataset Explorer tree">Refresh</button>
         </div>
         <div class="p-2 border-bottom" style="border-color: var(--cva-border-soft) !important;">
-          <label for="datasetExplorerSearchInput" class="visually-hidden">Filter Dataset Explorer folders and files</label>
-          <input id="datasetExplorerSearchInput" type="search" class="form-control form-control-sm" placeholder="Filter folders, splits, clips, or manifests..." aria-label="Filter Dataset Explorer folders and files">
+          <label for="datasetExplorerSearchInput" class="visually-hidden">Filter Dataset Explorer folders and splits</label>
+          <input id="datasetExplorerSearchInput" type="search" class="form-control form-control-sm" placeholder="Filter folders or splits..." aria-label="Filter Dataset Explorer folders and splits">
         </div>
-        <div id="datasetExplorerTree" class="cva-explorer-tree p-2 flex-grow-1" role="tree" aria-label="Dataset Studio file explorer">
+        <div id="datasetExplorerTree" class="cva-explorer-tree p-2 flex-grow-1" role="tree" aria-label="Dataset Studio folder tree">
           <div class="small cva-muted p-2">Open Dataset Explorer to load project dataset and model folders...</div>
         </div>
       </div>
     </div>
 
-    <div class="col-12 col-lg-8">
-      <div class="cva-card h-100">
-        <div class="cva-card-header d-flex flex-wrap justify-content-between align-items-center gap-2 py-2">
-          <span id="datasetExplorerBreadcrumb" class="small fw-semibold text-truncate" style="max-width: 72%;">Select a folder, split, or asset on the left to inspect</span>
-          <span id="datasetExplorerKindBadge" class="cva-soft-badge cva-icon-sky">Explorer</span>
+    <div class="col-12 col-lg-8 col-xl-9">
+      <div class="cva-card h-100 d-flex flex-column cva-exp-main-card">
+        <div class="cva-exp-navbar">
+          <div class="cva-exp-nav-btns" role="group" aria-label="Explorer navigation history">
+            <button type="button" id="expNavBackBtn" class="cva-action-pill cva-exp-icon-btn" aria-label="Back" title="Back (Backspace)" disabled>
+              {{ icon('arrow-left', 14) }}
+            </button>
+            <button type="button" id="expNavForwardBtn" class="cva-action-pill cva-exp-icon-btn" aria-label="Forward" title="Forward" disabled>
+              {{ icon('arrow-right', 14) }}
+            </button>
+            <button type="button" id="expNavUpBtn" class="cva-action-pill cva-exp-icon-btn" aria-label="Up to parent folder" title="Up to parent folder" disabled>
+              {{ icon('arrow-up', 14) }}
+            </button>
+          </div>
+
+          <div class="cva-exp-pathbar">
+            <nav id="datasetExplorerBreadcrumb" class="cva-exp-crumbs" aria-label="Explorer location breadcrumb">
+              <span class="small cva-muted">Select a folder, split, or asset to browse</span>
+            </nav>
+            <form id="expPathEditForm" class="cva-exp-path-form d-none" novalidate>
+              <label for="expPathInput" class="visually-hidden">Dataset Explorer path</label>
+              <input id="expPathInput" type="text" class="form-control form-control-sm cva-exp-path-input" placeholder="e.g. data/datasets/campus6/images or virtual://splits/train" aria-label="Dataset Explorer path" autocomplete="off" spellcheck="false">
+              <button type="submit" id="expPathGoBtn" class="cva-btn-charcoal py-0 px-2 cva-exp-path-go">Go</button>
+              <button type="button" id="expPathCancelBtn" class="cva-action-pill">Cancel</button>
+            </form>
+            <button type="button" id="expPathEditToggleBtn" class="cva-action-pill cva-exp-icon-btn flex-shrink-0" aria-label="Edit path" title="Edit path (Ctrl+L)">
+              <svg class="cva-icon-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+              </svg>
+            </button>
+          </div>
+
+          <span id="datasetExplorerKindBadge" class="cva-soft-badge cva-icon-sky flex-shrink-0">Explorer</span>
         </div>
-        <div id="datasetExplorerInspector" class="cva-explorer-inspector p-3">
+
+        <div id="expPathErrorBanner" class="cva-exp-error-banner d-none" role="alert" aria-live="assertive"></div>
+
+        <div id="expDirToolbar" class="cva-exp-toolbar d-none">
+          <div class="cva-exp-view-seg" role="group" aria-label="View mode">
+            <button type="button" id="expViewListBtn" class="cva-action-pill active" data-view-mode="list" aria-pressed="true" title="List view">
+              {{ icon('list', 13) }} <span>List</span>
+            </button>
+            <button type="button" id="expViewCompactBtn" class="cva-action-pill" data-view-mode="compact" aria-pressed="false" title="Compact columns view">
+              <svg class="cva-icon-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="7" height="7" rx="1"/><rect x="14" y="4" width="7" height="7" rx="1"/><rect x="3" y="13" width="7" height="7" rx="1"/><rect x="14" y="13" width="7" height="7" rx="1"/>
+              </svg>
+              <span>Compact</span>
+            </button>
+            <button type="button" id="expViewGridBtn" class="cva-action-pill" data-view-mode="grid" aria-pressed="false" title="Thumbnail grid view">
+              <svg class="cva-icon-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/>
+              </svg>
+              <span>Grid</span>
+            </button>
+          </div>
+
+          <div class="cva-exp-filter-wrap">
+            <label for="expDirFilterInput" class="visually-hidden">Filter items in current folder</label>
+            <input id="expDirFilterInput" type="search" class="form-control form-control-sm" placeholder="Filter this folder..." aria-label="Filter items in current folder">
+            <button type="button" id="expDirFilterClearBtn" class="cva-action-pill d-none" aria-label="Clear folder filter">Clear</button>
+          </div>
+
+          <div class="cva-exp-selects">
+            <select id="expDirSortSelect" class="form-select form-select-sm" style="width: auto;" aria-label="Sort folder items">
+              <option value="name_asc" selected>Name (A-Z)</option>
+              <option value="name_desc">Name (Z-A)</option>
+              <option value="size_desc">Size (Largest)</option>
+              <option value="type_asc">Type</option>
+            </select>
+            <select id="expDirPerPageSelect" class="form-select form-select-sm" style="width: auto;" aria-label="Items per page">
+              <option value="24">24 / page</option>
+              <option value="48" selected>48 / page</option>
+              <option value="96">96 / page</option>
+              <option value="120">120 / page</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="datasetExplorerInspector" class="cva-explorer-inspector p-3 flex-grow-1">
           <div class="small cva-muted">
             Browse <strong>Raw Video Recordings</strong>, <strong>Dataset Split Views (train / val / test / unassigned)</strong>,
             <strong>Active Dataset Files</strong> (<code>images/</code>, <code>labels/</code>, <code>splits/</code>, <code>data.yaml</code>, <code>annotations_meta.json</code>, <code>freeze_manifest.json</code>),

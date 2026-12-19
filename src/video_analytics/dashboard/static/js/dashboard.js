@@ -3190,6 +3190,7 @@
   function initDatasetExplorer() {
     const treeEl = document.getElementById("datasetExplorerTree");
     const inspEl = document.getElementById("datasetExplorerInspector");
+    const expPanel = document.getElementById("panel-explorer");
     if (!treeEl || !inspEl) return;
 
     const searchEl = document.getElementById("datasetExplorerSearchInput");
@@ -3197,6 +3198,23 @@
     const crumbEl = document.getElementById("datasetExplorerBreadcrumb");
     const kindBadge = document.getElementById("datasetExplorerKindBadge");
 
+    const backBtn = document.getElementById("expNavBackBtn");
+    const fwdBtn = document.getElementById("expNavForwardBtn");
+    const upBtn = document.getElementById("expNavUpBtn");
+    const pathEditToggleBtn = document.getElementById("expPathEditToggleBtn");
+    const pathEditForm = document.getElementById("expPathEditForm");
+    const pathInput = document.getElementById("expPathInput");
+    const pathCancelBtn = document.getElementById("expPathCancelBtn");
+    const pathErrorBanner = document.getElementById("expPathErrorBanner");
+
+    const dirToolbar = document.getElementById("expDirToolbar");
+    const viewModeBtns = Array.from(document.querySelectorAll("[data-view-mode]"));
+    const dirFilterInput = document.getElementById("expDirFilterInput");
+    const dirFilterClearBtn = document.getElementById("expDirFilterClearBtn");
+    const dirSortSelect = document.getElementById("expDirSortSelect");
+    const dirPerPageSelect = document.getElementById("expDirPerPageSelect");
+
+    const VIEW_MODE_STORAGE_KEY = "cva-explorer-view-mode";
     const BOX_COLORS = {
       0: "#10b981",
       1: "#06b6d4",
@@ -3206,17 +3224,61 @@
       5: "#ef4444",
     };
 
+    function loadViewMode() {
+      try {
+        const saved = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+        if (saved === "list" || saved === "compact" || saved === "grid") return saved;
+      } catch (_err) {
+        /* ignore storage errors */
+      }
+      return "list";
+    }
+
     let treeRoots = [];
     let activePath = "";
+    let currentMeta = null;
     let dirQuery = "";
+    let dirSort = (dirSortSelect && dirSortSelect.value) || "name_asc";
+    let perPage = Number(dirPerPageSelect && dirPerPageSelect.value) || 48;
+    let currentPage = 1;
+    let viewMode = loadViewMode();
     let treeLoaded = false;
+    let navHistory = [];
+    let navIndex = -1;
+    let selectedPath = "";
+    let activeAbortController = null;
+    let activeBoxDrawHandler = null;
 
-    function syncActiveTreeHighlight() {
-      treeEl.querySelectorAll(".cva-explorer-node-btn[data-node-path]").forEach(function (btn) {
-        const isAct = (btn.getAttribute("data-node-path") || "") === activePath;
-        btn.classList.toggle("active", isAct);
-        btn.setAttribute("aria-selected", isAct ? "true" : "false");
-      });
+    function svgIcon(kind, size) {
+      const s = size || 15;
+      const base =
+        '<svg class="cva-icon-svg" width="' +
+        s +
+        '" height="' +
+        s +
+        '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+      if (kind === "directory" || kind === "virtual_split") {
+        return base + '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>';
+      }
+      if (kind === "video") {
+        return base + '<rect x="2" y="5" width="14" height="14" rx="2"/><polygon points="16 10 22 7 22 17 16 14 16 10"/></svg>';
+      }
+      if (kind === "image") {
+        return base + '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>';
+      }
+      if (kind === "weight") {
+        return base + '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>';
+      }
+      if (kind === "text") {
+        return base + '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/></svg>';
+      }
+      if (kind === "chevron") {
+        return '<svg class="cva-icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>';
+      }
+      if (kind === "arrow-left") {
+        return base + '<line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>';
+      }
+      return base + '<path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>';
     }
 
     function fmtBytes(bytes) {
@@ -3224,6 +3286,133 @@
       if (n < 1024) return n + " B";
       if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
       return (n / (1024 * 1024)).toFixed(2) + " MB";
+    }
+
+    function showPathError(msg) {
+      if (!pathErrorBanner) return;
+      if (!msg) {
+        pathErrorBanner.textContent = "";
+        pathErrorBanner.classList.add("d-none");
+        return;
+      }
+      pathErrorBanner.textContent = String(msg);
+      pathErrorBanner.classList.remove("d-none");
+    }
+
+    function openPathEdit() {
+      if (!pathEditForm || !pathInput) return;
+      if (crumbEl) crumbEl.classList.add("d-none");
+      if (pathEditToggleBtn) pathEditToggleBtn.classList.add("d-none");
+      pathEditForm.classList.remove("d-none");
+      pathInput.value = activePath || "";
+      pathInput.focus();
+      pathInput.select();
+    }
+
+    function closePathEdit(restoreFocus) {
+      if (!pathEditForm) return;
+      pathEditForm.classList.add("d-none");
+      if (crumbEl) crumbEl.classList.remove("d-none");
+      if (pathEditToggleBtn) pathEditToggleBtn.classList.remove("d-none");
+      showPathError("");
+      if (restoreFocus && pathEditToggleBtn) pathEditToggleBtn.focus();
+    }
+
+    function syncNavButtons() {
+      if (backBtn) backBtn.disabled = navIndex <= 0;
+      if (fwdBtn) fwdBtn.disabled = navIndex >= navHistory.length - 1;
+      if (upBtn) upBtn.disabled = !(currentMeta && currentMeta.parent_path);
+    }
+
+    function syncViewModeButtons() {
+      viewModeBtns.forEach(function (btn) {
+        const isAct = (btn.getAttribute("data-view-mode") || "") === viewMode;
+        btn.classList.toggle("active", isAct);
+        btn.setAttribute("aria-pressed", isAct ? "true" : "false");
+      });
+    }
+
+    function syncActiveTreeHighlight() {
+      const targetPath = activePath || "";
+      let matchedBtn = null;
+      let deepestPrefixLen = -1;
+      let prefixBtn = null;
+
+      treeEl.querySelectorAll(".cva-explorer-node-btn[data-node-path]").forEach(function (btn) {
+        const np = btn.getAttribute("data-node-path") || "";
+        const isExact = Boolean(targetPath && np === targetPath);
+        btn.classList.toggle("active", isExact);
+        btn.setAttribute("aria-selected", isExact ? "true" : "false");
+        if (isExact) {
+          matchedBtn = btn;
+        } else if (targetPath && np && targetPath.startsWith(np + "/") && np.length > deepestPrefixLen) {
+          deepestPrefixLen = np.length;
+          prefixBtn = btn;
+        }
+      });
+
+      const expandTarget = matchedBtn || prefixBtn;
+      if (expandTarget) {
+        let cur = expandTarget.parentNode;
+        while (cur && cur !== treeEl) {
+          if (cur.classList && cur.classList.contains("cva-explorer-children")) {
+            cur.classList.remove("d-none");
+            let parentBtn = cur.previousElementSibling || null;
+            if (!parentBtn && cur.parentNode && Array.isArray(cur.parentNode.children)) {
+              const sibs = cur.parentNode.children;
+              const idx = sibs.indexOf(cur);
+              if (idx > 0) parentBtn = sibs[idx - 1];
+            }
+            if (parentBtn && parentBtn.hasAttribute("aria-expanded")) {
+              parentBtn.setAttribute("aria-expanded", "true");
+            }
+          }
+          cur = cur.parentNode;
+        }
+      }
+    }
+
+    function renderBreadcrumbs(data) {
+      if (!crumbEl) return;
+      crumbEl.innerHTML = "";
+      const segs = data && Array.isArray(data.breadcrumbs) && data.breadcrumbs.length ? data.breadcrumbs : null;
+      if (!segs) {
+        const rawLabel = (data && (data.path || data.name)) || activePath || "Select a folder, split, or asset to browse";
+        const span = document.createElement("span");
+        span.className = "small fw-semibold text-truncate";
+        span.textContent = rawLabel;
+        span.title = rawLabel;
+        crumbEl.appendChild(span);
+        return;
+      }
+
+      segs.forEach(function (seg, idx) {
+        if (idx > 0) {
+          const sep = document.createElement("span");
+          sep.className = "cva-exp-crumb-sep";
+          sep.setAttribute("aria-hidden", "true");
+          sep.textContent = "/";
+          crumbEl.appendChild(sep);
+        }
+        const isLast = idx === segs.length - 1;
+        if (seg.clickable && seg.path) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "cva-exp-crumb-btn" + (isLast ? " is-current" : "");
+          btn.textContent = seg.label || seg.path;
+          btn.title = seg.path;
+          btn.addEventListener("click", function () {
+            inspectNode({ path: seg.path, page: 1, q: "", historyMode: "push" });
+          });
+          crumbEl.appendChild(btn);
+        } else {
+          const sp = document.createElement("span");
+          sp.className = "cva-exp-crumb-static";
+          sp.textContent = seg.label || "";
+          sp.title = seg.label || "";
+          crumbEl.appendChild(sp);
+        }
+      });
     }
 
     function filterTreeNode(node, q) {
@@ -3243,7 +3432,7 @@
       const filteredRoots = treeRoots.map((r) => filterTreeNode(r, q)).filter(Boolean);
       treeEl.innerHTML = "";
       if (!filteredRoots.length) {
-        treeEl.innerHTML = '<div class="small cva-muted p-2">No folders or assets match filter.</div>';
+        treeEl.innerHTML = '<div class="small cva-muted p-2">No folders or splits match filter.</div>';
         return;
       }
 
@@ -3253,17 +3442,10 @@
         const btn = document.createElement("button");
         btn.type = "button";
         const nodePath = node.path || (node.virtual_split ? "virtual://splits/" + node.virtual_split : "");
-        btn.className = "cva-explorer-node-btn" + (nodePath && nodePath === activePath ? " active" : "");
+        btn.className = "cva-explorer-node-btn cva-exp-tree-btn" + (nodePath && nodePath === activePath ? " active" : "");
         btn.setAttribute("role", "treeitem");
         btn.setAttribute("data-node-path", nodePath);
         btn.setAttribute("aria-selected", nodePath && nodePath === activePath ? "true" : "false");
-        const titleTxt = node.label || node.name || nodePath;
-        const countTag = node.item_count !== undefined
-          ? '<span class="cva-soft-badge cva-icon-sky">' + escHtml(node.item_count) + "</span>"
-          : (node.size_bytes !== undefined ? '<span class="small cva-muted">' + escHtml(fmtBytes(node.size_bytes)) + "</span>" : "");
-        btn.innerHTML =
-          '<span class="text-truncate">' + escHtml(titleTxt) + "</span>" + countTag;
-        btn.title = node.description || nodePath;
 
         const kids = Array.isArray(node.children) ? node.children : [];
         let childWrap = null;
@@ -3278,16 +3460,36 @@
           });
         }
 
+        const titleTxt = node.label || node.name || nodePath;
+        const chevHtml = kids.length
+          ? '<span class="cva-exp-tree-chev">' + svgIcon("chevron", 12) + "</span>"
+          : '<span class="cva-exp-tree-chev-spacer"></span>';
+        const countTag = node.item_count !== undefined
+          ? '<span class="cva-soft-badge cva-icon-sky flex-shrink-0">' + escHtml(node.item_count) + "</span>"
+          : (node.size_bytes !== undefined ? '<span class="small cva-muted flex-shrink-0">' + escHtml(fmtBytes(node.size_bytes)) + "</span>" : "");
+        btn.innerHTML =
+          '<span class="cva-exp-tree-left">' +
+          chevHtml +
+          svgIcon(node.virtual_split ? "virtual_split" : "directory", 14) +
+          '<span class="cva-exp-tree-label">' + escHtml(titleTxt) + "</span>" +
+          "</span>" +
+          countTag;
+        btn.title = node.description ? titleTxt + " — " + node.description : nodePath;
+
         btn.addEventListener("click", function () {
           if (childWrap && depth > 0) {
-            const nowHidden = childWrap.classList.toggle("d-none");
-            btn.setAttribute("aria-expanded", nowHidden ? "false" : "true");
+            if (nodePath && nodePath === activePath) {
+              const nowHidden = childWrap.classList.toggle("d-none");
+              btn.setAttribute("aria-expanded", nowHidden ? "false" : "true");
+            } else {
+              childWrap.classList.remove("d-none");
+              btn.setAttribute("aria-expanded", "true");
+            }
           }
-          dirQuery = "";
           if (node.virtual_split) {
-            inspectNode({ virtualSplit: node.virtual_split, path: node.path || "", page: 1 });
+            inspectNode({ virtualSplit: node.virtual_split, path: node.path || "", page: 1, q: "", historyMode: "push" });
           } else if (node.path) {
-            inspectNode({ path: node.path, page: 1 });
+            inspectNode({ path: node.path, page: 1, q: "", historyMode: "push" });
           }
         });
 
@@ -3301,210 +3503,648 @@
       });
     }
 
-    async function inspectNode(opts) {
-      const pathVal = opts.path || "";
-      const vSplit = opts.virtualSplit || "";
-      const page = opts.page || 1;
-      const qVal = opts.q !== undefined ? opts.q : dirQuery;
-      dirQuery = qVal;
-      activePath = pathVal || (vSplit ? "virtual://splits/" + vSplit : "");
-      syncActiveTreeHighlight();
+    function clearBoxDrawHandler() {
+      if (activeBoxDrawHandler) {
+        window.removeEventListener("resize", activeBoxDrawHandler);
+        activeBoxDrawHandler = null;
+      }
+    }
 
-      const qs = new URLSearchParams();
-      if (vSplit) qs.set("virtual_split", vSplit);
-      else if (pathVal) qs.set("path", pathVal);
-      if (qVal) qs.set("q", qVal);
-      qs.set("page", String(page));
-      qs.set("per_page", "50");
-
-      inspEl.innerHTML = '<div class="small cva-muted">Inspecting ' + escHtml(activePath) + "...</div>";
-      try {
-        const resp = await fetch("/api/dataset/explorer/inspect?" + qs.toString(), {
-          headers: { Accept: "application/json" },
-        });
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          inspEl.innerHTML = '<div class="cva-live-error-banner">' + escHtml(data.error || "Failed to inspect asset.") + "</div>";
-          return;
-        }
-        if (crumbEl) crumbEl.textContent = data.path || data.name || activePath;
-        if (kindBadge) kindBadge.textContent = String(data.preview_kind || data.kind || "asset").toUpperCase();
-
-        const descHtml = data.description
-          ? '<div class="cva-info-banner py-2 px-3 mb-3"><div class="small">' + escHtml(data.description) + "</div></div>"
-          : "";
-
-        if (data.preview_kind === "directory") {
-          let splitMetaHtml = "";
-          if (data.class_counts) {
-            const pills = Object.entries(data.class_counts)
-              .map(([cn, cnt]) => '<span class="cva-soft-badge cva-icon-sky text-capitalize">' + escHtml(cn) + ": " + escHtml(cnt) + "</span>")
-              .join(" ");
-            splitMetaHtml =
-              '<div class="d-flex flex-wrap gap-1 mb-2">' +
-              '<span class="cva-soft-badge cva-icon-mint">Frames: ' + escHtml(data.total_items || 0) + "</span> " +
-              '<span class="cva-soft-badge cva-icon-lavender">Empty: ' + escHtml(data.empty_frame_count || 0) + "</span> " +
-              pills +
-              "</div>";
-          }
-          const items = Array.isArray(data.items) ? data.items : [];
-          const totalPages = Math.max(1, Math.ceil((data.total_items || items.length) / (data.per_page || 50)));
-          const rowsHtml = items.length
-            ? items
-                .map((it) => {
-                  const extra = it.box_count !== undefined
-                    ? (it.has_label_file ? it.box_count + " box(es) · " + (it.label_source || "labeled") : "Unlabeled")
-                    : (it.kind === "directory" ? (it.item_count || 0) + " item(s)" : fmtBytes(it.size_bytes));
-                  return (
-                    '<tr>' +
-                    '<td><button type="button" class="cva-explorer-node-btn py-1 px-2 js-exp-item" data-item-path="' + escHtml(it.path) + '">' +
-                    "<code>" + escHtml(it.name) + "</code></button></td>" +
-                    '<td class="small cva-muted">' + escHtml(it.preview_kind || it.kind) + "</td>" +
-                    '<td class="text-end small">' + escHtml(extra) + "</td>" +
-                    "</tr>"
-                  );
-                })
-                .join("")
-            : '<tr><td colspan="3" class="text-center cva-muted py-3">Folder is empty.</td></tr>';
-
-          inspEl.innerHTML =
-            descHtml +
-            splitMetaHtml +
-            '<div class="d-flex gap-2 mb-2">' +
-            '<input id="expDirFilterInput" type="search" class="form-control form-control-sm" placeholder="Filter files in this folder..." aria-label="Filter files in folder" value="' + escHtml(qVal) + '">' +
-            '<button type="button" id="expDirFilterBtn" class="cva-action-pill">Filter</button>' +
-            "</div>" +
-            '<div class="table-responsive"><table class="table table-sm align-middle mb-2">' +
-            "<thead><tr><th>Name</th><th>Type</th><th class=\"text-end\">Details</th></tr></thead>" +
-            "<tbody>" + rowsHtml + "</tbody></table></div>" +
-            '<div class="d-flex justify-content-between align-items-center mt-2">' +
-            '<button type="button" class="cva-btn-ghost py-0 px-2" id="expPrevPageBtn" ' + (page <= 1 ? "disabled" : "") + ">Prev</button>" +
-            '<span class="small cva-muted">Page ' + escHtml(page) + " / " + escHtml(totalPages) + " (" + escHtml(data.total_items || 0) + " items)</span>" +
-            '<button type="button" class="cva-btn-ghost py-0 px-2" id="expNextPageBtn" ' + (page >= totalPages ? "disabled" : "") + ">Next</button>" +
-            "</div>";
-
-          const dirIn = document.getElementById("expDirFilterInput");
-          const dirBtn = document.getElementById("expDirFilterBtn");
-          if (dirBtn && dirIn) {
-            dirBtn.addEventListener("click", () => inspectNode({ path: pathVal, virtualSplit: vSplit, page: 1, q: dirIn.value.trim() }));
-            dirIn.addEventListener("keydown", (ev) => {
-              if (ev.key === "Enter") {
-                ev.preventDefault();
-                inspectNode({ path: pathVal, virtualSplit: vSplit, page: 1, q: dirIn.value.trim() });
-              }
-            });
-          }
-          inspEl.querySelectorAll(".js-exp-item").forEach((b) => {
-            b.addEventListener("click", function () {
-              inspectNode({ path: b.getAttribute("data-item-path") || "", page: 1, q: "" });
-            });
-          });
-          const pBtn = document.getElementById("expPrevPageBtn");
-          const nBtn = document.getElementById("expNextPageBtn");
-          if (pBtn) pBtn.addEventListener("click", () => page > 1 && inspectNode({ path: pathVal, virtualSplit: vSplit, page: page - 1, q: qVal }));
-          if (nBtn) nBtn.addEventListener("click", () => page < totalPages && inspectNode({ path: pathVal, virtualSplit: vSplit, page: page + 1, q: qVal }));
-          return;
-        }
-
-        if (data.preview_kind === "image") {
-          const prov = data.provenance || {};
-          inspEl.innerHTML =
-            descHtml +
-            '<div class="d-flex flex-wrap gap-1 mb-2">' +
-            '<span class="cva-soft-badge cva-icon-lavender">Split: ' + escHtml(data.split || "unassigned") + "</span>" +
-            '<span class="cva-soft-badge cva-icon-sky">' + escHtml(data.width || 0) + "×" + escHtml(data.height || 0) + " · " + escHtml(fmtBytes(data.size_bytes)) + "</span>" +
-            '<span class="cva-soft-badge ' + (data.has_label_file ? "cva-icon-mint" : "cva-icon-peach") + '">' +
-            (data.has_label_file ? escHtml(data.box_count) + " YOLO box(es)" : "No .txt label file") + "</span>" +
-            (prov.label_source ? '<span class="cva-soft-badge cva-icon-sky">Source: ' + escHtml(prov.label_source) + (prov.reviewed ? " · Reviewed" : "") + "</span>" : "") +
-            (prov.condition ? '<span class="cva-soft-badge cva-icon-lavender">Condition: ' + escHtml(prov.condition) + "</span>" : "") +
-            "</div>" +
-            '<div class="cva-explorer-img-stage mb-2">' +
-            '<img id="expPreviewImg" src="' + escHtml(safeRelUrl(data.media_url)) + '" alt="' + escHtml(data.name) + '">' +
-            '<canvas id="expPreviewBoxCanvas"></canvas>' +
-            "</div>" +
-            (data.has_label_file
-              ? '<div class="small fw-semibold mb-1">Paired YOLO Label (<code>' + escHtml(data.label_path || "labels/*.txt") + "</code>)</div>" +
-                '<pre class="cva-log-viewer mb-0">' + escHtml(data.label_text || "(0-box verified hard-negative empty file)") + "</pre>"
-              : "");
-
-          const imgEl = document.getElementById("expPreviewImg");
-          const cnvEl = document.getElementById("expPreviewBoxCanvas");
-          if (imgEl && cnvEl && Array.isArray(data.boxes)) {
-            const drawExpBoxes = function () {
-              cnvEl.width = imgEl.clientWidth || imgEl.naturalWidth || 640;
-              cnvEl.height = imgEl.clientHeight || imgEl.naturalHeight || 360;
-              const ictx = cnvEl.getContext("2d");
-              ictx.clearRect(0, 0, cnvEl.width, cnvEl.height);
-              data.boxes.forEach((b) => {
-                const x = (b.xc - b.w * 0.5) * cnvEl.width;
-                const y = (b.yc - b.h * 0.5) * cnvEl.height;
-                const bw = b.w * cnvEl.width;
-                const bh = b.h * cnvEl.height;
-                const col = BOX_COLORS[b.class_id] || "#3b82f6";
-                ictx.strokeStyle = col;
-                ictx.lineWidth = 2;
-                ictx.strokeRect(x, y, bw, bh);
-                ictx.fillStyle = col;
-                const lbl = b.class_name || String(b.class_id);
-                ictx.fillRect(x, Math.max(0, y - 16), lbl.length * 7 + 10, 16);
-                ictx.fillStyle = "#ffffff";
-                ictx.font = "600 11px sans-serif";
-                ictx.fillText(lbl, x + 4, Math.max(12, y - 4));
-              });
-            };
-            imgEl.addEventListener("load", drawExpBoxes);
-            if (imgEl.complete && imgEl.naturalWidth > 0) {
-              drawExpBoxes();
-            }
-          }
-          return;
-        }
-
-        if (data.preview_kind === "video") {
-          const vm = data.video_meta || {};
-          inspEl.innerHTML =
-            descHtml +
-            '<div class="d-flex flex-wrap gap-1 mb-2">' +
-            '<span class="cva-soft-badge cva-icon-sky">' + escHtml(vm.width || 0) + "×" + escHtml(vm.height || 0) + "</span>" +
-            '<span class="cva-soft-badge cva-icon-mint">' + escHtml(Number(vm.fps || 0).toFixed(2)) + " FPS</span>" +
-            '<span class="cva-soft-badge cva-icon-lavender">' + escHtml(Number(vm.duration_s || 0).toFixed(1)) + "s · " + escHtml(vm.frame_count || 0) + " frames</span>" +
-            '<span class="cva-soft-badge cva-icon-sky">' + escHtml(fmtBytes(data.size_bytes)) + "</span>" +
-            '<a class="cva-action-pill ms-auto" href="/?clip=' + encodeURIComponent(data.path) + '">Open in Live Monitor</a>' +
-            '<a class="cva-action-pill" href="/annotate?clip=' + encodeURIComponent(data.path) + '">Sample in Frames &amp; Auto-Label</a>' +
-            "</div>" +
-            '<video class="cva-video-frame" controls preload="metadata" src="' + escHtml(safeRelUrl(data.media_url)) + '"></video>';
-          return;
-        }
-
-        if (data.preview_kind === "weight") {
-          const wm = data.weight_meta || {};
-          inspEl.innerHTML =
-            descHtml +
-            '<div class="cva-resource-item">' +
-            "<div>" +
-            '<div class="fw-semibold small"><code>' + escHtml(data.path) + "</code></div>" +
-            '<div class="small cva-muted mt-1">Size: <strong>' + escHtml(wm.size_mb || 0) + ' MB</strong> · Header SHA-256: <code>' + escHtml(wm.header_sha256_16 || "—") + "</code></div>" +
-            '<div class="small cva-muted mt-1">Registered DB Detector Entries: <strong>' + escHtml((wm.registered_models || []).length) + "</strong></div>" +
-            "</div></div>";
-          return;
-        }
-
-        // Default: text / manifest / CSV / log preview
+    function renderLandingState() {
+      clearBoxDrawHandler();
+      if (dirToolbar) dirToolbar.classList.add("d-none");
+      if (kindBadge) kindBadge.textContent = "Explorer";
+      renderBreadcrumbs(null);
+      syncNavButtons();
+      if (!treeRoots.length) {
         inspEl.innerHTML =
+          '<div class="small cva-muted">Browse Raw Video Recordings, Dataset Split Views, Active Dataset Files, Frozen Snapshots, Tracking Ground Truth, and Model Weights &amp; Runs.</div>';
+        return;
+      }
+      const cardsHtml = treeRoots
+        .map(function (r) {
+          const targetPath = r.path || "";
+          const badge = r.item_count !== undefined ? escHtml(r.item_count) + " items" : "";
+          return (
+            '<button type="button" class="cva-exp-root-card js-exp-root-card" data-root-path="' +
+            escHtml(targetPath) +
+            '" title="' +
+            escHtml(targetPath) +
+            '">' +
+            '<div class="d-flex align-items-center justify-content-between gap-2 w-100">' +
+            '<span class="cva-pastel-icon cva-icon-sky">' + svgIcon(r.key === "splits_view" ? "virtual_split" : "directory", 15) + "</span>" +
+            (badge ? '<span class="cva-soft-badge cva-icon-sky">' + badge + "</span>" : "") +
+            "</div>" +
+            '<div class="cva-exp-root-title">' + escHtml(r.label || r.name || targetPath) + "</div>" +
+            '<div class="cva-exp-root-desc">' + escHtml(r.description || targetPath) + "</div>" +
+            "</button>"
+          );
+        })
+        .join("");
+
+      inspEl.innerHTML =
+        '<div class="cva-exp-landing-lead">Choose a project collection below or from the folder tree on the left. Press <code>Ctrl+L</code> anytime to jump to a path.</div>' +
+        '<div class="cva-exp-root-grid">' + cardsHtml + "</div>";
+
+      inspEl.querySelectorAll(".js-exp-root-card").forEach(function (card) {
+        card.addEventListener("click", function () {
+          const p = card.getAttribute("data-root-path") || "";
+          if (p) inspectNode({ path: p, page: 1, q: "", historyMode: "push" });
+        });
+      });
+    }
+
+    function attachThumbFallbacks(rootEl) {
+      rootEl.querySelectorAll("img[data-fallback-kind]").forEach(function (img) {
+        const swapToFallback = function () {
+          const kind = img.getAttribute("data-fallback-kind") || "file";
+          if (img.classList && img.classList.contains("cva-exp-row-thumb")) {
+            const iconSpan = document.createElement("span");
+            iconSpan.className = "cva-exp-row-icon";
+            iconSpan.setAttribute("aria-hidden", "true");
+            iconSpan.innerHTML = svgIcon(kind, 14);
+            if (img.parentNode) img.parentNode.replaceChild(iconSpan, img);
+            return;
+          }
+          const ext = img.getAttribute("data-fallback-ext") || kind.toUpperCase();
+          const holder = document.createElement("div");
+          holder.className = "cva-exp-thumb-fallback";
+          holder.innerHTML = svgIcon(kind, 20) + "<span>" + escHtml(ext) + "</span>";
+          if (img.parentNode) img.parentNode.replaceChild(holder, img);
+        };
+        img.addEventListener("error", swapToFallback, { once: true });
+        if (img.complete && img.naturalWidth === 0) {
+          swapToFallback();
+        }
+      });
+    }
+
+    function itemMetaLabel(it) {
+      if (it.box_count !== undefined) {
+        return it.has_label_file
+          ? it.box_count + " box(es)" + (it.label_source ? " · " + it.label_source : "")
+          : "Unlabeled";
+      }
+      if (it.kind === "directory") return (it.item_count || 0) + " item(s)";
+      return fmtBytes(it.size_bytes);
+    }
+
+    function renderDirectoryView(data) {
+      clearBoxDrawHandler();
+      if (dirToolbar) dirToolbar.classList.remove("d-none");
+      syncViewModeButtons();
+
+      const items = Array.isArray(data.items) ? data.items : [];
+      const totalItems = Number(data.total_items ?? data.total ?? items.length) || 0;
+      const effPage = Number(data.page) || 1;
+      const effPerPage = Number(data.per_page) || perPage || 48;
+      const totalPages = Number(data.total_pages) || Math.max(1, Math.ceil(totalItems / Math.max(1, effPerPage)));
+
+      let splitMetaHtml = "";
+      if (data.class_counts) {
+        const pills = Object.entries(data.class_counts)
+          .map(([cn, cnt]) => '<span class="cva-soft-badge cva-icon-sky text-capitalize">' + escHtml(cn) + ": " + escHtml(cnt) + "</span>")
+          .join(" ");
+        splitMetaHtml =
+          '<div class="d-flex flex-wrap gap-1 mb-2">' +
+          '<span class="cva-soft-badge cva-icon-mint">Frames: ' + escHtml(totalItems) + "</span> " +
+          '<span class="cva-soft-badge cva-icon-lavender">Empty: ' + escHtml(data.empty_frame_count || 0) + "</span> " +
+          pills +
+          "</div>";
+      }
+
+      const contextHtml = data.description
+        ? '<div class="cva-exp-context-bar"><span class="text-truncate" title="' +
+          escHtml(data.description) +
+          '">' +
+          escHtml(data.description) +
+          '</span><span class="cva-soft-badge cva-icon-sky flex-shrink-0">' +
+          escHtml(totalItems) +
+          " items" +
+          (data.total_bytes ? " · " + escHtml(fmtBytes(data.total_bytes)) : "") +
+          "</span></div>"
+        : "";
+
+      let bodyHtml = "";
+      if (!items.length) {
+        bodyHtml =
+          '<div class="text-center cva-muted py-5 small">' +
+          (dirQuery ? "No items in this folder match filter <code>" + escHtml(dirQuery) + "</code>." : "Folder is empty.") +
+          "</div>";
+      } else if (viewMode === "grid") {
+        const cards = items
+          .map(function (it, idx) {
+            const pk = it.preview_kind || it.kind || "file";
+            const metaTxt = itemMetaLabel(it);
+            const thumbUrl = safeRelUrl(it.thumb_url || (pk === "image" ? it.media_url : ""));
+            const extMatch = String(it.name || "").match(/\.([A-Za-z0-9]+)$/);
+            const extLbl = extMatch ? extMatch[1].toUpperCase() : pk.toUpperCase();
+            const isSel = selectedPath && it.path === selectedPath;
+            let mediaHtml = "";
+            if (thumbUrl && (pk === "image" || pk === "video")) {
+              mediaHtml =
+                '<div class="cva-exp-thumb-box">' +
+                '<img class="cva-exp-thumb-img" loading="lazy" src="' +
+                escHtml(thumbUrl) +
+                '" alt="' +
+                escHtml(it.name) +
+                '" data-fallback-kind="' +
+                escHtml(pk) +
+                '" data-fallback-ext="' +
+                escHtml(extLbl) +
+                '">' +
+                (pk === "video"
+                  ? '<span class="cva-exp-grid-badge">VIDEO</span>'
+                  : (it.box_count !== undefined
+                    ? '<span class="cva-exp-grid-badge">' + escHtml(it.has_label_file ? it.box_count + " box" : "Unlabeled") + "</span>"
+                    : "")) +
+                "</div>";
+            } else {
+              mediaHtml =
+                '<div class="cva-exp-thumb-box is-nonmedia">' +
+                '<div class="cva-exp-thumb-fallback">' +
+                svgIcon(pk, 24) +
+                "<span>" +
+                escHtml(pk === "directory" ? "FOLDER" : extLbl) +
+                "</span></div></div>";
+            }
+            return (
+              '<button type="button" class="cva-exp-grid-card js-exp-item' +
+              (isSel ? " is-selected" : "") +
+              '" data-exp-item-idx="' +
+              idx +
+              '" data-item-path="' +
+              escHtml(it.path) +
+              '" title="' +
+              escHtml(it.name + " (" + metaTxt + ")") +
+              '">' +
+              mediaHtml +
+              '<div class="cva-exp-grid-body">' +
+              '<div class="cva-exp-grid-title">' + escHtml(it.name) + "</div>" +
+              '<div class="cva-exp-grid-sub">' + escHtml(metaTxt) + "</div>" +
+              "</div></button>"
+            );
+          })
+          .join("");
+        bodyHtml = '<div id="expBrowserList" class="cva-exp-thumb-grid" data-view-mode="grid">' + cards + "</div>";
+      } else if (viewMode === "compact") {
+        const tiles = items
+          .map(function (it, idx) {
+            const pk = it.preview_kind || it.kind || "file";
+            const metaTxt = it.kind === "directory" ? (it.item_count || 0) + " items" : fmtBytes(it.size_bytes);
+            const isSel = selectedPath && it.path === selectedPath;
+            return (
+              '<button type="button" class="cva-exp-compact-tile js-exp-item' +
+              (isSel ? " is-selected" : "") +
+              '" data-exp-item-idx="' +
+              idx +
+              '" data-item-path="' +
+              escHtml(it.path) +
+              '" title="' +
+              escHtml(it.name + " · " + itemMetaLabel(it)) +
+              '">' +
+              '<span class="cva-exp-row-icon">' + svgIcon(pk, 13) + "</span>" +
+              '<span class="cva-exp-item-name">' + escHtml(it.name) + "</span>" +
+              '<span class="cva-exp-compact-meta">' + escHtml(metaTxt) + "</span>" +
+              "</button>"
+            );
+          })
+          .join("");
+        bodyHtml = '<div id="expBrowserList" class="cva-exp-compact-grid" data-view-mode="compact">' + tiles + "</div>";
+      } else {
+        const rows = items
+          .map(function (it, idx) {
+            const pk = it.preview_kind || it.kind || "file";
+            const metaTxt = itemMetaLabel(it);
+            const thumbUrl = safeRelUrl(it.thumb_url || "");
+            const extMatch = String(it.name || "").match(/\.([A-Za-z0-9]+)$/);
+            const extLbl = extMatch ? extMatch[1].toUpperCase() : pk.toUpperCase();
+            const isSel = selectedPath && it.path === selectedPath;
+            const iconOrThumb =
+              thumbUrl && (pk === "image" || pk === "video")
+                ? '<img class="cva-exp-row-thumb" loading="lazy" src="' +
+                  escHtml(thumbUrl) +
+                  '" alt="" data-fallback-kind="' +
+                  escHtml(pk) +
+                  '" data-fallback-ext="' +
+                  escHtml(extLbl) +
+                  '">'
+                : '<span class="cva-exp-row-icon">' + svgIcon(pk, 14) + "</span>";
+            return (
+              '<button type="button" class="cva-exp-row js-exp-item' +
+              (isSel ? " is-selected" : "") +
+              '" data-exp-item-idx="' +
+              idx +
+              '" data-item-path="' +
+              escHtml(it.path) +
+              '" title="' +
+              escHtml(it.name + " (" + metaTxt + ")") +
+              '">' +
+              '<span class="cva-exp-row-main">' +
+              iconOrThumb +
+              '<span class="cva-exp-item-name">' + escHtml(it.name) + "</span>" +
+              "</span>" +
+              '<span class="cva-exp-row-type">' + escHtml(pk) + "</span>" +
+              '<span class="cva-exp-row-meta">' + escHtml(metaTxt) + "</span>" +
+              "</button>"
+            );
+          })
+          .join("");
+        bodyHtml = '<div id="expBrowserList" class="cva-exp-list" data-view-mode="list">' + rows + "</div>";
+      }
+
+      const paginationHtml =
+        '<div class="cva-exp-pagination">' +
+        '<div class="cva-exp-page-btns">' +
+        '<button type="button" class="cva-btn-ghost py-0 px-2" id="expFirstPageBtn" ' + (effPage <= 1 ? "disabled" : "") + ">First</button>" +
+        '<button type="button" class="cva-btn-ghost py-0 px-2" id="expPrevPageBtn" ' + (effPage <= 1 ? "disabled" : "") + ">Prev</button>" +
+        "</div>" +
+        '<span class="small cva-muted">Page ' + escHtml(effPage) + " / " + escHtml(totalPages) + " (" + escHtml(totalItems) + " items)</span>" +
+        '<div class="cva-exp-page-btns">' +
+        '<button type="button" class="cva-btn-ghost py-0 px-2" id="expNextPageBtn" ' + (effPage >= totalPages ? "disabled" : "") + ">Next</button>" +
+        '<button type="button" class="cva-btn-ghost py-0 px-2" id="expLastPageBtn" ' + (effPage >= totalPages ? "disabled" : "") + ">Last</button>" +
+        "</div>" +
+        "</div>";
+
+      inspEl.innerHTML = contextHtml + splitMetaHtml + bodyHtml + paginationHtml;
+      attachThumbFallbacks(inspEl);
+
+      const curPathVal = data.kind === "virtual_split" ? "" : (data.path || activePath);
+      const curVSplit = data.kind === "virtual_split" ? (data.split || "") : "";
+
+      inspEl.querySelectorAll(".js-exp-item").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const itemPath = btn.getAttribute("data-item-path") || "";
+          selectedPath = itemPath;
+          inspectNode({ path: itemPath, page: 1, q: "", historyMode: "push" });
+        });
+      });
+
+      const firstBtn = document.getElementById("expFirstPageBtn");
+      const prevBtn = document.getElementById("expPrevPageBtn");
+      const nextBtn = document.getElementById("expNextPageBtn");
+      const lastBtn = document.getElementById("expLastPageBtn");
+      if (firstBtn) firstBtn.addEventListener("click", () => effPage > 1 && inspectNode({ path: curPathVal, virtualSplit: curVSplit, page: 1, q: dirQuery, sort: dirSort, perPage: effPerPage, historyMode: "push" }));
+      if (prevBtn) prevBtn.addEventListener("click", () => effPage > 1 && inspectNode({ path: curPathVal, virtualSplit: curVSplit, page: effPage - 1, q: dirQuery, sort: dirSort, perPage: effPerPage, historyMode: "push" }));
+      if (nextBtn) nextBtn.addEventListener("click", () => effPage < totalPages && inspectNode({ path: curPathVal, virtualSplit: curVSplit, page: effPage + 1, q: dirQuery, sort: dirSort, perPage: effPerPage, historyMode: "push" }));
+      if (lastBtn) lastBtn.addEventListener("click", () => effPage < totalPages && inspectNode({ path: curPathVal, virtualSplit: curVSplit, page: totalPages, q: dirQuery, sort: dirSort, perPage: effPerPage, historyMode: "push" }));
+    }
+
+    function renderFilePreview(data) {
+      if (dirToolbar) dirToolbar.classList.add("d-none");
+      clearBoxDrawHandler();
+
+      const canGoBack = navIndex > 0 || Boolean(data.parent_path);
+      const previewHeaderHtml =
+        '<div class="cva-exp-preview-header">' +
+        '<div class="d-flex align-items-center gap-2 min-width-0" style="min-width:0;flex:1 1 auto;">' +
+        (canGoBack
+          ? '<button type="button" id="expPreviewBackBtn" class="cva-action-pill flex-shrink-0">' + svgIcon("arrow-left", 13) + "<span>Back</span></button>"
+          : "") +
+        '<span class="cva-exp-preview-title" title="' + escHtml(data.path || data.name) + '">' + escHtml(data.name || data.path) + "</span>" +
+        "</div>" +
+        '<span class="cva-soft-badge cva-icon-sky flex-shrink-0">' + escHtml(fmtBytes(data.size_bytes)) + "</span>" +
+        "</div>";
+
+      const descHtml = data.description
+        ? '<div class="cva-info-banner py-2 px-3 mb-3"><div class="small">' + escHtml(data.description) + "</div></div>"
+        : "";
+
+      if (data.preview_kind === "image") {
+        const prov = data.provenance || {};
+        inspEl.innerHTML =
+          previewHeaderHtml +
+          descHtml +
+          '<div class="d-flex flex-wrap gap-1 mb-2">' +
+          '<span class="cva-soft-badge cva-icon-lavender">Split: ' + escHtml(data.split || "unassigned") + "</span>" +
+          '<span class="cva-soft-badge cva-icon-sky">' + escHtml(data.width || 0) + "×" + escHtml(data.height || 0) + " · " + escHtml(fmtBytes(data.size_bytes)) + "</span>" +
+          '<span class="cva-soft-badge ' + (data.has_label_file ? "cva-icon-mint" : "cva-icon-peach") + '">' +
+          (data.has_label_file ? escHtml(data.box_count) + " YOLO box(es)" : "No .txt label file") + "</span>" +
+          (prov.label_source ? '<span class="cva-soft-badge cva-icon-sky">Source: ' + escHtml(prov.label_source) + (prov.reviewed ? " · Reviewed" : "") + "</span>" : "") +
+          (prov.condition ? '<span class="cva-soft-badge cva-icon-lavender">Condition: ' + escHtml(prov.condition) + "</span>" : "") +
+          "</div>" +
+          '<div class="cva-explorer-img-stage mb-2">' +
+          '<img id="expPreviewImg" src="' + escHtml(safeRelUrl(data.media_url)) + '" alt="' + escHtml(data.name) + '">' +
+          '<canvas id="expPreviewBoxCanvas"></canvas>' +
+          "</div>" +
+          (data.has_label_file
+            ? '<div class="small fw-semibold mb-1">Paired YOLO Label (<code>' + escHtml(data.label_path || "labels/*.txt") + "</code>)</div>" +
+              '<pre class="cva-log-viewer mb-0">' + escHtml(data.label_text || "(0-box verified hard-negative empty file)") + "</pre>"
+            : "");
+
+        const imgEl = document.getElementById("expPreviewImg");
+        const cnvEl = document.getElementById("expPreviewBoxCanvas");
+        if (imgEl && cnvEl && Array.isArray(data.boxes)) {
+          const drawExpBoxes = function () {
+            cnvEl.width = imgEl.clientWidth || imgEl.naturalWidth || 640;
+            cnvEl.height = imgEl.clientHeight || imgEl.naturalHeight || 360;
+            const ictx = cnvEl.getContext("2d");
+            ictx.clearRect(0, 0, cnvEl.width, cnvEl.height);
+            data.boxes.forEach((b) => {
+              const x = (b.xc - b.w * 0.5) * cnvEl.width;
+              const y = (b.yc - b.h * 0.5) * cnvEl.height;
+              const bw = b.w * cnvEl.width;
+              const bh = b.h * cnvEl.height;
+              const col = BOX_COLORS[b.class_id] || "#3b82f6";
+              ictx.strokeStyle = col;
+              ictx.lineWidth = 2;
+              ictx.strokeRect(x, y, bw, bh);
+              ictx.fillStyle = col;
+              const lbl = b.class_name || String(b.class_id);
+              ictx.fillRect(x, Math.max(0, y - 16), lbl.length * 7 + 10, 16);
+              ictx.fillStyle = "#ffffff";
+              ictx.font = "600 11px sans-serif";
+              ictx.fillText(lbl, x + 4, Math.max(12, y - 4));
+            });
+          };
+          activeBoxDrawHandler = drawExpBoxes;
+          window.addEventListener("resize", drawExpBoxes);
+          imgEl.addEventListener("load", drawExpBoxes);
+          if (imgEl.complete && imgEl.naturalWidth > 0) drawExpBoxes();
+        }
+      } else if (data.preview_kind === "video") {
+        const vm = data.video_meta || {};
+        inspEl.innerHTML =
+          previewHeaderHtml +
+          descHtml +
+          '<div class="d-flex flex-wrap gap-1 mb-2">' +
+          '<span class="cva-soft-badge cva-icon-sky">' + escHtml(vm.width || 0) + "×" + escHtml(vm.height || 0) + "</span>" +
+          '<span class="cva-soft-badge cva-icon-mint">' + escHtml(Number(vm.fps || 0).toFixed(2)) + " FPS</span>" +
+          '<span class="cva-soft-badge cva-icon-lavender">' + escHtml(Number(vm.duration_s || 0).toFixed(1)) + "s · " + escHtml(vm.frame_count || 0) + " frames</span>" +
+          '<span class="cva-soft-badge cva-icon-sky">' + escHtml(fmtBytes(data.size_bytes)) + "</span>" +
+          '<a class="cva-action-pill ms-auto" href="/?clip=' + encodeURIComponent(data.path) + '">Open in Live Monitor</a>' +
+          '<a class="cva-action-pill" href="/annotate?clip=' + encodeURIComponent(data.path) + '">Sample in Frames &amp; Auto-Label</a>' +
+          "</div>" +
+          '<video class="cva-video-frame" controls preload="metadata" src="' + escHtml(safeRelUrl(data.media_url)) + '"></video>';
+      } else if (data.preview_kind === "weight") {
+        const wm = data.weight_meta || {};
+        inspEl.innerHTML =
+          previewHeaderHtml +
+          descHtml +
+          '<div class="cva-resource-item">' +
+          "<div>" +
+          '<div class="fw-semibold small"><code>' + escHtml(data.path) + "</code></div>" +
+          '<div class="small cva-muted mt-1">Size: <strong>' + escHtml(wm.size_mb || 0) + ' MB</strong> · Header SHA-256: <code>' + escHtml(wm.header_sha256_16 || "—") + "</code></div>" +
+          '<div class="small cva-muted mt-1">Registered DB Detector Entries: <strong>' + escHtml((wm.registered_models || []).length) + "</strong></div>" +
+          "</div></div>";
+      } else if (data.preview_kind === "binary") {
+        inspEl.innerHTML =
+          previewHeaderHtml +
+          descHtml +
+          '<div class="cva-resource-item">' +
+          "<div>" +
+          '<div class="fw-semibold small"><code>' + escHtml(data.path) + "</code></div>" +
+          '<div class="small cva-muted mt-1">Binary artifact · Size: <strong>' + escHtml(fmtBytes(data.size_bytes)) + "</strong></div>" +
+          "</div></div>";
+      } else {
+        inspEl.innerHTML =
+          previewHeaderHtml +
           descHtml +
           '<div class="d-flex justify-content-between align-items-center mb-1">' +
           '<span class="small cva-muted">' + escHtml(data.line_count || 0) + " lines · " + escHtml(fmtBytes(data.size_bytes)) + (data.truncated ? " (showing first 64 KB)" : "") + "</span>" +
           "</div>" +
           '<pre class="cva-log-viewer" style="max-height: 430px;">' + escHtml(data.text_content || "") + "</pre>";
+      }
+
+      const previewBackBtn = document.getElementById("expPreviewBackBtn");
+      if (previewBackBtn) {
+        previewBackBtn.addEventListener("click", function () {
+          if (navIndex > 0) goBack(true);
+          else if (data.parent_path) inspectNode({ path: data.parent_path, page: 1, q: "", historyMode: "push", restoreFocus: true });
+        });
+      }
+    }
+
+    function renderInspectedPayload(data) {
+      if (data.preview_kind === "directory") {
+        renderDirectoryView(data);
+      } else {
+        renderFilePreview(data);
+      }
+    }
+
+    function setViewMode(mode) {
+      const normalized = mode === "compact" || mode === "grid" ? mode : "list";
+      viewMode = normalized;
+      try {
+        localStorage.setItem(VIEW_MODE_STORAGE_KEY, normalized);
       } catch (_err) {
-        inspEl.innerHTML = '<div class="cva-live-error-banner">Network error while loading explorer node.</div>';
+        /* ignore storage quota errors */
+      }
+      syncViewModeButtons();
+      if (currentMeta && currentMeta.preview_kind === "directory") {
+        renderDirectoryView(currentMeta);
+      }
+    }
+
+    function goBack(restoreFocus) {
+      if (navIndex <= 0) return;
+      const targetIdx = navIndex - 1;
+      const entry = navHistory[targetIdx];
+      if (!entry) return;
+      inspectNode({
+        path: entry.path,
+        virtualSplit: entry.virtualSplit,
+        page: entry.page,
+        perPage: entry.perPage,
+        q: entry.q,
+        sort: entry.sort,
+        historyMode: "back",
+        targetNavIndex: targetIdx,
+        restoreSelectedPath: entry.selectedPath,
+        restoreScrollTop: entry.scrollTop,
+        restoreFocus: Boolean(restoreFocus),
+      });
+    }
+
+    function goForward(restoreFocus) {
+      if (navIndex >= navHistory.length - 1) return;
+      const targetIdx = navIndex + 1;
+      const entry = navHistory[targetIdx];
+      if (!entry) return;
+      inspectNode({
+        path: entry.path,
+        virtualSplit: entry.virtualSplit,
+        page: entry.page,
+        perPage: entry.perPage,
+        q: entry.q,
+        sort: entry.sort,
+        historyMode: "forward",
+        targetNavIndex: targetIdx,
+        restoreSelectedPath: entry.selectedPath,
+        restoreScrollTop: entry.scrollTop,
+        restoreFocus: Boolean(restoreFocus),
+      });
+    }
+
+    function goUp(restoreFocus) {
+      if (!currentMeta || !currentMeta.parent_path) return;
+      inspectNode({
+        path: currentMeta.parent_path,
+        page: 1,
+        q: "",
+        historyMode: "push",
+        restoreFocus: Boolean(restoreFocus),
+      });
+    }
+
+    async function inspectNode(opts) {
+      const cfg = opts || {};
+      const pathVal = cfg.path || "";
+      const vSplit = cfg.virtualSplit || "";
+      const reqPage = Math.max(1, Number(cfg.page) || 1);
+      const reqPerPage = Math.max(1, Math.min(200, Number(cfg.perPage !== undefined ? cfg.perPage : perPage) || 48));
+      const reqQ = cfg.q !== undefined ? String(cfg.q) : dirQuery;
+      const reqSort = cfg.sort !== undefined ? String(cfg.sort) : dirSort;
+      const historyMode = cfg.historyMode || "push";
+
+      if (activeAbortController) {
+        activeAbortController.abort();
+      }
+      const ctrl = new AbortController();
+      activeAbortController = ctrl;
+
+      const qs = new URLSearchParams();
+      if (vSplit) qs.set("virtual_split", vSplit);
+      else if (pathVal) qs.set("path", pathVal);
+      if (reqQ) qs.set("q", reqQ);
+      qs.set("page", String(reqPage));
+      qs.set("per_page", String(reqPerPage));
+      qs.set("sort", reqSort);
+
+      const snapshotSelected = selectedPath;
+      const snapshotScrollTop = inspEl.scrollTop;
+
+      try {
+        const resp = await fetch("/api/dataset/explorer/inspect?" + qs.toString(), {
+          headers: { Accept: "application/json" },
+          signal: ctrl.signal,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (ctrl !== activeAbortController) return;
+        if (!resp.ok) {
+          const errMsg = data.error || "Failed to inspect asset (" + resp.status + ").";
+          if (cfg.fromPathInput) {
+            showPathError(errMsg);
+            if (pathInput) pathInput.focus();
+          } else {
+            showPathError(errMsg);
+            cvaToast(errMsg, "error");
+            if (!currentMeta) {
+              inspEl.innerHTML = '<div class="cva-live-error-banner">' + escHtml(errMsg) + "</div>";
+            }
+          }
+          return;
+        }
+
+        const resolvedPath = data.path || pathVal || (vSplit ? "virtual://splits/" + vSplit : "");
+        const resolvedVSplit =
+          data.kind === "virtual_split"
+            ? (data.split || vSplit || resolvedPath.replace(/^virtual:\/\/splits\//, ""))
+            : "";
+
+        showPathError("");
+        if (pathEditForm && !pathEditForm.classList.contains("d-none")) {
+          closePathEdit(false);
+        }
+
+        activePath = resolvedPath;
+        currentMeta = data;
+        currentPage = Number(data.page) || reqPage;
+        perPage = Number(data.per_page) || reqPerPage;
+        dirQuery = reqQ;
+        dirSort = data.sort || reqSort;
+
+        const nextEntry = {
+          path: resolvedPath,
+          virtualSplit: resolvedVSplit,
+          page: currentPage,
+          perPage: perPage,
+          q: dirQuery,
+          sort: dirSort,
+          selectedPath: cfg.restoreSelectedPath || "",
+          scrollTop: Number(cfg.restoreScrollTop) || 0,
+        };
+
+        if (historyMode === "push") {
+          if (navIndex >= 0 && navHistory[navIndex]) {
+            navHistory[navIndex].selectedPath = snapshotSelected;
+            navHistory[navIndex].scrollTop = snapshotScrollTop;
+          }
+          const top = navIndex >= 0 ? navHistory[navIndex] : null;
+          const isSameTop =
+            top &&
+            top.path === nextEntry.path &&
+            top.page === nextEntry.page &&
+            top.perPage === nextEntry.perPage &&
+            top.q === nextEntry.q &&
+            top.sort === nextEntry.sort;
+          if (!isSameTop) {
+            navHistory = navHistory.slice(0, navIndex + 1);
+            navHistory.push(nextEntry);
+            navIndex = navHistory.length - 1;
+          }
+        } else if (historyMode === "replace" && navIndex >= 0) {
+          navHistory[navIndex] = nextEntry;
+        } else if ((historyMode === "back" || historyMode === "forward") && typeof cfg.targetNavIndex === "number") {
+          if (navIndex >= 0 && navHistory[navIndex]) {
+            navHistory[navIndex].selectedPath = snapshotSelected;
+            navHistory[navIndex].scrollTop = snapshotScrollTop;
+          }
+          navIndex = cfg.targetNavIndex;
+        }
+
+        selectedPath = cfg.restoreSelectedPath || "";
+
+        if (dirFilterInput) dirFilterInput.value = dirQuery;
+        if (dirFilterClearBtn) dirFilterClearBtn.classList.toggle("d-none", !dirQuery);
+        if (dirSortSelect) dirSortSelect.value = dirSort;
+        if (dirPerPageSelect) dirPerPageSelect.value = String(perPage);
+
+        syncActiveTreeHighlight();
+        syncNavButtons();
+        renderBreadcrumbs(data);
+        if (kindBadge) kindBadge.textContent = String(data.preview_kind || data.kind || "asset").toUpperCase();
+        renderInspectedPayload(data);
+
+        const shouldRestoreFocus = Boolean(cfg.restoreFocus) || Boolean(
+          document.activeElement &&
+            typeof inspEl.contains === "function" &&
+            inspEl.contains(document.activeElement)
+        );
+        requestAnimationFrame(function () {
+          inspEl.scrollTop = Number(cfg.restoreScrollTop) || 0;
+          let focusTarget = null;
+          if (selectedPath) {
+            focusTarget = Array.from(inspEl.querySelectorAll(".js-exp-item")).find(function (el) {
+              return (el.getAttribute("data-item-path") || "") === selectedPath;
+            }) || null;
+            if (focusTarget) {
+              focusTarget.classList.add("is-selected");
+              focusTarget.scrollIntoView({ block: "nearest" });
+            }
+          }
+          if (shouldRestoreFocus) {
+            const targetBtn = focusTarget || inspEl.querySelector(".js-exp-item");
+            if (targetBtn && typeof targetBtn.focus === "function") {
+              targetBtn.focus({ preventScroll: true });
+            }
+          }
+        });
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        const msg = "Network error while loading explorer node.";
+        showPathError(msg);
+        if (!cfg.fromPathInput && !currentMeta) {
+          inspEl.innerHTML = '<div class="cva-live-error-banner">' + escHtml(msg) + "</div>";
+        }
       }
     }
 
     async function loadTree() {
       treeEl.innerHTML = '<div class="small cva-muted p-2">Loading dataset and model folders...</div>';
       try {
-        const resp = await fetch("/api/dataset/explorer/tree", {
+        const resp = await fetch("/api/dataset/explorer/tree?folders_only=1", {
           headers: { Accept: "application/json" },
         });
         if (!resp.ok) {
@@ -3515,16 +4155,232 @@
         treeRoots = Array.isArray(payload.roots) ? payload.roots : [];
         treeLoaded = true;
         renderTree();
+        syncActiveTreeHighlight();
+        if (!activePath && !currentMeta) {
+          renderLandingState();
+        }
       } catch (_e) {
         treeEl.innerHTML = '<div class="cva-live-error-banner">Network error loading explorer tree.</div>';
       }
     }
 
+    if (backBtn) backBtn.addEventListener("click", function () { goBack(false); });
+    if (fwdBtn) fwdBtn.addEventListener("click", function () { goForward(false); });
+    if (upBtn) upBtn.addEventListener("click", function () { goUp(false); });
+
+    if (pathEditToggleBtn) {
+      pathEditToggleBtn.addEventListener("click", openPathEdit);
+    }
+    if (pathCancelBtn) {
+      pathCancelBtn.addEventListener("click", function () {
+        closePathEdit(true);
+      });
+    }
+    if (pathInput) {
+      pathInput.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closePathEdit(true);
+        }
+      });
+    }
+    if (pathEditForm) {
+      pathEditForm.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        const raw = ((pathInput && pathInput.value) || "").trim();
+        if (!raw) {
+          showPathError("Enter a valid dataset, video, ground-truth, or model path.");
+          if (pathInput) pathInput.focus();
+          return;
+        }
+        inspectNode({ path: raw, page: 1, q: "", historyMode: "push", fromPathInput: true });
+      });
+    }
+
+    viewModeBtns.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const m = btn.getAttribute("data-view-mode") || "list";
+        setViewMode(m);
+      });
+    });
+    syncViewModeButtons();
+
+    function applyDirControls(nextQ, nextSort, nextPerPage) {
+      if (!currentMeta || currentMeta.preview_kind !== "directory") return;
+      const curPathVal = currentMeta.kind === "virtual_split" ? "" : (currentMeta.path || activePath);
+      const curVSplit = currentMeta.kind === "virtual_split" ? (currentMeta.split || "") : "";
+      inspectNode({
+        path: curPathVal,
+        virtualSplit: curVSplit,
+        page: 1,
+        q: nextQ,
+        sort: nextSort,
+        perPage: nextPerPage,
+        historyMode: "push",
+      });
+    }
+
+    if (dirFilterInput) {
+      dirFilterInput.addEventListener("input", function () {
+        if (dirFilterClearBtn) {
+          dirFilterClearBtn.classList.toggle("d-none", !dirFilterInput.value && !dirQuery);
+        }
+      });
+      dirFilterInput.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          applyDirControls(dirFilterInput.value.trim(), dirSort, perPage);
+        } else if (ev.key === "Escape" && dirFilterInput.value) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          dirFilterInput.value = "";
+          applyDirControls("", dirSort, perPage);
+        }
+      });
+      dirFilterInput.addEventListener("search", function () {
+        if (!dirFilterInput.value && dirQuery) {
+          applyDirControls("", dirSort, perPage);
+        }
+      });
+    }
+    if (dirFilterClearBtn && dirFilterInput) {
+      dirFilterClearBtn.addEventListener("click", function () {
+        dirFilterInput.value = "";
+        applyDirControls("", dirSort, perPage);
+        dirFilterInput.focus();
+      });
+    }
+    if (dirSortSelect) {
+      dirSortSelect.addEventListener("change", function () {
+        applyDirControls(dirQuery, dirSortSelect.value || "name_asc", perPage);
+      });
+    }
+    if (dirPerPageSelect) {
+      dirPerPageSelect.addEventListener("change", function () {
+        const nextSize = Number(dirPerPageSelect.value) || 48;
+        applyDirControls(dirQuery, dirSort, nextSize);
+      });
+    }
+
+    inspEl.addEventListener("keydown", function (ev) {
+      if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      const browserList = ev.target && ev.target.closest("#expBrowserList");
+      if (!browserList) return;
+      if (ev.target.closest('.cva-select, .cva-select-menu, #datasetExplorerTree, [role="tablist"], .cva-exp-navbar, .cva-exp-toolbar, .cva-exp-pagination, video, input, textarea, select, [contenteditable="true"]')) {
+        return;
+      }
+
+      const items = Array.from(browserList.querySelectorAll("[data-exp-item-idx]"));
+      if (!items.length) return;
+      const focusedBtn = ev.target.closest("[data-exp-item-idx]");
+      const curIdx = focusedBtn ? items.indexOf(focusedBtn) : -1;
+
+      let cols = 1;
+      if (viewMode !== "list") {
+        const tpl = window.getComputedStyle(browserList).gridTemplateColumns || "";
+        const parsedCols = tpl.split(" ").filter(Boolean).length;
+        cols = Math.max(1, parsedCols);
+      }
+
+      let nextIdx = -1;
+      if (ev.key === "ArrowDown") {
+        nextIdx = Math.min(items.length - 1, curIdx < 0 ? 0 : curIdx + cols);
+      } else if (ev.key === "ArrowUp") {
+        nextIdx = Math.max(0, curIdx < 0 ? 0 : curIdx - cols);
+      } else if (ev.key === "ArrowRight" && viewMode !== "list") {
+        nextIdx = Math.min(items.length - 1, curIdx < 0 ? 0 : curIdx + 1);
+      } else if (ev.key === "ArrowLeft" && viewMode !== "list") {
+        nextIdx = Math.max(0, curIdx < 0 ? 0 : curIdx - 1);
+      } else if (ev.key === "Home") {
+        nextIdx = 0;
+      } else if (ev.key === "End") {
+        nextIdx = items.length - 1;
+      } else if (ev.key === "Enter" && focusedBtn) {
+        ev.preventDefault();
+        const itemPath = focusedBtn.getAttribute("data-item-path") || "";
+        if (itemPath) {
+          selectedPath = itemPath;
+          inspectNode({ path: itemPath, page: 1, q: "", historyMode: "push" });
+        }
+        return;
+      } else {
+        return;
+      }
+
+      ev.preventDefault();
+      const nextBtn = items[nextIdx];
+      if (!nextBtn) return;
+      selectedPath = nextBtn.getAttribute("data-item-path") || "";
+      items.forEach((b) => b.classList.toggle("is-selected", b === nextBtn));
+      nextBtn.focus({ preventScroll: true });
+      nextBtn.scrollIntoView({ block: "nearest" });
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if (!expPanel || expPanel.classList.contains("d-none") || ev.defaultPrevented) return;
+      const target = ev.target || document.activeElement;
+      const isEditingControl = Boolean(
+        target &&
+          target.closest &&
+          (target.closest('input, textarea, select, [contenteditable="true"], .cva-select, .cva-select-menu, video') ||
+            ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      );
+
+      if (((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "l") || (ev.altKey && ev.key.toLowerCase() === "d")) {
+        ev.preventDefault();
+        openPathEdit();
+        return;
+      }
+
+      if (ev.key === "Escape") {
+        if (pathEditForm && !pathEditForm.classList.contains("d-none")) {
+          ev.preventDefault();
+          closePathEdit(true);
+          return;
+        }
+        if (currentMeta && currentMeta.preview_kind !== "directory" && !isEditingControl) {
+          ev.preventDefault();
+          if (navIndex > 0) goBack(true);
+          else if (currentMeta.parent_path) goUp(true);
+        }
+        return;
+      }
+
+      if (ev.key === "Backspace") {
+        if (isEditingControl) return;
+        if (target && target.closest && target.closest('#datasetExplorerTree, [role="tablist"], .cva-exp-navbar, .cva-exp-toolbar')) {
+          return;
+        }
+        if (navIndex > 0 || (currentMeta && currentMeta.parent_path)) {
+          ev.preventDefault();
+          if (navIndex > 0) goBack(true);
+          else goUp(true);
+        }
+      }
+    });
+
     if (searchEl) searchEl.addEventListener("input", renderTree);
-    if (refreshBtn) refreshBtn.addEventListener("click", loadTree);
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", function () {
+        loadTree();
+        if (activePath) {
+          const curVSplit = currentMeta && currentMeta.kind === "virtual_split" ? currentMeta.split || "" : "";
+          const curPathVal = curVSplit ? "" : activePath;
+          inspectNode({
+            path: curPathVal,
+            virtualSplit: curVSplit,
+            page: currentPage,
+            perPage: perPage,
+            q: dirQuery,
+            sort: dirSort,
+            historyMode: "none",
+          });
+        }
+      });
+    }
 
     // Lazy-load Explorer tree only when the Explorer tab is visible or activated ([REQ-017-12])
-    const expPanel = document.getElementById("panel-explorer");
     if (expPanel && !expPanel.classList.contains("d-none")) {
       loadTree();
     }

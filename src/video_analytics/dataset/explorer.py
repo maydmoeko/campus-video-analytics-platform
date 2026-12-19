@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import secrets
 from typing import Any
 from urllib.parse import quote
 
@@ -24,6 +25,17 @@ _WEIGHT_EXTS = frozenset({".pt", ".onnx", ".engine"})
 _TEXT_EXTS = frozenset(
     {".yaml", ".yml", ".json", ".md", ".txt", ".csv", ".log", ".ini", ".cfg"}
 )
+VALID_EXPLORER_SORTS = frozenset({"name_asc", "name_desc", "size_desc", "type_asc"})
+
+
+class ExplorerMediaDecodeError(ValueError):
+    """Raised when an Explorer image or video cannot be decoded into a thumbnail."""
+
+
+def normalize_explorer_sort(sort: str | None) -> str:
+    """Normalize an Explorer directory/split sort mode (`name_asc` default)."""
+    norm = str(sort or "").strip().lower()
+    return norm if norm in VALID_EXPLORER_SORTS else "name_asc"
 
 
 def allowed_explorer_roots(paths: ProjectPaths) -> tuple[Path, ...]:
@@ -146,6 +158,7 @@ def _dir_quick_stats(
     folder: Path,
     *,
     max_depth: int = 2,
+    folders_only: bool = True,
 ) -> tuple[int, int, list[dict[str, Any]]]:
     if not folder.is_dir():
         return 0, 0, []
@@ -190,7 +203,11 @@ def _dir_quick_stats(
             sub_children: list[dict[str, Any]] = []
             if max_depth > 1:
                 sub_count, sub_bytes, sub_children = _dir_quick_stats(
-                    repo_root, paths, entry, max_depth=max_depth - 1
+                    repo_root,
+                    paths,
+                    entry,
+                    max_depth=max_depth - 1,
+                    folders_only=folders_only,
                 )
             else:
                 try:
@@ -213,7 +230,7 @@ def _dir_quick_stats(
                     "item_count": sub_count,
                     "total_bytes": sub_bytes,
                     "description": describe_explorer_path(rel_entry),
-                    "children": sub_children[:40],
+                    "children": sub_children[:200],
                 }
             )
         elif entry.is_file():
@@ -223,7 +240,11 @@ def _dir_quick_stats(
                 sz = 0
             total_files += 1
             total_bytes += sz
-            if len(children) < 30 and entry.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+            if (
+                not folders_only
+                and len(children) < 30
+                and entry.suffix.lower() not in {".jpg", ".jpeg", ".png"}
+            ):
                 children.append(
                     {
                         "name": entry.name,
@@ -270,7 +291,12 @@ def collect_split_membership(paths: ProjectPaths) -> tuple[dict[str, list[str]],
     return by_split, unassigned
 
 
-def build_explorer_tree(repo_root: Path, paths: ProjectPaths) -> dict[str, Any]:
+def build_explorer_tree(
+    repo_root: Path,
+    paths: ProjectPaths,
+    *,
+    folders_only: bool = True,
+) -> dict[str, Any]:
     """Build Dataset Studio file-explorer hierarchy across all 6 project roots (`[REQ-015-08]`)."""
     repo_res = repo_root.resolve()
 
@@ -278,7 +304,9 @@ def build_explorer_tree(repo_root: Path, paths: ProjectPaths) -> dict[str, Any]:
     raw_total_files = 0
     raw_total_bytes = 0
     for r_dir, r_rel in zip(paths.raw_videos_dirs, paths.raw_videos_rel_dirs):
-        fc, tb, ch = _dir_quick_stats(repo_root, paths, r_dir, max_depth=2)
+        fc, tb, ch = _dir_quick_stats(
+            repo_root, paths, r_dir, max_depth=2, folders_only=folders_only
+        )
         raw_total_files += fc
         raw_total_bytes += tb
         if r_dir.is_dir() or not raw_children:
@@ -319,16 +347,24 @@ def build_explorer_tree(repo_root: Path, paths: ProjectPaths) -> dict[str, Any]:
         for sp in ("train", "val", "test", "unassigned")
     ]
 
-    ds_fc, ds_tb, ds_children = _dir_quick_stats(repo_root, paths, paths.active_dataset_dir, max_depth=2)
+    ds_fc, ds_tb, ds_children = _dir_quick_stats(
+        repo_root, paths, paths.active_dataset_dir, max_depth=2, folders_only=folders_only
+    )
     snap_dir = paths.datasets_dir / ".snapshots"
     snap_rel = (
         snap_dir.resolve().relative_to(repo_res).as_posix()
         if snap_dir.resolve().is_relative_to(repo_res)
         else f"{paths.datasets_rel}/.snapshots"
     )
-    snap_fc, snap_tb, snap_children = _dir_quick_stats(repo_root, paths, snap_dir, max_depth=2)
-    gt_fc, gt_tb, gt_children = _dir_quick_stats(repo_root, paths, paths.tracking_gt_dir, max_depth=2)
-    mod_fc, mod_tb, mod_children = _dir_quick_stats(repo_root, paths, paths.models_dir, max_depth=3)
+    snap_fc, snap_tb, snap_children = _dir_quick_stats(
+        repo_root, paths, snap_dir, max_depth=2, folders_only=folders_only
+    )
+    gt_fc, gt_tb, gt_children = _dir_quick_stats(
+        repo_root, paths, paths.tracking_gt_dir, max_depth=2, folders_only=folders_only
+    )
+    mod_fc, mod_tb, mod_children = _dir_quick_stats(
+        repo_root, paths, paths.models_dir, max_depth=3, folders_only=folders_only
+    )
 
     roots: list[dict[str, Any]] = [
         {
@@ -428,6 +464,99 @@ def parse_yolo_label_file(lbl_path: Path) -> tuple[list[dict[str, Any]], str]:
     return boxes, raw_txt
 
 
+def _sort_explorer_items(
+    items: list[dict[str, Any]], sort_mode: str
+) -> list[dict[str, Any]]:
+    """Sort Explorer items keeping directories first according to normalized `sort_mode`."""
+    mode = normalize_explorer_sort(sort_mode)
+    dirs = [it for it in items if it.get("kind") == "directory"]
+    files = [it for it in items if it.get("kind") != "directory"]
+    if mode == "name_desc":
+        dirs.sort(
+            key=lambda it: (str(it.get("name") or "").lower(), str(it.get("name") or "")),
+            reverse=True,
+        )
+        files.sort(
+            key=lambda it: (str(it.get("name") or "").lower(), str(it.get("name") or "")),
+            reverse=True,
+        )
+    elif mode == "size_desc":
+        dirs.sort(
+            key=lambda it: (
+                -int(it.get("size_bytes") or 0),
+                str(it.get("name") or "").lower(),
+                str(it.get("name") or ""),
+            )
+        )
+        files.sort(
+            key=lambda it: (
+                -int(it.get("size_bytes") or 0),
+                str(it.get("name") or "").lower(),
+                str(it.get("name") or ""),
+            )
+        )
+    elif mode == "type_asc":
+        dirs.sort(
+            key=lambda it: (
+                str(it.get("preview_kind") or ""),
+                str(it.get("name") or "").lower(),
+                str(it.get("name") or ""),
+            )
+        )
+        files.sort(
+            key=lambda it: (
+                str(it.get("preview_kind") or ""),
+                str(it.get("name") or "").lower(),
+                str(it.get("name") or ""),
+            )
+        )
+    else:
+        dirs.sort(
+            key=lambda it: (str(it.get("name") or "").lower(), str(it.get("name") or ""))
+        )
+        files.sort(
+            key=lambda it: (str(it.get("name") or "").lower(), str(it.get("name") or ""))
+        )
+    return dirs + files
+
+
+def _build_explorer_ancestor_meta(
+    repo_root: Path, paths: ProjectPaths, clean_rel: str
+) -> tuple[str | None, list[dict[str, Any]]]:
+    """Compute strictly confined `parent_path` and structured `breadcrumbs` for `clean_rel`."""
+    parts = [p for p in PurePosixPath(clean_rel).parts if p and p not in {".", "/"}]
+    breadcrumbs: list[dict[str, Any]] = []
+    for idx in range(len(parts)):
+        prefix = "/".join(parts[: idx + 1])
+        is_confined = False
+        conf_rel: str | None = None
+        try:
+            _res_p, conf_rel = resolve_confined_explorer_path(repo_root, paths, prefix)
+            is_confined = True
+        except ConfigValidationError:
+            is_confined = False
+        breadcrumbs.append(
+            {
+                "label": parts[idx],
+                "path": conf_rel if is_confined else None,
+                "clickable": is_confined,
+            }
+        )
+
+    parent_path: str | None = None
+    for idx in range(len(parts) - 2, -1, -1):
+        prefix = "/".join(parts[: idx + 1])
+        try:
+            res_p, conf_rel = resolve_confined_explorer_path(repo_root, paths, prefix)
+        except ConfigValidationError:
+            continue
+        if res_p.is_dir():
+            parent_path = conf_rel
+            break
+
+    return parent_path, breadcrumbs
+
+
 def _inspect_virtual_split(
     paths: ProjectPaths,
     split_name: str,
@@ -435,12 +564,14 @@ def _inspect_virtual_split(
     page: int = 1,
     per_page: int = 60,
     q: str = "",
+    sort: str = "name_asc",
 ) -> dict[str, Any]:
     norm = str(split_name or "").strip().lower()
     if norm not in {"train", "val", "test", "unassigned"}:
         raise ConfigValidationError(
             f"Invalid virtual split {split_name!r}; expected train, val, test, or unassigned."
         )
+    sort_mode = normalize_explorer_sort(sort)
     by_split, unassigned = collect_split_membership(paths)
     fnames = unassigned if norm == "unassigned" else by_split[norm]
     q_low = str(q or "").strip().lower()
@@ -477,6 +608,7 @@ def _inspect_virtual_split(
                 class_counts[cname] += 1
         fmeta = meta_frames.get(fn) or {}
         sz = img_abs.stat().st_size if img_abs.is_file() else 0
+        enc_img = quote(rel_img, safe="/")
         all_rows.append(
             {
                 "name": fn,
@@ -490,13 +622,16 @@ def _inspect_virtual_split(
                 "condition": fmeta.get("condition") or "day",
                 "label_source": fmeta.get("label_source") or ("human" if has_lbl else "unlabeled"),
                 "reviewed": bool(fmeta.get("reviewed", False)),
-                "media_url": f"/api/dataset/explorer/media?path={quote(rel_img, safe='/')}",
+                "media_url": f"/api/dataset/explorer/media?path={enc_img}",
+                "thumb_url": f"/api/dataset/explorer/thumb?path={enc_img}",
             }
         )
 
-    eff_page = max(1, int(page))
+    all_rows = _sort_explorer_items(all_rows, sort_mode)
     eff_per = max(1, min(200, int(per_page)))
     total = len(all_rows)
+    total_pages = max(1, (total + eff_per - 1) // eff_per)
+    eff_page = min(max(1, int(page)), total_pages)
     start = (eff_page - 1) * eff_per
     desc_map = {
         "train": "Leakage-free training frames listed in `splits/train.txt`.",
@@ -510,9 +645,16 @@ def _inspect_virtual_split(
         "split": norm,
         "name": f"{norm}/",
         "path": f"virtual://splits/{norm}",
+        "parent_path": None,
+        "breadcrumbs": [
+            {"label": "virtual://splits", "path": None, "clickable": False},
+            {"label": f"{norm}/", "path": f"virtual://splits/{norm}", "clickable": True},
+        ],
         "description": desc_map[norm],
+        "sort": sort_mode,
         "total": total,
         "total_items": total,
+        "total_pages": total_pages,
         "page": eff_page,
         "per_page": eff_per,
         "empty_frame_count": empty_count,
@@ -531,21 +673,28 @@ def inspect_explorer_node(
     page: int = 1,
     per_page: int = 60,
     q: str = "",
+    sort: str = "name_asc",
     detector_models: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Inspect a confined directory, virtual split, image+boxes, video, weight, or text manifest (`[REQ-015-08]`)."""
     raw_p = str(node_path or "").strip()
     v_sp = str(virtual_split or "").strip()
+    sort_mode = normalize_explorer_sort(sort)
     if v_sp:
-        return _inspect_virtual_split(paths, v_sp, page=page, per_page=per_page, q=q)
+        return _inspect_virtual_split(
+            paths, v_sp, page=page, per_page=per_page, q=q, sort=sort_mode
+        )
     if raw_p.startswith("virtual://splits/"):
         sp_part = raw_p.split("virtual://splits/", 1)[1].strip("/")
-        return _inspect_virtual_split(paths, sp_part, page=page, per_page=per_page, q=q)
+        return _inspect_virtual_split(
+            paths, sp_part, page=page, per_page=per_page, q=q, sort=sort_mode
+        )
 
     target, clean_rel = resolve_confined_explorer_path(repo_root, paths, raw_p)
     repo_res = repo_root.resolve()
     if not target.exists():
         raise FileNotFoundError(f"Explorer path does not exist: {clean_rel}")
+    parent_path, breadcrumbs = _build_explorer_ancestor_meta(repo_root, paths, clean_rel)
 
     if target.is_dir():
         allowed = allowed_explorer_roots(paths)
@@ -592,6 +741,8 @@ def inspect_explorer_node(
                 sz = e.stat().st_size
                 dir_bytes += sz
                 pk = classify_explorer_file_kind(e)
+                enc_rel = quote(e_rel, safe="/")
+                has_thumb = pk in {"image", "video"}
                 rows.append(
                     {
                         "name": e.name,
@@ -600,29 +751,52 @@ def inspect_explorer_node(
                         "preview_kind": pk,
                         "size_bytes": sz,
                         "media_url": (
-                            f"/api/dataset/explorer/media?path={quote(e_rel, safe='/')}"
-                            if pk in {"image", "video"}
+                            f"/api/dataset/explorer/media?path={enc_rel}"
+                            if has_thumb
+                            else None
+                        ),
+                        "thumb_url": (
+                            f"/api/dataset/explorer/thumb?path={enc_rel}"
+                            if has_thumb
                             else None
                         ),
                         "description": describe_explorer_path(e_rel),
                     }
                 )
-        eff_page = max(1, int(page))
+        rows = _sort_explorer_items(rows, sort_mode)
         eff_per = max(1, min(200, int(per_page)))
         total = len(rows)
+        total_pages = max(1, (total + eff_per - 1) // eff_per)
+        eff_page = min(max(1, int(page)), total_pages)
         start = (eff_page - 1) * eff_per
+        paged_items = rows[start : start + eff_per]
+
+        # Hydrate box_count / has_label_file only for the paginated slice of active images/
+        if target.resolve() == paths.dataset_images_dir.resolve():
+            for it in paged_items:
+                if it.get("kind") == "file" and it.get("preview_kind") == "image":
+                    lbl_abs = paths.dataset_labels_dir / f"{Path(str(it['name'])).stem}.txt"
+                    has_lbl = lbl_abs.is_file()
+                    boxes, _txt = parse_yolo_label_file(lbl_abs) if has_lbl else ([], "")
+                    it["has_label_file"] = has_lbl
+                    it["box_count"] = len(boxes)
+
         return {
             "kind": "directory",
             "preview_kind": "directory",
             "name": target.name,
             "path": clean_rel,
+            "parent_path": parent_path,
+            "breadcrumbs": breadcrumbs,
             "description": describe_explorer_path(clean_rel),
+            "sort": sort_mode,
             "total": total,
             "total_items": total,
+            "total_pages": total_pages,
             "total_bytes": dir_bytes,
             "page": eff_page,
             "per_page": eff_per,
-            "items": rows[start : start + eff_per],
+            "items": paged_items,
         }
 
     sz = target.stat().st_size
@@ -632,6 +806,8 @@ def inspect_explorer_node(
         "preview_kind": pkind,
         "name": target.name,
         "path": clean_rel,
+        "parent_path": parent_path,
+        "breadcrumbs": breadcrumbs,
         "size_bytes": sz,
         "description": describe_explorer_path(clean_rel),
     }
@@ -677,6 +853,7 @@ def inspect_explorer_node(
                 "boxes": boxes,
                 "provenance": provenance,
                 "media_url": f"/api/dataset/explorer/media?path={quote(clean_rel, safe='/')}",
+                "thumb_url": f"/api/dataset/explorer/thumb?path={quote(clean_rel, safe='/')}",
             }
         )
         return base_info
@@ -686,6 +863,7 @@ def inspect_explorer_node(
             {
                 "video_meta": probe_video_header(target),
                 "media_url": f"/api/dataset/explorer/media?path={quote(clean_rel, safe='/')}",
+                "thumb_url": f"/api/dataset/explorer/thumb?path={quote(clean_rel, safe='/')}",
             }
         )
         return base_info
@@ -734,6 +912,79 @@ def resolve_explorer_media_path(
     if ext not in (_IMAGE_EXTS | _VIDEO_EXTS):
         raise ConfigValidationError(f"Unsupported preview media extension: {ext!r}")
     return target
+
+
+def create_explorer_thumbnail(
+    repo_root: Path,
+    paths: ProjectPaths,
+    raw_path: str,
+    *,
+    max_width: int = 320,
+) -> Path:
+    """Generate and atomically cache a resized JPEG thumbnail (or direct `.svg` path) for any confined Explorer media."""
+    src = resolve_explorer_media_path(repo_root, paths, raw_path)
+    _target, clean_rel = resolve_confined_explorer_path(repo_root, paths, raw_path)
+    ext = src.suffix.lower()
+    if ext == ".svg":
+        return src
+
+    safe_w = max(64, min(640, int(max_width)))
+    st = src.stat()
+    key = hashlib.sha1(
+        f"{clean_rel}|{st.st_mtime_ns}|{st.st_size}|{safe_w}".encode("utf-8")
+    ).hexdigest()
+    thumb_dir = paths.interim_dir / "explorer_thumbs"
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    out_path = thumb_dir / f"{key}.jpg"
+    if out_path.is_file() and out_path.stat().st_size > 0:
+        return out_path
+
+    frame = None
+    if ext in _VIDEO_EXTS:
+        cap = cv2.VideoCapture(str(src))
+        try:
+            if cap.isOpened():
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                target_idx = (
+                    min(15, max(0, total_frames // 4)) if total_frames > 1 else 0
+                )
+                if target_idx > 0:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, float(target_idx))
+                ok, img = cap.read()
+                if not ok or img is None:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                    ok, img = cap.read()
+                if ok and img is not None:
+                    frame = img
+        finally:
+            cap.release()
+    else:
+        frame = cv2.imread(str(src), cv2.IMREAD_COLOR)
+
+    if frame is None or getattr(frame, "size", 0) == 0:
+        raise ExplorerMediaDecodeError(f"Unable to decode media preview: {clean_rel}")
+
+    h, w = frame.shape[:2]
+    if w > safe_w:
+        new_h = max(1, int(round(h * (safe_w / float(w)))))
+        frame = cv2.resize(frame, (safe_w, new_h), interpolation=cv2.INTER_AREA)
+
+    ok_enc, encoded = cv2.imencode(
+        ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82]
+    )
+    if not ok_enc:
+        raise ExplorerMediaDecodeError(
+            f"Failed to encode JPEG thumbnail for {clean_rel}"
+        )
+
+    tmp_path = thumb_dir / f"._tmp_{key}_{secrets.token_hex(4)}.jpg"
+    try:
+        tmp_path.write_bytes(encoded.tobytes())
+        tmp_path.replace(out_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return out_path
 
 
 def build_dataset_studio_context(paths: ProjectPaths) -> dict[str, Any]:
