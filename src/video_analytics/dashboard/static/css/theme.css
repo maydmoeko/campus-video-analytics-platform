@@ -943,12 +943,30 @@ body.cva-app-body {
   font-weight: 500;
   text-decoration: none;
   cursor: pointer;
-  transition: border-color 0.14s ease, color 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
-.cva-action-pill:hover {
+.cva-action-pill:hover:not(:disabled) {
   border-color: var(--cva-accent);
   color: var(--cva-accent);
+}
+
+.cva-action-pill.active {
+  background-color: var(--cva-cta-bg);
+  color: var(--cva-cta-fg);
+  border-color: var(--cva-cta-bg);
+  font-weight: 600;
+}
+
+.cva-action-pill.active:hover:not(:disabled) {
+  background-color: var(--cva-cta-hover, var(--cva-cta-bg));
+  color: var(--cva-cta-fg);
+  border-color: var(--cva-cta-hover, var(--cva-cta-bg));
+}
+
+.cva-action-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .cva-bar-track {

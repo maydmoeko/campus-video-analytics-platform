@@ -6,6 +6,11 @@
   const AUTO_LABEL_CHUNK = 8;
   const HANDLE_RADIUS_PX = 6;
   const HANDLE_HIT_PX = 12;
+  const MIN_ZOOM = 1;
+  const MAX_ZOOM = 8;
+  const TOOLBAR_ZOOM_STEP = 0.5;
+  const WHEEL_ZOOM_STEP = 0.25;
+  const MIN_BOX_NORM = 0.004;
   const CLASS_COLORS = {
     0: "#10b981",
     1: "#06b6d4",
@@ -14,6 +19,113 @@
     4: "#8b5cf6",
     5: "#ef4444",
   };
+
+  function clampZoomValue(nextZoom) {
+    const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(nextZoom) || MIN_ZOOM));
+    return Math.abs(clamped - MIN_ZOOM) < 0.001 ? MIN_ZOOM : clamped;
+  }
+
+  function clampPanCoords(px, py, z, w, h) {
+    const width = Math.max(0, Number(w) || 0);
+    const height = Math.max(0, Number(h) || 0);
+    const zoom = clampZoomValue(z);
+    if (zoom <= MIN_ZOOM) {
+      return { panX: 0, panY: 0 };
+    }
+    const maxNegX = Math.max(0, width * (zoom - 1));
+    const maxNegY = Math.max(0, height * (zoom - 1));
+    return {
+      panX: Math.max(-maxNegX, Math.min(0, Number(px) || 0)),
+      panY: Math.max(-maxNegY, Math.min(0, Number(py) || 0)),
+    };
+  }
+
+  function zoomAtPoint(params) {
+    const p = params || {};
+    const width = Math.max(1, Number(p.width) || 1);
+    const height = Math.max(1, Number(p.height) || 1);
+    const z0 = clampZoomValue(p.zoomLevel);
+    const z1 = clampZoomValue(p.nextZoom);
+    if (z1 <= MIN_ZOOM) {
+      return { zoomLevel: MIN_ZOOM, panX: 0, panY: 0 };
+    }
+    const ax = Number.isFinite(p.anchorRawX)
+      ? Math.max(0, Math.min(width, p.anchorRawX))
+      : width * 0.5;
+    const ay = Number.isFinite(p.anchorRawY)
+      ? Math.max(0, Math.min(height, p.anchorRawY))
+      : height * 0.5;
+    const curPanX = Number(p.panX) || 0;
+    const curPanY = Number(p.panY) || 0;
+    const wx = (ax - curPanX) / z0;
+    const wy = (ay - curPanY) / z0;
+    const nextPanX = ax - wx * z1;
+    const nextPanY = ay - wy * z1;
+    const clamped = clampPanCoords(nextPanX, nextPanY, z1, width, height);
+    return {
+      zoomLevel: z1,
+      panX: clamped.panX,
+      panY: clamped.panY,
+    };
+  }
+
+  function pointerToWorld(params) {
+    const p = params || {};
+    const rect = p.rect || { left: 0, top: 0, width: p.width || 1, height: p.height || 1 };
+    const width = Math.max(1, Number(p.width) || 1);
+    const height = Math.max(1, Number(p.height) || 1);
+    const zoom = clampZoomValue(p.zoomLevel);
+    const curPanX = Number(p.panX) || 0;
+    const curPanY = Number(p.panY) || 0;
+    const sx = rect.width > 0 ? width / rect.width : 1;
+    const sy = rect.height > 0 ? height / rect.height : 1;
+    const rawX = ((Number(p.clientX) || 0) - (Number(rect.left) || 0)) * sx;
+    const rawY = ((Number(p.clientY) || 0) - (Number(rect.top) || 0)) * sy;
+    const wx = (rawX - curPanX) / zoom;
+    const wy = (rawY - curPanY) / zoom;
+    return {
+      x: Math.max(0, Math.min(width, wx)),
+      y: Math.max(0, Math.min(height, wy)),
+      wx: wx,
+      wy: wy,
+      rawX: rawX,
+      rawY: rawY,
+      sx: sx,
+      sy: sy,
+      scale: ((sx + sy) * 0.5) / zoom,
+    };
+  }
+
+  function worldNormToCanvas(params) {
+    const p = params || {};
+    const width = Math.max(1, Number(p.width) || 1);
+    const height = Math.max(1, Number(p.height) || 1);
+    const zoom = clampZoomValue(p.zoomLevel);
+    const curPanX = Number(p.panX) || 0;
+    const curPanY = Number(p.panY) || 0;
+    const wx = (Number(p.nx) || 0) * width;
+    const wy = (Number(p.ny) || 0) * height;
+    return {
+      wx: wx,
+      wy: wy,
+      rawX: wx * zoom + curPanX,
+      rawY: wy * zoom + curPanY,
+    };
+  }
+
+  if (typeof window !== "undefined") {
+    window.CVAAnnotatorViewport = Object.freeze({
+      MIN_ZOOM: MIN_ZOOM,
+      MAX_ZOOM: MAX_ZOOM,
+      TOOLBAR_ZOOM_STEP: TOOLBAR_ZOOM_STEP,
+      WHEEL_ZOOM_STEP: WHEEL_ZOOM_STEP,
+      MIN_BOX_NORM: MIN_BOX_NORM,
+      clampPan: clampPanCoords,
+      zoomAtPoint: zoomAtPoint,
+      pointerToWorld: pointerToWorld,
+      worldNormToCanvas: worldNormToCanvas,
+    });
+  }
 
   function getCsrfToken() {
     const meta = document.querySelector('meta[name="csrf-token"]');
@@ -39,8 +151,8 @@
       class_id: Number(b.class_id) || 0,
       xc: clamp01(b.xc),
       yc: clamp01(b.yc),
-      w: Math.max(0.005, clamp01(b.w)),
-      h: Math.max(0.005, clamp01(b.h)),
+      w: Math.max(MIN_BOX_NORM, clamp01(b.w)),
+      h: Math.max(MIN_BOX_NORM, clamp01(b.h)),
     }));
   }
 
@@ -57,8 +169,8 @@
     const rx = clamp01(Math.max(x1, x2));
     const ty = clamp01(Math.min(y1, y2));
     const by = clamp01(Math.max(y1, y2));
-    const w = Math.max(0.01, rx - lx);
-    const h = Math.max(0.01, by - ty);
+    const w = Math.max(MIN_BOX_NORM, rx - lx);
+    const h = Math.max(MIN_BOX_NORM, by - ty);
     return {
       class_id: Number(classId) || 0,
       xc: Number(clamp01(lx + w * 0.5).toFixed(6)),
@@ -134,7 +246,9 @@
     let zoomLevel = 1;
     let panX = 0;
     let panY = 0;
+    let toolMode = "draw";
     let spacePanActive = false;
+    let isPointerOverCanvas = false;
     let imageLoadToken = 0;
 
     const feedbackEl = document.getElementById("annotateFeedback");
@@ -147,6 +261,7 @@
     const saveStateBadge = document.getElementById("annotationSaveStateBadge");
     const undoBtn = document.getElementById("undoBoxBtn");
     const redoBtn = document.getElementById("redoBoxBtn");
+    const panToolToggleBtn = document.getElementById("panToolToggleBtn");
     const zoomOutBtn = document.getElementById("zoomOutCanvasBtn");
     const zoomResetBtn = document.getElementById("zoomResetCanvasBtn");
     const zoomInBtn = document.getElementById("zoomInCanvasBtn");
@@ -360,6 +475,49 @@
       setFeedback("Redid bounding box edit.", false);
     }
 
+    function isHandModeActive() {
+      return toolMode === "pan" || spacePanActive;
+    }
+
+    function syncCanvasCursor(pt) {
+      if (dragState && dragState.mode === "pan") {
+        canvas.style.cursor = "grabbing";
+        return;
+      }
+      if (isHandModeActive()) {
+        canvas.style.cursor = "grab";
+        return;
+      }
+      if (pt) {
+        const hitTol = HANDLE_HIT_PX * pt.scale;
+        if (selectedBoxIdx >= 0 && draftBoxes[selectedBoxIdx]) {
+          const hKey = hitTestHandle(draftBoxes[selectedBoxIdx], pt.x, pt.y, hitTol);
+          if (hKey) {
+            canvas.style.cursor = handleCursorForKey(hKey);
+            return;
+          }
+        }
+        canvas.style.cursor = hitTestBoxIndex(pt.x, pt.y) >= 0 ? "move" : "crosshair";
+        return;
+      }
+      canvas.style.cursor = "crosshair";
+    }
+
+    function setToolMode(nextMode) {
+      toolMode = nextMode === "pan" ? "pan" : "draw";
+      if (panToolToggleBtn) {
+        panToolToggleBtn.classList.toggle("active", toolMode === "pan");
+        panToolToggleBtn.setAttribute("aria-pressed", toolMode === "pan" ? "true" : "false");
+      }
+      syncCanvasCursor();
+    }
+
+    function syncZoomUI() {
+      if (zoomReadoutLabel) zoomReadoutLabel.textContent = Math.round(zoomLevel * 100) + "%";
+      if (zoomOutBtn) zoomOutBtn.disabled = zoomLevel <= MIN_ZOOM;
+      if (zoomInBtn) zoomInBtn.disabled = zoomLevel >= MAX_ZOOM;
+    }
+
     function clampPan() {
       const maxX = Math.max(0, canvas.width * (zoomLevel - 1));
       const maxY = Math.max(0, canvas.height * (zoomLevel - 1));
@@ -367,15 +525,30 @@
       panY = Math.max(-maxY, Math.min(0, panY));
     }
 
-    function setZoomLevel(nextZoom) {
-      zoomLevel = Math.max(1, Math.min(4, Number(nextZoom) || 1));
-      if (zoomLevel === 1) {
+    function setZoomLevel(nextZoom, anchorRawX, anchorRawY) {
+      const z0 = zoomLevel;
+      let z1 = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(nextZoom) || MIN_ZOOM));
+      if (Math.abs(z1 - MIN_ZOOM) < 0.001) z1 = MIN_ZOOM;
+      if (z1 <= MIN_ZOOM) {
+        zoomLevel = MIN_ZOOM;
         panX = 0;
         panY = 0;
       } else {
+        const ax = Number.isFinite(anchorRawX)
+          ? Math.max(0, Math.min(canvas.width, anchorRawX))
+          : canvas.width * 0.5;
+        const ay = Number.isFinite(anchorRawY)
+          ? Math.max(0, Math.min(canvas.height, anchorRawY))
+          : canvas.height * 0.5;
+        const wx = (ax - panX) / z0;
+        const wy = (ay - panY) / z0;
+        zoomLevel = z1;
+        panX = ax - wx * z1;
+        panY = ay - wy * z1;
         clampPan();
       }
-      if (zoomReadoutLabel) zoomReadoutLabel.textContent = Math.round(zoomLevel * 100) + "%";
+      syncZoomUI();
+      syncCanvasCursor();
       renderCanvasEditor();
     }
 
@@ -601,9 +774,14 @@
 
     if (undoBtn) undoBtn.addEventListener("click", undoCanvasEdit);
     if (redoBtn) redoBtn.addEventListener("click", redoCanvasEdit);
-    if (zoomInBtn) zoomInBtn.addEventListener("click", () => setZoomLevel(zoomLevel + 0.5));
-    if (zoomOutBtn) zoomOutBtn.addEventListener("click", () => setZoomLevel(zoomLevel - 0.5));
-    if (zoomResetBtn) zoomResetBtn.addEventListener("click", () => setZoomLevel(1));
+    if (panToolToggleBtn) {
+      panToolToggleBtn.addEventListener("click", function () {
+        setToolMode(toolMode === "pan" ? "draw" : "pan");
+      });
+    }
+    if (zoomInBtn) zoomInBtn.addEventListener("click", () => setZoomLevel(zoomLevel + TOOLBAR_ZOOM_STEP));
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", () => setZoomLevel(zoomLevel - TOOLBAR_ZOOM_STEP));
+    if (zoomResetBtn) zoomResetBtn.addEventListener("click", () => setZoomLevel(MIN_ZOOM));
 
     document.querySelectorAll(".js-draw-class-chip").forEach((chip) => {
       chip.addEventListener("click", function () {
@@ -801,13 +979,18 @@
           ctx.strokeRect(x, y, bw, bh);
         }
 
+        const invZ = 1 / zoomLevel;
         const label = campusClasses[b.class_id] || String(b.class_id);
+        ctx.save();
+        ctx.translate(x, Math.max(0, y - 19 * invZ));
+        ctx.scale(invZ, invZ);
         ctx.font = "600 12px sans-serif";
         ctx.fillStyle = col;
         const tagW = Math.max(48, Math.ceil(ctx.measureText(label).width) + 12);
-        ctx.fillRect(x, Math.max(0, y - 19), tagW, 19);
+        ctx.fillRect(0, 0, tagW, 19);
         ctx.fillStyle = "#ffffff";
-        ctx.fillText(label, x + 5, Math.max(13, y - 5));
+        ctx.fillText(label, 5, 14);
+        ctx.restore();
 
         if (isSel) {
           const handles = getHandlePositionsPx(b);
@@ -843,17 +1026,16 @@
 
     function pointerToCanvasPx(ev) {
       const rect = canvas.getBoundingClientRect();
-      const sx = rect.width > 0 ? canvas.width / rect.width : 1;
-      const sy = rect.height > 0 ? canvas.height / rect.height : 1;
-      const rawX = (ev.clientX - rect.left) * sx;
-      const rawY = (ev.clientY - rect.top) * sy;
-      return {
-        x: Math.max(0, Math.min(canvas.width, (rawX - panX) / zoomLevel)),
-        y: Math.max(0, Math.min(canvas.height, (rawY - panY) / zoomLevel)),
-        rawX: rawX,
-        rawY: rawY,
-        scale: ((sx + sy) * 0.5) / zoomLevel,
-      };
+      return pointerToWorld({
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        rect: rect,
+        width: canvas.width,
+        height: canvas.height,
+        zoomLevel: zoomLevel,
+        panX: panX,
+        panY: panY,
+      });
     }
 
     function handleCursorForKey(hKey) {
@@ -886,6 +1068,13 @@
       return -1;
     }
 
+    canvas.addEventListener("pointerenter", function () {
+      isPointerOverCanvas = true;
+    });
+    canvas.addEventListener("pointerleave", function () {
+      isPointerOverCanvas = false;
+    });
+
     canvas.addEventListener("pointerdown", function (ev) {
       if (isBusy || canvas.getAttribute("data-readonly") === "true") return;
       if (activeFrameIdx < 0 || !loadedImg) return;
@@ -893,9 +1082,9 @@
 
       const pt = pointerToCanvasPx(ev);
       const touchBoost = ev.pointerType === "touch" ? 1.6 : 1;
-      const hitTol = HANDLE_HIT_PX * touchBoost * Math.max(1, pt.scale);
+      const hitTol = HANDLE_HIT_PX * touchBoost * pt.scale;
 
-      if (spacePanActive && zoomLevel > 1) {
+      if (isHandModeActive()) {
         ev.preventDefault();
         try { canvas.setPointerCapture(ev.pointerId); } catch (_e) {}
         dragState = {
@@ -976,11 +1165,11 @@
     canvas.addEventListener("pointermove", function (ev) {
       const pt = pointerToCanvasPx(ev);
       if (!dragState) {
-        if (spacePanActive && zoomLevel > 1) {
+        if (isHandModeActive()) {
           canvas.style.cursor = "grab";
           return;
         }
-        const hitTol = HANDLE_HIT_PX * Math.max(1, pt.scale);
+        const hitTol = HANDLE_HIT_PX * pt.scale;
         if (selectedBoxIdx >= 0 && draftBoxes[selectedBoxIdx]) {
           const hKey = hitTestHandle(draftBoxes[selectedBoxIdx], pt.x, pt.y, hitTol);
           if (hKey) {
@@ -1022,16 +1211,16 @@
       } else if (dragState.mode === "resize") {
         const r = Object.assign({}, dragState.origRect);
         const h = dragState.handle;
-        if (h.includes("w")) r.x1 = Math.min(r.x2 - 0.01, nx);
-        if (h.includes("e")) r.x2 = Math.max(r.x1 + 0.01, nx);
-        if (h.includes("n")) r.y1 = Math.min(r.y2 - 0.01, ny);
-        if (h.includes("s")) r.y2 = Math.max(r.y1 + 0.01, ny);
+        if (h.includes("w")) r.x1 = Math.min(r.x2 - MIN_BOX_NORM, nx);
+        if (h.includes("e")) r.x2 = Math.max(r.x1 + MIN_BOX_NORM, nx);
+        if (h.includes("n")) r.y1 = Math.min(r.y2 - MIN_BOX_NORM, ny);
+        if (h.includes("s")) r.y2 = Math.max(r.y1 + MIN_BOX_NORM, ny);
         const curCls = draftBoxes[dragState.boxIdx].class_id;
         draftBoxes[dragState.boxIdx] = rectNormToBox(curCls, r.x1, r.y1, r.x2, r.y2);
         markDirty(true);
         renderCanvasEditor();
       } else if (dragState.mode === "draw") {
-        if (Math.abs(nx - dragState.startNx) >= 0.01 && Math.abs(ny - dragState.startNy) >= 0.01) {
+        if (Math.abs(nx - dragState.startNx) >= MIN_BOX_NORM && Math.abs(ny - dragState.startNy) >= MIN_BOX_NORM) {
           dragState.previewBox = rectNormToBox(activeDrawClassId, dragState.startNx, dragState.startNy, nx, ny);
         } else {
           dragState.previewBox = null;
@@ -1039,6 +1228,38 @@
         renderCanvasEditor();
       }
     });
+
+    canvas.addEventListener("wheel", function (ev) {
+      if (ev.ctrlKey || ev.metaKey) {
+        ev.preventDefault();
+        if (ev.deltaY === 0) return;
+        const pt = pointerToCanvasPx(ev);
+        const isTrackpadPinch = ev.deltaMode === 0 && Math.abs(ev.deltaY) < 20;
+        const deltaZ = isTrackpadPinch
+          ? Math.max(-WHEEL_ZOOM_STEP, Math.min(WHEEL_ZOOM_STEP, -ev.deltaY * 0.015))
+          : (ev.deltaY < 0 ? WHEEL_ZOOM_STEP : -WHEEL_ZOOM_STEP);
+        setZoomLevel(zoomLevel + deltaZ, pt.rawX, pt.rawY);
+        return;
+      }
+      if (zoomLevel > 1) {
+        ev.preventDefault();
+        const rect = canvas.getBoundingClientRect();
+        const sx = rect.width > 0 ? canvas.width / rect.width : 1;
+        const sy = rect.height > 0 ? canvas.height / rect.height : 1;
+        const modeScale = ev.deltaMode === 1 ? 16 : (ev.deltaMode === 2 ? canvas.height * 0.5 : 1);
+        const dx = (Number(ev.deltaX) || 0) * modeScale;
+        const dy = (Number(ev.deltaY) || 0) * modeScale;
+        if (ev.shiftKey) {
+          const horiz = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
+          panX -= horiz * sx;
+        } else {
+          panX -= dx * sx;
+          panY -= dy * sy;
+        }
+        clampPan();
+        renderCanvasEditor();
+      }
+    }, { passive: false });
 
     function finishPointerDrag(ev) {
       if (!dragState || ev.pointerId !== dragState.pointerId) return;
@@ -1052,16 +1273,10 @@
         markDirty(true);
       }
       dragState = null;
-      canvas.style.cursor = spacePanActive && zoomLevel > 1 ? "grab" : "crosshair";
+      syncCanvasCursor(pointerToCanvasPx(ev));
       syncSaveStateUI();
       renderCanvasEditor();
     }
-
-    canvas.addEventListener("wheel", function (ev) {
-      if (!ev.ctrlKey && !ev.metaKey) return;
-      ev.preventDefault();
-      setZoomLevel(zoomLevel + (ev.deltaY < 0 ? 0.25 : -0.25));
-    }, { passive: false });
 
     canvas.addEventListener("pointerup", finishPointerDrag);
     canvas.addEventListener("pointercancel", finishPointerDrag);
@@ -1104,7 +1319,12 @@
         undoStack = [];
         redoStack = [];
         selectedBoxIdx = -1;
-        setZoomLevel(1);
+        dragState = null;
+        zoomLevel = 1;
+        panX = 0;
+        panY = 0;
+        syncZoomUI();
+        syncCanvasCursor();
         markDirty(false);
         if (activeFrameTitle) activeFrameTitle.textContent = "—";
         if (activeFramePos) activeFramePos.textContent = "0 / 0";
@@ -1119,10 +1339,12 @@
       undoStack = [];
       redoStack = [];
       selectedBoxIdx = -1;
+      dragState = null;
       zoomLevel = 1;
       panX = 0;
       panY = 0;
-      if (zoomReadoutLabel) zoomReadoutLabel.textContent = "100%";
+      syncZoomUI();
+      syncCanvasCursor();
       if (activeCondSelect) activeCondSelect.value = draftCondition;
       markDirty(false);
 
@@ -1148,6 +1370,7 @@
             canvas.height = targetH;
           }
         }
+        clampPan();
         renderCanvasEditor();
       };
       img.onerror = function () {
@@ -1360,14 +1583,60 @@
     if (prevBtn) prevBtn.addEventListener("click", () => stepFrame(-1));
     if (nextBtn) nextBtn.addEventListener("click", () => stepFrame(1));
 
+    function isModalOrMenuOpen() {
+      const backdrop = document.getElementById("cvaConfirmBackdrop");
+      if (backdrop && !backdrop.hidden && !backdrop.classList.contains("d-none")) {
+        return true;
+      }
+      if (document.querySelector(".cva-select-menu:not([hidden])")) {
+        return true;
+      }
+      return false;
+    }
+
+    function isTextInputFocused(ev) {
+      const active = document.activeElement;
+      if (active) {
+        const tag = (active.tagName || "").toUpperCase();
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active.isContentEditable) {
+          return true;
+        }
+        if (active.closest && active.closest(".cva-select-menu")) {
+          return true;
+        }
+      }
+      const tgt = ev && ev.target;
+      if (tgt && tgt.closest && tgt.closest(".cva-select-menu")) {
+        return true;
+      }
+      return false;
+    }
+
+    function releaseSpacePan() {
+      if (!spacePanActive && !(dragState && dragState.mode === "pan")) return;
+      spacePanActive = false;
+      if (dragState && dragState.mode === "pan" && toolMode !== "pan") {
+        dragState = null;
+      }
+      syncCanvasCursor();
+    }
+
     document.addEventListener("keyup", function (ev) {
       if (ev.code === "Space") {
-        spacePanActive = false;
-        if (!dragState) canvas.style.cursor = "crosshair";
+        releaseSpacePan();
       }
     });
 
+    window.addEventListener("blur", function () {
+      spacePanActive = false;
+      if (dragState && dragState.mode === "pan") {
+        dragState = null;
+      }
+      syncCanvasCursor();
+    });
+
     document.addEventListener("keydown", function (ev) {
+      if (isModalOrMenuOpen()) return;
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
         if (activeFrameIdx >= 0) {
           ev.preventDefault();
@@ -1375,8 +1644,7 @@
         }
         return;
       }
-      const tag = (document.activeElement && document.activeElement.tagName) || "";
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (isTextInputFocused(ev)) return;
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z") {
         ev.preventDefault();
         if (ev.shiftKey) redoCanvasEdit();
@@ -1388,21 +1656,41 @@
         redoCanvasEdit();
         return;
       }
-      if (ev.code === "Space" && zoomLevel > 1) {
+      if (ev.code === "Space" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        const active = document.activeElement;
+        const tag = ((active && active.tagName) || "").toUpperCase();
+        const isInteractiveFocus = tag === "BUTTON" || tag === "A" || tag === "SUMMARY";
+        let hasFocusVisible = false;
+        if (isInteractiveFocus && active && typeof active.matches === "function") {
+          try {
+            hasFocusVisible = active.matches(":focus-visible");
+          } catch (_e) {}
+        }
+        if (isInteractiveFocus && hasFocusVisible && !isPointerOverCanvas && !spacePanActive) {
+          return;
+        }
         ev.preventDefault();
-        spacePanActive = true;
-        if (!dragState) canvas.style.cursor = "grab";
+        if (!spacePanActive) {
+          spacePanActive = true;
+          syncCanvasCursor();
+        }
+        return;
+      }
+      if (ev.key && ev.key.toLowerCase() === "h" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        setToolMode(toolMode === "pan" ? "draw" : "pan");
         return;
       }
       if (ev.key === "Escape") {
         selectedBoxIdx = -1;
         dragState = null;
+        syncCanvasCursor();
         syncSaveStateUI();
         renderCanvasEditor();
         return;
       }
       if (ev.key === "0") {
-        setZoomLevel(1);
+        setZoomLevel(MIN_ZOOM);
         return;
       }
       if (ev.key === "ArrowLeft") {
@@ -1778,6 +2066,8 @@
 
     updateStridePreview();
     syncSelectedClipMeta();
+    syncZoomUI();
+    syncCanvasCursor();
     renderFrameList();
     if (frames.length) selectFrame(0);
     else renderCanvasEditor();
